@@ -957,6 +957,7 @@ class _StdlibBrokerHandler(BaseHTTPRequestHandler):
                             else None
                         ),
                         as_of_date=body.get("as_of_date"),
+                        as_of_time=body.get("as_of_time"),
                         screen_id=body.get("screen_id"),
                         preset=str(body.get("preset", "all_metrics")),
                         rule_def=body.get("rule_def") if isinstance(body.get("rule_def"), dict) else None,

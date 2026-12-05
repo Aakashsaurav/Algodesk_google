@@ -76,9 +76,10 @@ export function CreateScannerView({
   const [chartType, setChartType] = useState<'candlestick' | 'heikin_ashi'>('candlestick');
   const [timeframe, setTimeframe] = useState('1day');
 
-  // Addition #2: Live/Latest vs Historical As-of Date
+  // Addition #2: Live/Latest vs Historical As-of Date & Time (IST)
   const [scanDateMode, setScanDateMode] = useState<'latest' | 'as_of'>('latest');
   const [asOfDate, setAsOfDate] = useState(() => new Date().toISOString().slice(0, 10));
+  const [asOfTime, setAsOfTime] = useState('');
   const [indicatorBackend, setIndicatorBackend] = useState('auto');
 
   // Visual conditions state
@@ -234,6 +235,7 @@ export function CreateScannerView({
         timeframe,
         backend: indicatorBackend,
         as_of_date: scanDateMode === 'as_of' ? asOfDate : undefined,
+        as_of_time: scanDateMode === 'as_of' && asOfTime ? asOfTime : undefined,
       };
       if (mode === 'python') {
         payload.params = pythonParams;
@@ -609,17 +611,37 @@ export function CreateScannerView({
                           : 'text-slate-400 hover:text-slate-100'
                       }`}
                     >
-                      As-of Date
+                      As-of Date/Time
                     </button>
                   </div>
                   {scanDateMode === 'as_of' && (
-                    <input
-                      type="date"
-                      value={asOfDate}
-                      onChange={(e) => setAsOfDate(e.target.value)}
-                      aria-label="As-of date"
-                      className="min-h-[30px] flex-1 rounded-md border border-amber-600/70 bg-[#111827] px-2 font-mono text-xs text-amber-200 focus:outline-none"
-                    />
+                    <div className="flex flex-1 flex-wrap items-center gap-1.5">
+                      <input
+                        type="date"
+                        value={asOfDate}
+                        onChange={(e) => setAsOfDate(e.target.value)}
+                        aria-label="As-of date"
+                        className="min-h-[30px] min-w-[130px] flex-1 rounded-md border border-amber-600/70 bg-[#111827] px-2 font-mono text-xs text-amber-200 focus:outline-none"
+                      />
+                      <input
+                        type="time"
+                        value={asOfTime}
+                        onChange={(e) => setAsOfTime(e.target.value)}
+                        aria-label="As-of time (IST)"
+                        title="Optional intraday cutoff time in IST (e.g. 10:30)"
+                        className="min-h-[30px] w-[108px] rounded-md border border-amber-600/70 bg-[#111827] px-2 font-mono text-xs text-amber-200 focus:outline-none"
+                      />
+                      {asOfTime && (
+                        <button
+                          type="button"
+                          onClick={() => setAsOfTime('')}
+                          className="min-h-[30px] rounded-md border border-slate-700 bg-[#111827] px-2 text-[10px] text-slate-400 hover:text-slate-100"
+                          title="Clear time (full day EOD)"
+                        >
+                          EOD
+                        </button>
+                      )}
+                    </div>
                   )}
                 </div>
               </div>
@@ -801,6 +823,7 @@ export function CreateScannerView({
             error={error}
             scannedAt={scannedAt}
             asOfDate={scanDateMode === 'as_of' ? asOfDate : undefined}
+            asOfTime={scanDateMode === 'as_of' && asOfTime ? asOfTime : undefined}
             isLive={Boolean(liveSessionId)}
             liveTickCount={liveTickCount}
             liveStatusText={liveStatusText}

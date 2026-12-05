@@ -10,6 +10,7 @@ interface ScannerResultsTableProps {
   error?: string;
   scannedAt?: string;
   asOfDate?: string;
+  asOfTime?: string;
   isLive?: boolean;
   liveTickCount?: number;
   liveStatusText?: string;
@@ -56,6 +57,7 @@ export function ScannerResultsTable({
   error = '',
   scannedAt,
   asOfDate,
+  asOfTime,
   isLive = false,
   liveTickCount = 0,
   liveStatusText,
@@ -181,9 +183,10 @@ export function ScannerResultsTable({
               LIVE WS · {liveTickCount} ticks
             </span>
           )}
-          {!isLive && asOfDate && (
+          {!isLive && (asOfDate || asOfTime) && (
             <span className="font-mono text-[11px] font-medium text-amber-300">
-              As of {asOfDate}
+              As of {asOfDate || 'Today'}
+              {asOfTime ? ` ${asOfTime} IST` : ''}
             </span>
           )}
           {scannedAt && (

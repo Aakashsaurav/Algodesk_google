@@ -214,6 +214,123 @@ class TestRangeBreakoutScreen(unittest.TestCase):
                     f"Parity mismatch for close={last_c}, vol={last_v}: py={m_py.matched}, vis={m_vis.matched}",
                 )
 
+    def test_intraday_as_of_date_and_time_zero_lookahead_for_all_screens(self) -> None:
+        # Build 1-minute bars from 09:15 to 11:30 IST (135 1-min bars = 27 five-minute bars).
+        # 09:15..10:54: calm range [98, 102], vol=200/min (1000 per 5-min bar).
+        # 10:55..10:59: breakout bar closing at 105.0 with vol=1000/min (5000 in 5-min bar -> >3x SMA15).
+        # 11:00..11:29: pullback back inside [100, 101] with normal vol=200/min.
+        start = datetime(2026, 6, 30, 9, 15, tzinfo=IST_TZ)
+        bars_1m: List[Dict[str, Any]] = []
+        for i in range(135):
+            dt = start + timedelta(minutes=i)
+            hhmm = dt.strftime("%H:%M")
+            if "10:55" <= hhmm <= "10:59":
+                o, h, l, c, v = 102.0, 105.4, 101.8, 105.0, 1000
+            elif hhmm >= "11:00":
+                o, h, l, c, v = 101.0, 101.4, 100.2, 100.5, 200
+            else:
+                o, h, l, c, v = 100.0, 102.0 if i % 5 == 0 else 101.0, 98.0 if i % 5 == 1 else 99.0, 100.0, 200
+            bars_1m.append(
+                {
+                    "ts_ist": dt.isoformat(timespec="seconds"),
+                    "trade_date": dt.date().isoformat(),
+                    "open": o,
+                    "high": h,
+                    "low": l,
+                    "close": c,
+                    "volume": v,
+                    "oi": 0,
+                }
+            )
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            hist = HistoricalDataManager(root / "hist.db", parquet_dir=root / "parquet")
+            reg = ScreenRegistry()
+            engine = ScreenerEngine(hist_manager=hist, registry=reg)
+
+            def fake_fetch(_s, _e, _tf, _c0, _c1):
+                return list(bars_1m)
+
+            # 1) As of 10:54 IST (before breakout bar) -> must NOT match (zero look-ahead)
+            res_before = engine.scan(
+                symbols=["INTRA"],
+                exchange="NSE",
+                timeframe="5minute",
+                as_of_date="2026-06-30",
+                as_of_time="10:54",
+                screen_id="range_breakout",
+                provider="synthetic",
+                backend="builtin",
+                fetcher=fake_fetch,
+            )
+            self.assertTrue(res_before["ok"])
+            self.assertEqual(res_before["as_of_date"], "2026-06-30")
+            self.assertEqual(res_before["as_of_time"], "10:54:00")
+            self.assertTrue(res_before["is_historical_as_of"])
+            self.assertEqual(res_before["matched_count"], 0)
+
+            # 2) As of 10:59 IST (right at breakout bar) -> MUST match RANGE_BREAKOUT_UP!
+            res_at = engine.scan(
+                symbols=["INTRA"],
+                exchange="NSE",
+                timeframe="5minute",
+                as_of_date="2026-06-30",
+                as_of_time="10:59",
+                screen_id="range_breakout",
+                provider="synthetic",
+                backend="builtin",
+                fetcher=fake_fetch,
+            )
+            self.assertTrue(res_at["ok"])
+            self.assertEqual(res_at["matched_count"], 1)
+            self.assertEqual(res_at["results"][0]["signal"], "RANGE_BREAKOUT_UP")
+            self.assertTrue(res_at["results"][0]["last_ts"].startswith("2026-06-30T10:55"))
+
+            # 3) Combined ISO datetime in as_of_date works identically & works for ANY screen (e.g. all_metrics)
+            res_any = engine.scan(
+                symbols=["INTRA"],
+                exchange="NSE",
+                timeframe="5minute",
+                as_of_date="2026-06-30T10:59",
+                screen_id="all_metrics",
+                provider="synthetic",
+                backend="builtin",
+                fetcher=fake_fetch,
+            )
+            self.assertTrue(res_any["ok"])
+            self.assertEqual(res_any["as_of_time"], "10:59:00")
+            self.assertEqual(res_any["results"][0]["close"], 105.0)
+
+            # 4) As of 11:25 IST (after pullback) -> no longer matches breakout
+            res_after = engine.scan(
+                symbols=["INTRA"],
+                exchange="NSE",
+                timeframe="5minute",
+                as_of_date="2026-06-30",
+                as_of_time="11:25",
+                screen_id="range_breakout",
+                provider="synthetic",
+                backend="builtin",
+                fetcher=fake_fetch,
+            )
+            self.assertTrue(res_after["ok"])
+            self.assertEqual(res_after["matched_count"], 0)
+
+            # 5) Invalid time string rejected with ValueError
+            with self.assertRaises(ValueError):
+                engine.scan(
+                    symbols=["INTRA"],
+                    exchange="NSE",
+                    timeframe="5minute",
+                    as_of_date="2026-06-30",
+                    as_of_time="25:99",
+                    screen_id="range_breakout",
+                    provider="synthetic",
+                    backend="builtin",
+                    fetcher=fake_fetch,
+                )
+
 
 if __name__ == "__main__":
     unittest.main()

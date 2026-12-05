@@ -166,6 +166,86 @@ def _infer_columns_from_metrics(sample_metrics: Dict[str, Any]) -> List[ColumnSp
     return cols
 
 
+def _normalize_as_of_time(raw_time: Optional[str]) -> Optional[str]:
+    """Validate and normalize an IST time string ('HH:MM' or 'HH:MM:SS') to 'HH:MM:SS'."""
+    if raw_time is None:
+        return None
+    text = str(raw_time).strip()
+    if not text:
+        return None
+    # Strip trailing timezone suffix if present (e.g. '10:30:00+05:30' or '10:30Z')
+    for sep in ("+", "Z", "z"):
+        if sep in text:
+            text = text.split(sep, 1)[0].strip()
+    parts = text.split(":")
+    if len(parts) not in (2, 3):
+        raise ValueError(f"Invalid as_of_time '{raw_time}'. Expected HH:MM or HH:MM:SS (IST).")
+    try:
+        hh = int(parts[0])
+        mm = int(parts[1])
+        ss = int(parts[2]) if len(parts) == 3 else 0
+    except ValueError as exc:
+        raise ValueError(f"Invalid as_of_time '{raw_time}'. Expected HH:MM or HH:MM:SS (IST).") from exc
+    if not (0 <= hh <= 23 and 0 <= mm <= 59 and 0 <= ss <= 59):
+        raise ValueError(f"Invalid as_of_time '{raw_time}'. Hours must be 00-23 and minutes/seconds 00-59.")
+    return f"{hh:02d}:{mm:02d}:{ss:02d}"
+
+
+def parse_as_of_boundary(
+    as_of_date: Optional[str],
+    as_of_time: Optional[str] = None,
+    *,
+    default_date: date,
+) -> Tuple[date, Optional[str]]:
+    """
+    Parse optional `as_of_date` (YYYY-MM-DD or YYYY-MM-DDTHH:MM[:SS]) and optional
+    `as_of_time` (HH:MM[:SS] IST) into `(effective_date, normalized_time_or_None)`.
+    """
+    raw_d = str(as_of_date or "").strip()
+    embedded_time: Optional[str] = None
+    date_part: Optional[str] = None
+    if raw_d:
+        if "T" in raw_d:
+            date_part, embedded_time = raw_d.split("T", 1)
+        elif " " in raw_d:
+            date_part, embedded_time = raw_d.split(" ", 1)
+        else:
+            date_part = raw_d
+    eff_d = _parse_iso_date(date_part, default=default_date)
+    if eff_d > default_date:
+        eff_d = default_date
+    eff_t = _normalize_as_of_time(as_of_time if (as_of_time is not None and str(as_of_time).strip()) else embedded_time)
+    return eff_d, eff_t
+
+
+def filter_candles_as_of_datetime(
+    rows: List[Dict[str, Any]],
+    to_date: str,
+    as_of_time: Optional[str] = None,
+    *,
+    is_intraday: bool = False,
+) -> List[Dict[str, Any]]:
+    """
+    Strictly enforce zero-lookahead As-Of Date (and intraday As-Of Time IST) boundary.
+    For intraday series (`is_intraday=True`) when `as_of_time` ('HH:MM:SS') is set,
+    any bar on `to_date` whose IST timestamp time exceeds `as_of_time` is excluded.
+    """
+    out: List[Dict[str, Any]] = []
+    for r in rows:
+        ts_raw = str(r.get("ts_ist") or "")
+        td = str(r.get("trade_date") or ts_raw[:10])[:10]
+        if not td or td > to_date:
+            continue
+        if is_intraday and as_of_time and td == to_date and len(ts_raw) >= 16 and ts_raw[10] in ("T", " "):
+            bar_t = ts_raw[11:19]
+            if len(bar_t) == 5:
+                bar_t = f"{bar_t}:00"
+            if bar_t > as_of_time:
+                continue
+        out.append(r)
+    return out
+
+
 class ScreenerEngine:
     """Point-in-time multi-universe market screener with hot-reloaded `.py` screens."""
 
@@ -334,6 +414,7 @@ class ScreenerEngine:
         timeframe: str,
         from_date: str,
         to_date: str,
+        as_of_time: Optional[str] = None,
         provider: str,
         adjustment_mode: Optional[str] = None,
         fetcher: Optional[Callable[..., List[Dict[str, Any]]]] = None,
@@ -351,6 +432,32 @@ class ScreenerEngine:
             dl_kwargs["adjustment_mode"] = adjustment_mode
         dl_meta = self._hist.download(**dl_kwargs)
         eff_adj = dl_meta.get("adjustment_mode") or adjustment_mode
+        target_tf = normalize_timeframe(dl_meta["timeframe"])
+        base_tf = resolve_base_timeframe(target_tf)
+
+        # When an intraday as_of_time is specified on a resampled intraday timeframe
+        # (e.g. 5minute as of 10:30), slice raw 1minute bars BEFORE resampling so no
+        # future minute ticks from 10:31+ can leak into the trailing resampled candle.
+        if as_of_time and base_tf == "1minute" and target_tf != "1minute":
+            rec_1m = self._hist.get_records(
+                symbol=dl_meta["symbol"],
+                exchange=dl_meta["exchange"],
+                timeframe="1minute",
+                from_date=None,
+                to_date=to_date,
+                view="full",
+                adjustment_mode=eff_adj,
+            )
+            raw_1m = filter_candles_as_of_datetime(
+                rec_1m.get("rows", []),
+                to_date,
+                as_of_time,
+                is_intraday=True,
+            )
+            rows = resample_ohlcv_rows(raw_1m, target_tf, exchange=dl_meta["exchange"])
+            dl_meta["adjustment_mode"] = rec_1m.get("adjustment_mode") or eff_adj or "raw"
+            return rows, dl_meta
+
         # Read ALL locally cached bars <= to_date (zero extra API calls) so recursive
         # indicators like Slow EMA (200/233), Wilder RSI, and ADX achieve maximum convergence.
         records = self._hist.get_records(
@@ -375,6 +482,7 @@ class ScreenerEngine:
         eff_exch: str,
         target_tfs: List[str],
         eff_end_d: date,
+        eff_as_of_time: Optional[str],
         today_ist: date,
         eff_provider: str,
         lookback_days: Optional[int],
@@ -501,7 +609,12 @@ class ScreenerEngine:
                         view="full",
                         adjustment_mode=sym_adj_mode,
                     )
-                    raw_1m = slice_candles_as_of(rec_1m.get("rows", []), to_date)
+                    raw_1m = filter_candles_as_of_datetime(
+                        rec_1m.get("rows", []),
+                        to_date,
+                        eff_as_of_time,
+                        is_intraday=True,
+                    )
                 except JobCancelledError:
                     raise
                 except Exception as exc:
@@ -690,8 +803,10 @@ class ScreenerEngine:
             "universe": uni_bundle["universe"],
             "universe_label": uni_bundle["label"],
             "as_of_date": to_date,
+            "as_of_time": eff_as_of_time,
+            "as_of_datetime": f"{to_date} {eff_as_of_time[:5]} IST" if eff_as_of_time else to_date,
             "from_date": overall_from_date,
-            "is_historical_as_of": eff_end_d < today_ist,
+            "is_historical_as_of": (eff_end_d < today_ist) or bool(eff_as_of_time),
             "provider": eff_provider,
             "exchange": eff_exch,
             "exchanges": eff_exchanges,
@@ -747,6 +862,7 @@ class ScreenerEngine:
         timeframes: Optional[List[str]] = None,
         lookback_days: Optional[int] = None,
         as_of_date: Optional[str] = None,
+        as_of_time: Optional[str] = None,
         screen_id: Optional[str] = None,
         preset: str = "all_metrics",
         rule_def: Optional[Dict[str, Any]] = None,
@@ -784,9 +900,7 @@ class ScreenerEngine:
         eff_provider = (provider or config.ACTIVE_DATA_CONNECTION or "yfinance").strip().lower()
 
         today_ist = datetime.now(tz=IST_TZ).date()
-        eff_end_d: date = _parse_iso_date(as_of_date, default=today_ist)
-        if eff_end_d > today_ist:
-            eff_end_d = today_ist
+        eff_end_d, eff_as_of_time = parse_as_of_boundary(as_of_date, as_of_time, default_date=today_ist)
 
         # Backward-compatible Multi-Timeframe orchestration path
         if bool(getattr(screen, "supports_multi_timeframe", False)) and hasattr(screen, "evaluate_multi_timeframe"):
@@ -815,6 +929,7 @@ class ScreenerEngine:
                 eff_exch=eff_exch,
                 target_tfs=norm_tfs,
                 eff_end_d=eff_end_d,
+                eff_as_of_time=eff_as_of_time,
                 today_ist=today_ist,
                 eff_provider=eff_provider,
                 lookback_days=lookback_days,
@@ -879,6 +994,7 @@ class ScreenerEngine:
                     timeframe=tf,
                     from_date=from_date,
                     to_date=to_date,
+                    as_of_time=eff_as_of_time,
                     provider=eff_provider,
                     adjustment_mode=adjustment_mode,
                     fetcher=fetcher,
@@ -887,12 +1003,18 @@ class ScreenerEngine:
                 total_api_calls += int(dl_meta.get("api_calls_made", 0))
                 total_cached_skipped += int(dl_meta.get("existing_days_skipped", 0))
 
-                # Strictly enforce zero-lookahead As-Of Date boundary on bars
-                rows = [r for r in rows if str(r.get("trade_date") or str(r.get("ts_ist", ""))[:10])[:10] <= to_date]
+                # Strictly enforce zero-lookahead As-Of Date & intraday As-Of Time boundary on bars
+                rows = filter_candles_as_of_datetime(
+                    rows,
+                    to_date,
+                    eff_as_of_time,
+                    is_intraday=(base_tf == "1minute"),
+                )
 
                 min_req = max(5, int(getattr(screen, "min_bars", 15) or 15))
+                as_of_label = f"{to_date} {eff_as_of_time[:5]} IST" if eff_as_of_time else to_date
                 if len(rows) < min_req:
-                    errors.append({"symbol": sym, "error": f"Insufficient bars ({len(rows)} < {min_req}) up to {to_date}."})
+                    errors.append({"symbol": sym, "error": f"Insufficient bars ({len(rows)} < {min_req}) up to {as_of_label}."})
                     continue
 
                 # N-06: Stale / halted symbol freshness check relative to as_of_date
@@ -930,6 +1052,7 @@ class ScreenerEngine:
                     "exchange": dl_meta["exchange"],
                     "bars": len(rows),
                     "last_date": last_date_str,
+                    "last_ts": str(last.get("ts_ist") or last_date_str),
                     "close": round(last_close, 2),
                     "ltp": round(last_close, 2),
                     "volume": int(last.get("volume") or 0),
@@ -972,8 +1095,10 @@ class ScreenerEngine:
             "universe": uni_bundle["universe"],
             "universe_label": uni_bundle["label"],
             "as_of_date": to_date,
+            "as_of_time": eff_as_of_time,
+            "as_of_datetime": f"{to_date} {eff_as_of_time[:5]} IST" if eff_as_of_time else to_date,
             "from_date": from_date,
-            "is_historical_as_of": eff_end_d < today_ist,
+            "is_historical_as_of": (eff_end_d < today_ist) or bool(eff_as_of_time),
             "provider": eff_provider,
             "exchange": eff_exch,
             "timeframe": tf,

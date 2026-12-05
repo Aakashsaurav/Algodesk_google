@@ -122,6 +122,7 @@ class ScreenerRequest(BaseModel):
     timeframes: Optional[List[str]] = None
     lookback_days: Optional[int] = None
     as_of_date: Optional[str] = None
+    as_of_time: Optional[str] = None
     screen_id: Optional[str] = None
     preset: str = "all_metrics"
     rule_def: Optional[Dict[str, Any]] = None
@@ -895,6 +896,7 @@ def create_app() -> FastAPI:
                 timeframes=req.timeframes,
                 lookback_days=req.lookback_days,
                 as_of_date=req.as_of_date,
+                as_of_time=req.as_of_time,
                 screen_id=req.screen_id,
                 preset=req.preset,
                 rule_def=req.rule_def,

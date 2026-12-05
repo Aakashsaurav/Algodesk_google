@@ -203,6 +203,8 @@ interface ScreenerResultPayload {
   universe: string;
   universe_label: string;
   as_of_date: string;
+  as_of_time?: string | null;
+  as_of_datetime?: string;
   from_date?: string;
   is_historical_as_of?: boolean;
   provider: string;
@@ -537,6 +539,7 @@ export function AnalyticsConsole({
   const scTimeframe = buildTimeframeString(scTfNum, scTfUnit);
   const [scSelectedTfs, setScSelectedTfs] = useState<string[]>(['5minute', '15minute', '60minute', '1day', '1week']);
   const [scAsOfDate, setScAsOfDate] = useState<string>('');
+  const [scAsOfTime, setScAsOfTime] = useState<string>('');
   const [scScreenId, setScScreenId] = useState<string>('all_metrics');
   const [scParams, setScParams] = useState<Record<string, number | boolean | string>>({});
   const [scProvider, setScProvider] = useState<string>('auto');
@@ -991,6 +994,7 @@ export function AnalyticsConsole({
           timeframe: scTimeframe,
           timeframes: isMtfScreen ? scSelectedTfs : undefined,
           as_of_date: scAsOfDate || null,
+          as_of_time: scAsOfTime || null,
           screen_id: scScreenId,
           preset: scScreenId,
           params: scParams,
@@ -1320,7 +1324,7 @@ export function AnalyticsConsole({
 
             <div>
               <label htmlFor="sc-asof" className="mb-1.5 block text-xs font-semibold text-slate-300">
-                As-Of Date (Point-in-Time)
+                As-Of Date / Time (IST)
               </label>
               <div className="flex gap-1.5">
                 <input
@@ -1329,12 +1333,24 @@ export function AnalyticsConsole({
                   max={todayIso}
                   value={scAsOfDate}
                   onChange={(e) => setScAsOfDate(e.target.value)}
-                  className="min-h-[40px] w-full rounded-lg border border-slate-700 bg-[#0b1120] px-2.5 py-2 font-mono text-xs text-slate-100 focus:border-sky-400 focus:outline-none"
+                  className="min-h-[40px] w-full rounded-lg border border-slate-700 bg-[#0b1120] px-2 py-2 font-mono text-xs text-slate-100 focus:border-sky-400 focus:outline-none"
                 />
-                {scAsOfDate && (
+                <input
+                  id="sc-asof-time"
+                  type="time"
+                  value={scAsOfTime}
+                  onChange={(e) => setScAsOfTime(e.target.value)}
+                  aria-label="As-of time (IST)"
+                  title="Optional intraday cutoff time in IST (e.g. 10:30)"
+                  className="min-h-[40px] w-[104px] shrink-0 rounded-lg border border-slate-700 bg-[#0b1120] px-2 py-2 font-mono text-xs text-slate-100 focus:border-sky-400 focus:outline-none"
+                />
+                {(scAsOfDate || scAsOfTime) && (
                   <button
                     type="button"
-                    onClick={() => setScAsOfDate('')}
+                    onClick={() => {
+                      setScAsOfDate('');
+                      setScAsOfTime('');
+                    }}
                     className="rounded-lg border border-slate-700 bg-[#0b1120] px-2 text-[11px] text-slate-400 hover:text-slate-100"
                     title="Reset to Latest"
                   >
@@ -1945,8 +1961,8 @@ export function AnalyticsConsole({
                   <div className="flex flex-wrap items-center justify-between gap-2 font-mono text-xs text-slate-400">
                     <span>
                       Matched {scResult.matched_count} of {scResult.evaluated_count} evaluated ({scResult.universe_label} · {scResult.screen_name || scResult.preset_label}) · As Of{' '}
-                      <strong className="text-slate-200">{scResult.as_of_date}</strong>
-                      {scResult.from_date ? ` (Auto window: ${scResult.from_date} → ${scResult.as_of_date})` : ''}
+                      <strong className="text-slate-200">{scResult.as_of_datetime || scResult.as_of_date}</strong>
+                      {scResult.from_date ? ` (Auto window: ${scResult.from_date} → ${scResult.as_of_datetime || scResult.as_of_date})` : ''}
                     </span>
                     <span>
                       Source: {scResult.provider.toUpperCase()}

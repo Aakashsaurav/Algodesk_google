@@ -127,6 +127,9 @@ export function DiscoverScannersView({
   const [selectedKey, setSelectedKey] = useState<string>('');
   const [tfOverride, setTfOverride] = useState<string>('1day');
   const [pyParams, setPyParams] = useState<Record<string, number | string | boolean>>({});
+  const [scanDateMode, setScanDateMode] = useState<'latest' | 'as_of'>('latest');
+  const [asOfDate, setAsOfDate] = useState<string>(() => new Date().toISOString().slice(0, 10));
+  const [asOfTime, setAsOfTime] = useState<string>('');
 
   // Scan execution state
   const [rows, setRows] = useState<ScannerResultRow[]>([]);
@@ -268,6 +271,8 @@ export function DiscoverScannersView({
           exchange: 'NSE',
           timeframe: effTf,
           backend: 'auto',
+          as_of_date: scanDateMode === 'as_of' && asOfDate ? asOfDate : undefined,
+          as_of_time: scanDateMode === 'as_of' && asOfTime ? asOfTime : undefined,
         };
         if (item.engine === 'python' && Object.keys(effParams).length > 0) {
           payload.params = effParams;
@@ -289,7 +294,7 @@ export function DiscoverScannersView({
             : [];
         setRows(resRows);
         setColumns(Array.isArray(body.columns) ? body.columns : []);
-        setScannedAt(body.generated_at_ist || body.as_of_date || new Date().toISOString());
+        setScannedAt(body.generated_at_ist || body.as_of_datetime || body.as_of_date || new Date().toISOString());
         setTotalScanned(body.total_scanned ?? body.symbols_scanned ?? body.scanned_count);
       } catch (err) {
         setError(err instanceof Error ? err.message : 'Scan failed.');
@@ -298,7 +303,7 @@ export function DiscoverScannersView({
         setLoading(false);
       }
     },
-    [parseScanTarget, pyParams, stopLiveWs, tfOverride]
+    [asOfDate, asOfTime, parseScanTarget, pyParams, scanDateMode, stopLiveWs, tfOverride]
   );
 
   useEffect(() => {
@@ -325,6 +330,9 @@ export function DiscoverScannersView({
 
   const startLiveWs = async () => {
     if (!selected) return;
+    if (scanDateMode === 'as_of') {
+      setScanDateMode('latest');
+    }
     await stopLiveWs();
     setError('');
     setLiveTickCount(0);
@@ -673,6 +681,66 @@ export function DiscoverScannersView({
                 </div>
               </div>
 
+              {/* Universal Point-in-Time As-Of Date & Time (IST) Bar */}
+              <div className="flex flex-wrap items-center gap-2 border-t border-slate-800/80 pt-2.5">
+                <span className="text-[11px] font-semibold text-slate-400">Point-in-Time:</span>
+                <div className="inline-flex rounded-md border border-slate-700 bg-[#0b1120] p-0.5">
+                  <button
+                    type="button"
+                    onClick={() => setScanDateMode('latest')}
+                    className={`min-h-[26px] rounded px-2.5 text-[11px] font-semibold ${
+                      scanDateMode === 'latest'
+                        ? 'bg-sky-500 text-slate-950'
+                        : 'text-slate-400 hover:text-slate-100'
+                    }`}
+                  >
+                    Latest
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setScanDateMode('as_of')}
+                    className={`min-h-[26px] rounded px-2.5 text-[11px] font-semibold ${
+                      scanDateMode === 'as_of'
+                        ? 'bg-amber-400 text-slate-950'
+                        : 'text-slate-400 hover:text-slate-100'
+                    }`}
+                  >
+                    As-of Date / Time
+                  </button>
+                </div>
+                {scanDateMode === 'as_of' && (
+                  <>
+                    <input
+                      type="date"
+                      value={asOfDate}
+                      onChange={(e) => setAsOfDate(e.target.value)}
+                      aria-label="As-of date"
+                      className="min-h-[30px] rounded-md border border-amber-600/70 bg-[#0b1120] px-2 font-mono text-xs text-amber-200 focus:border-amber-400 focus:outline-none"
+                    />
+                    <input
+                      type="time"
+                      value={asOfTime}
+                      onChange={(e) => setAsOfTime(e.target.value)}
+                      aria-label="As-of time (IST)"
+                      title="Optional intraday cutoff time in IST (e.g. 10:30)"
+                      className="min-h-[30px] rounded-md border border-amber-600/70 bg-[#0b1120] px-2 font-mono text-xs text-amber-200 focus:border-amber-400 focus:outline-none"
+                    />
+                    <span className="font-mono text-[10px] text-slate-500">
+                      {asOfTime ? 'IST cutoff' : 'Time optional (IST)'}
+                    </span>
+                    {asOfTime && (
+                      <button
+                        type="button"
+                        onClick={() => setAsOfTime('')}
+                        className="rounded border border-slate-700 bg-[#0b1120] px-1.5 py-0.5 text-[10px] text-slate-400 hover:text-slate-100"
+                      >
+                        EOD
+                      </button>
+                    )}
+                  </>
+                )}
+              </div>
+
               {selected.engine === 'python' && selected.pySpec?.params && selected.pySpec.params.length > 0 && (
                 <div className="grid grid-cols-2 gap-2.5 border-t border-slate-800/80 pt-3 sm:grid-cols-3 lg:grid-cols-5">
                   {selected.pySpec.params.map((spec) => {
@@ -738,6 +806,8 @@ export function DiscoverScannersView({
             loading={loading}
             error={error}
             scannedAt={scannedAt}
+            asOfDate={scanDateMode === 'as_of' ? asOfDate : undefined}
+            asOfTime={scanDateMode === 'as_of' && asOfTime ? asOfTime : undefined}
             isLive={Boolean(liveSessionId)}
             liveTickCount={liveTickCount}
             liveStatusText={liveStatusText}
