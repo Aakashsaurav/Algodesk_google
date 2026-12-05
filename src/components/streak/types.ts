@@ -115,13 +115,17 @@ export interface DiscoverItem {
 export interface ParamSpecMeta {
   name: string;
   label: string;
-  kind: string;
+  kind?: string;
+  type?: 'int' | 'float' | 'bool' | 'str';
   default: number | string | boolean;
   min?: number;
   max?: number;
+  min_val?: number | null;
+  max_val?: number | null;
   step?: number;
-  options?: string[];
+  options?: string[] | null;
   help?: string;
+  description?: string;
 }
 
 export interface PluginContractStatus {

@@ -63,16 +63,30 @@ function formatTfLabel(tf?: string): string {
   switch (tf) {
     case '1minute':
       return '1 Min';
+    case '3minute':
+      return '3 Min';
     case '5minute':
       return '5 Min';
     case '15minute':
       return '15 Min';
+    case '30minute':
+      return '30 Min';
     case '60minute':
       return '1 Hour';
     default:
       return '1 Day';
   }
 }
+
+const RUNTIME_TF_OPTIONS = [
+  { value: '1minute', label: '1 Min' },
+  { value: '3minute', label: '3 Min' },
+  { value: '5minute', label: '5 Min' },
+  { value: '15minute', label: '15 Min' },
+  { value: '30minute', label: '30 Min' },
+  { value: '60minute', label: '1 Hour' },
+  { value: '1day', label: '1 Day' },
+];
 
 function summarizeGroup(group?: VisualConditionGroup): string[] {
   if (!group || !group.conditions?.length) return ['No conditions defined.'];
@@ -111,6 +125,8 @@ export function DiscoverScannersView({
   const [activeTab, setActiveTab] = useState('all');
   const [scanOnKey, setScanOnKey] = useState<string>('universe:DEFAULT_WATCHLIST');
   const [selectedKey, setSelectedKey] = useState<string>('');
+  const [tfOverride, setTfOverride] = useState<string>('1day');
+  const [pyParams, setPyParams] = useState<Record<string, number | string | boolean>>({});
 
   // Scan execution state
   const [rows, setRows] = useState<ScannerResultRow[]>([]);
@@ -149,17 +165,20 @@ export function DiscoverScannersView({
         universe: r.universe || 'nifty50',
         rule: r,
       }));
-    const pythons: UnifiedScannerItem[] = (meta.screens || []).map((s) => ({
-      key: `python:${s.id}`,
-      id: s.id,
-      name: s.name,
-      description: s.description || 'Custom Python (.py) scanner plugin',
-      engine: 'python',
-      timeframe: '1day',
-      timeframeLabel: s.supports_multi_timeframe ? 'Multi-TF' : '1 Day',
-      universe: 'nifty50',
-      pySpec: s,
-    }));
+    const pythons: UnifiedScannerItem[] = (meta.screens || []).map((s) => {
+      const defTf = !s.supports_multi_timeframe && s.default_timeframes?.[0] ? s.default_timeframes[0] : '1day';
+      return {
+        key: `python:${s.id}`,
+        id: s.id,
+        name: s.name,
+        description: s.description || 'Custom Python (.py) scanner plugin',
+        engine: 'python',
+        timeframe: defTf,
+        timeframeLabel: s.supports_multi_timeframe ? 'Multi-TF' : formatTfLabel(defTf),
+        universe: 'nifty50',
+        pySpec: s,
+      };
+    });
     return [...visuals, ...pythons];
   }, [meta.visual_rules, meta.screens]);
 
@@ -229,23 +248,32 @@ export function DiscoverScannersView({
   }, [scanOnKey]);
 
   const runSelectedScan = useCallback(
-    async (item: UnifiedScannerItem | null) => {
+    async (
+      item: UnifiedScannerItem | null,
+      overrideTf?: string,
+      overrideParams?: Record<string, number | string | boolean>
+    ) => {
       if (!item) return;
       await stopLiveWs();
       setLoading(true);
       setError('');
       try {
         const target = parseScanTarget();
+        const effTf = overrideTf || tfOverride || item.timeframe || '1day';
+        const effParams = overrideParams ?? pyParams;
         const payload: Record<string, unknown> = {
           screen_id: item.engine === 'python' ? item.id : `visual:${item.id}`,
           universe: target.universe,
           basket_id: target.basket_id,
           exchange: 'NSE',
-          timeframe: item.timeframe || '1day',
+          timeframe: effTf,
           backend: 'auto',
         };
+        if (item.engine === 'python' && Object.keys(effParams).length > 0) {
+          payload.params = effParams;
+        }
         if (item.engine !== 'python' && item.rule) {
-          payload.rule_def = item.rule;
+          payload.rule_def = { ...item.rule, timeframe: effTf };
         }
         const res = await apiFetch('/api/analytics/screener', {
           method: 'POST',
@@ -270,7 +298,7 @@ export function DiscoverScannersView({
         setLoading(false);
       }
     },
-    [parseScanTarget, stopLiveWs]
+    [parseScanTarget, pyParams, stopLiveWs, tfOverride]
   );
 
   useEffect(() => {
@@ -279,11 +307,19 @@ export function DiscoverScannersView({
     }
   }, [selected, selectedKey]);
 
-  // Auto-run scan when selected scanner or Scan On universe changes
+  // Reset default timeframe & parameter values and auto-run when selected scanner or universe changes
   useEffect(() => {
-    if (selected) {
-      void runSelectedScan(selected);
+    if (!selected) return;
+    const nextTf = selected.timeframe || '1day';
+    const nextParams: Record<string, number | string | boolean> = {};
+    if (selected.engine === 'python' && selected.pySpec?.params) {
+      for (const p of selected.pySpec.params) {
+        nextParams[p.name] = p.default;
+      }
     }
+    setTfOverride(nextTf);
+    setPyParams(nextParams);
+    void runSelectedScan(selected, nextTf, nextParams);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [selected?.key, scanOnKey]);
 
@@ -295,16 +331,18 @@ export function DiscoverScannersView({
     setLiveStatusText('Connecting to WebSocket market feed...');
     try {
       const target = parseScanTarget();
+      const effTf = tfOverride || selected.timeframe || '1day';
       const res = await apiFetch('/api/analytics/live-screener/start', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           screen_id: selected.engine === 'python' ? selected.id : `visual:${selected.id}`,
-          rule_def: selected.engine !== 'python' ? selected.rule : undefined,
+          rule_def: selected.engine !== 'python' && selected.rule ? { ...selected.rule, timeframe: effTf } : undefined,
+          params: selected.engine === 'python' && Object.keys(pyParams).length > 0 ? pyParams : undefined,
           universe: target.universe,
           basket_id: target.basket_id,
           exchange: 'NSE',
-          timeframe: selected.timeframe || '1day',
+          timeframe: effTf,
           backend: 'auto',
         }),
       });
@@ -568,56 +606,129 @@ export function DiscoverScannersView({
         {/* Right Detail + Results Pane (8 cols) */}
         <div className="flex flex-col gap-3 lg:col-span-8">
           {selected && (
-            <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-slate-800 bg-[#111827] px-4 py-3.5">
-              <div className="min-w-0">
-                <div className="flex flex-wrap items-center gap-2">
-                  <h3 className="text-base font-bold text-slate-100">{selected.name}</h3>
-                  <span className="font-mono text-xs text-slate-400">
-                    · {selected.timeframeLabel} ·{' '}
-                    {selected.engine === 'python' ? 'Python (.py) Engine' : `${selected.engine === 'advance' ? 'Advance' : 'Basic'} Visual`}
-                  </span>
+            <div className="space-y-3 rounded-xl border border-slate-800 bg-[#111827] px-4 py-3.5">
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div className="min-w-0">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <h3 className="text-base font-bold text-slate-100">{selected.name}</h3>
+                    <span className="font-mono text-xs text-slate-400">
+                      · {selected.pySpec?.supports_multi_timeframe ? 'Multi-TF' : formatTfLabel(tfOverride)} ·{' '}
+                      {selected.engine === 'python' ? 'Python (.py) Engine' : `${selected.engine === 'advance' ? 'Advance' : 'Basic'} Visual`}
+                    </span>
+                  </div>
+                  <p className="mt-0.5 text-xs text-slate-400">{selected.description}</p>
                 </div>
-                <p className="mt-0.5 text-xs text-slate-400">{selected.description}</p>
+
+                <div className="flex flex-wrap items-center gap-2">
+                  {!selected.pySpec?.supports_multi_timeframe && (
+                    <select
+                      value={tfOverride}
+                      onChange={(e) => setTfOverride(e.target.value)}
+                      aria-label="Scanner timeframe"
+                      className="min-h-[34px] rounded-lg border border-slate-700 bg-[#0b1120] px-2.5 font-mono text-xs text-slate-100 focus:border-sky-400 focus:outline-none"
+                    >
+                      {RUNTIME_TF_OPTIONS.map((opt) => (
+                        <option key={opt.value} value={opt.value}>
+                          TF: {opt.label}
+                        </option>
+                      ))}
+                    </select>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => setConditionsModalOpen(true)}
+                    className="inline-flex min-h-[34px] items-center gap-1.5 rounded-lg border border-slate-700 bg-[#0b1120] px-3 text-xs font-semibold text-slate-200 hover:border-sky-400"
+                  >
+                    <Eye className="h-3.5 w-3.5 text-sky-400" />
+                    <span>View Conditions</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void runSelectedScan(selected)}
+                    disabled={loading}
+                    className="inline-flex min-h-[34px] items-center gap-1.5 rounded-lg border border-sky-700/70 bg-sky-950/30 px-3 text-xs font-semibold text-sky-300 hover:border-sky-400 disabled:opacity-50"
+                  >
+                    <Play className="h-3.5 w-3.5" />
+                    <span>{loading ? 'Scanning...' : 'Run Scan'}</span>
+                  </button>
+                  {liveSessionId ? (
+                    <button
+                      type="button"
+                      onClick={() => void stopLiveWs()}
+                      className="inline-flex min-h-[34px] items-center gap-1.5 rounded-lg bg-red-600 px-3 text-xs font-semibold text-white hover:bg-red-500"
+                    >
+                      <Square className="h-3 w-3" />
+                      <span>Stop Live WS</span>
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={() => void startLiveWs()}
+                      className="inline-flex min-h-[34px] items-center gap-1.5 rounded-lg border border-emerald-700/70 bg-emerald-950/30 px-3 text-xs font-semibold text-emerald-300 hover:border-emerald-400"
+                    >
+                      <Radio className="h-3.5 w-3.5" />
+                      <span>Live WS</span>
+                    </button>
+                  )}
+                </div>
               </div>
 
-              <div className="flex flex-wrap items-center gap-2">
-                <button
-                  type="button"
-                  onClick={() => setConditionsModalOpen(true)}
-                  className="inline-flex min-h-[34px] items-center gap-1.5 rounded-lg border border-slate-700 bg-[#0b1120] px-3 text-xs font-semibold text-slate-200 hover:border-sky-400"
-                >
-                  <Eye className="h-3.5 w-3.5 text-sky-400" />
-                  <span>View Conditions</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={() => void runSelectedScan(selected)}
-                  disabled={loading}
-                  className="inline-flex min-h-[34px] items-center gap-1.5 rounded-lg border border-sky-700/70 bg-sky-950/30 px-3 text-xs font-semibold text-sky-300 hover:border-sky-400 disabled:opacity-50"
-                >
-                  <Play className="h-3.5 w-3.5" />
-                  <span>{loading ? 'Scanning...' : 'Run Scan'}</span>
-                </button>
-                {liveSessionId ? (
-                  <button
-                    type="button"
-                    onClick={() => void stopLiveWs()}
-                    className="inline-flex min-h-[34px] items-center gap-1.5 rounded-lg bg-red-600 px-3 text-xs font-semibold text-white hover:bg-red-500"
-                  >
-                    <Square className="h-3 w-3" />
-                    <span>Stop Live WS</span>
-                  </button>
-                ) : (
-                  <button
-                    type="button"
-                    onClick={() => void startLiveWs()}
-                    className="inline-flex min-h-[34px] items-center gap-1.5 rounded-lg border border-emerald-700/70 bg-emerald-950/30 px-3 text-xs font-semibold text-emerald-300 hover:border-emerald-400"
-                  >
-                    <Radio className="h-3.5 w-3.5" />
-                    <span>Live WS</span>
-                  </button>
-                )}
-              </div>
+              {selected.engine === 'python' && selected.pySpec?.params && selected.pySpec.params.length > 0 && (
+                <div className="grid grid-cols-2 gap-2.5 border-t border-slate-800/80 pt-3 sm:grid-cols-3 lg:grid-cols-5">
+                  {selected.pySpec.params.map((spec) => {
+                    const pType = spec.type || spec.kind || 'float';
+                    const minV = spec.min_val ?? spec.min ?? undefined;
+                    const maxV = spec.max_val ?? spec.max ?? undefined;
+                    return (
+                      <div key={`disc-${spec.name}`}>
+                        <label className="mb-1 block text-[11px] text-slate-400">{spec.label}</label>
+                        {pType === 'bool' ? (
+                          <label className="flex min-h-[32px] cursor-pointer items-center gap-2 rounded border border-slate-700 bg-[#0b1120] px-2 text-xs text-slate-200">
+                            <input
+                              type="checkbox"
+                              checked={Boolean(pyParams[spec.name] ?? spec.default)}
+                              onChange={(e) =>
+                                setPyParams((prev) => ({ ...prev, [spec.name]: e.target.checked }))
+                              }
+                              className="h-3.5 w-3.5 accent-sky-400"
+                            />
+                            <span>Enabled</span>
+                          </label>
+                        ) : spec.options && spec.options.length > 0 ? (
+                          <select
+                            value={String(pyParams[spec.name] ?? spec.default)}
+                            onChange={(e) =>
+                              setPyParams((prev) => ({ ...prev, [spec.name]: e.target.value }))
+                            }
+                            className="min-h-[32px] w-full rounded border border-slate-700 bg-[#0b1120] px-2 py-1 font-mono text-xs text-slate-100 focus:border-sky-400 focus:outline-none"
+                          >
+                            {spec.options.map((opt) => (
+                              <option key={opt} value={opt}>
+                                {opt}
+                              </option>
+                            ))}
+                          </select>
+                        ) : (
+                          <input
+                            type={pType === 'str' ? 'text' : 'number'}
+                            min={minV}
+                            max={maxV}
+                            step={spec.step ?? (pType === 'int' ? 1 : 0.1)}
+                            value={String(pyParams[spec.name] ?? spec.default)}
+                            onChange={(e) =>
+                              setPyParams((prev) => ({
+                                ...prev,
+                                [spec.name]: pType === 'str' ? e.target.value : Number(e.target.value),
+                              }))
+                            }
+                            className="min-h-[32px] w-full rounded border border-slate-700 bg-[#0b1120] px-2 py-1 font-mono text-xs text-slate-100 focus:border-sky-400 focus:outline-none"
+                          />
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
             </div>
           )}
 

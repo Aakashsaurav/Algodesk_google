@@ -25,6 +25,7 @@ class ParamSpec:
     max_val: Optional[float] = None
     step: Optional[float] = None
     description: str = ""
+    options: Optional[List[str]] = None
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
@@ -65,7 +66,18 @@ class ParamSpec:
                     f"(allowed range: [{self.min_val}, {self.max_val}])."
                 )
             return val_f, warn
-        return str(raw).strip(), None
+        sval = str(raw).strip()
+        if self.options:
+            lower_map = {str(opt).strip().lower(): str(opt) for opt in self.options}
+            matched_opt = lower_map.get(sval.lower())
+            if matched_opt is not None:
+                return matched_opt, None
+            return (
+                self.default,
+                f"Parameter '{self.name}' value '{sval}' is not in allowed options {list(self.options)}; "
+                f"using default '{self.default}'.",
+            )
+        return sval, None
 
     def coerce(self, raw: Any) -> Any:
         val, _ = self.coerce_with_warning(raw)

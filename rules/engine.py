@@ -1225,6 +1225,45 @@ _SEED_VISUAL_RULES: List[Dict[str, Any]] = [
             ],
         },
     },
+    {
+        "id": "vis_scan_range_breakout",
+        "kind": "screen",
+        "mode": "visual",
+        "builder_mode": "advance",
+        "name": "Range Breakout (Volume Surge)",
+        "description": "Volume > 3x SMA(Volume, 15) AND (Close > Max of prior 15 Highs OR Close < Min of prior 15 Lows). Timeframe and multiples are editable.",
+        "universe": "NIFTY_50",
+        "timeframe": "5minute",
+        "chart_type": "candlestick",
+        "entry": {
+            "logic": "AND",
+            "conditions": [
+                {
+                    "left": {"type": "volume", "offset": 0},
+                    "operator": ">",
+                    "right": {"type": "vol_sma", "period": 15, "multiplier": 3.0, "offset": 0},
+                    "enabled": True,
+                },
+                {
+                    "logic": "OR",
+                    "conditions": [
+                        {
+                            "left": {"type": "close", "offset": 0},
+                            "operator": ">",
+                            "right": {"type": "rolling_high", "period": 15, "offset": 0},
+                            "enabled": True,
+                        },
+                        {
+                            "left": {"type": "close", "offset": 0},
+                            "operator": "<",
+                            "right": {"type": "rolling_low", "period": 15, "offset": 0},
+                            "enabled": True,
+                        },
+                    ],
+                },
+            ],
+        },
+    },
 ]
 
 

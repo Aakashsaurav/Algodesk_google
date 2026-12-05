@@ -25,6 +25,7 @@ interface ParamSpec {
   max_val?: number | null;
   step?: number | null;
   description?: string;
+  options?: string[] | null;
 }
 
 interface ColumnSpec {
@@ -366,6 +367,15 @@ function srEventToneClass(eventName: string): string {
 const FALLBACK_SCREENS: ScreenMeta[] = [
   { id: 'all_metrics', name: 'All Watchlist Metrics', description: '', category: '', min_bars: 15, params: [] },
   { id: 'momentum_breakout', name: 'Momentum Breakout', description: '', category: '', min_bars: 50, params: [] },
+  {
+    id: 'range_breakout',
+    name: 'Range Breakout (Volume Surge)',
+    description: '',
+    category: 'breakout',
+    min_bars: 20,
+    default_timeframes: ['5minute'],
+    params: [],
+  },
   { id: 'vcp_contraction', name: 'VCP Contraction', description: '', category: '', min_bars: 30, params: [] },
   { id: 'oversold_rebound', name: 'Oversold Mean Reversion', description: '', category: '', min_bars: 20, params: [] },
   { id: 'trend_following', name: 'Uptrend Alignment (EMA + ADX)', description: '', category: '', min_bars: 50, params: [] },
@@ -641,6 +651,12 @@ export function AnalyticsConsole({
     setScParams(defaults);
     if (activeScreenMeta.supports_multi_timeframe && activeScreenMeta.default_timeframes?.length) {
       setScSelectedTfs(activeScreenMeta.default_timeframes);
+    } else if (!activeScreenMeta.supports_multi_timeframe && activeScreenMeta.default_timeframes?.length === 1) {
+      const m = /^(\d+)(minute|day)$/i.exec(activeScreenMeta.default_timeframes[0].trim());
+      if (m) {
+        setScTfNum(m[1]);
+        setScTfUnit(m[2].toLowerCase() === 'minute' ? 'minute' : 'day');
+      }
     }
   }, [activeScreenMeta]);
 
@@ -651,6 +667,13 @@ export function AnalyticsConsole({
       defaults[p.name] = p.default;
     }
     setLsParams(defaults);
+    if (!activeLiveScreenMeta.supports_multi_timeframe && activeLiveScreenMeta.default_timeframes?.length === 1) {
+      const m = /^(\d+)(minute|day)$/i.exec(activeLiveScreenMeta.default_timeframes[0].trim());
+      if (m) {
+        setLsTfNum(m[1]);
+        setLsTfUnit(m[2].toLowerCase() === 'minute' ? 'minute' : 'day');
+      }
+    }
   }, [activeLiveScreenMeta]);
 
   useEffect(() => {
@@ -1528,6 +1551,23 @@ export function AnalyticsConsole({
                         />
                         <span>Enabled</span>
                       </label>
+                    ) : spec.options && spec.options.length > 0 ? (
+                      <select
+                        value={String(scParams[spec.name] ?? spec.default)}
+                        onChange={(e) =>
+                          setScParams((prev) => ({
+                            ...prev,
+                            [spec.name]: e.target.value,
+                          }))
+                        }
+                        className="min-h-[34px] w-full rounded border border-slate-700 bg-[#111827] px-2.5 py-1 font-mono text-xs text-slate-100 focus:border-sky-400 focus:outline-none"
+                      >
+                        {spec.options.map((opt) => (
+                          <option key={opt} value={opt}>
+                            {opt}
+                          </option>
+                        ))}
+                      </select>
                     ) : (
                       <input
                         type={spec.type === 'str' ? 'text' : 'number'}
@@ -2319,6 +2359,23 @@ export function AnalyticsConsole({
                         />
                         <span>Enabled</span>
                       </label>
+                    ) : spec.options && spec.options.length > 0 ? (
+                      <select
+                        value={String(lsParams[spec.name] ?? spec.default)}
+                        onChange={(e) =>
+                          setLsParams((prev) => ({
+                            ...prev,
+                            [spec.name]: e.target.value,
+                          }))
+                        }
+                        className="min-h-[34px] w-full rounded border border-slate-700 bg-[#111827] px-2.5 py-1 font-mono text-xs text-slate-100 focus:border-emerald-400 focus:outline-none"
+                      >
+                        {spec.options.map((opt) => (
+                          <option key={opt} value={opt}>
+                            {opt}
+                          </option>
+                        ))}
+                      </select>
                     ) : (
                       <input
                         type={spec.type === 'str' ? 'text' : 'number'}
