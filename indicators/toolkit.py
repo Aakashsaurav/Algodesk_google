@@ -134,6 +134,14 @@ def _to_clean_list(seq: Any, expected_len: int) -> List[Optional[float]]:
     return out
 
 
+def _mask_warmup(series: List[Optional[float]], first_valid_idx: int) -> List[Optional[float]]:
+    """Mask indices strictly before `first_valid_idx` to None so all backends share identical warm-up semantics."""
+    cutoff = max(0, min(len(series), int(first_valid_idx)))
+    if cutoff == 0:
+        return series
+    return [None if i < cutoff else series[i] for i in range(len(series))]
+
+
 # ── Pure O(N) Built-In Fallbacks ──────────────────────────────────────────────
 
 
@@ -380,17 +388,28 @@ def compute_stoch_series(
     candles: List[Dict[str, Any]],
     k_period: int = 14,
     d_period: int = 3,
+    smooth_k: int = 3,
 ) -> Dict[str, List[Optional[float]]]:
+    """
+    Compute Stochastic Oscillator matching TA-Lib conventions:
+    - Default `smooth_k=3` computes **Slow Stochastic** (`STOCH(14, 3, 0, 3, 0)`):
+      raw %K smoothed by SMA(`smooth_k`), then %D = SMA(`d_period`) of slow %K.
+    - `smooth_k=1` computes **Fast Stochastic** (`STOCHF(14, 3, 0)`).
+    - When `highest_high == lowest_low`, raw %K = `0.0` (matching TA-Lib).
+    """
     n = len(candles)
     k_out: List[Optional[float]] = [None] * n
     d_out: List[Optional[float]] = [None] * n
     if n < k_period or k_period <= 0:
         return {"k": k_out, "d": d_out}
+    eff_smooth = max(1, int(smooth_k))
+    eff_d = max(1, int(d_period))
+
     highs = [float(c["high"]) for c in candles]
     lows = [float(c["low"]) for c in candles]
     dq_max: deque[int] = deque()
     dq_min: deque[int] = deque()
-    k_valid: List[Tuple[int, float]] = []
+    raw_k_valid: List[Tuple[int, float]] = []
     for i in range(n):
         while dq_max and highs[dq_max[-1]] <= highs[i]:
             dq_max.pop()
@@ -406,15 +425,36 @@ def compute_stoch_series(
             hh = highs[dq_max[0]]
             ll = lows[dq_min[0]]
             c_i = float(candles[i]["close"])
-            kv = ((c_i - ll) / (hh - ll)) * 100.0 if hh > ll else 50.0
-            k_out[i] = kv
-            k_valid.append((i, kv))
-    if len(k_valid) >= d_period and d_period > 0:
-        win = sum(x[1] for x in k_valid[:d_period])
-        d_out[k_valid[d_period - 1][0]] = win / float(d_period)
-        for j in range(d_period, len(k_valid)):
-            win += k_valid[j][1] - k_valid[j - d_period][1]
-            d_out[k_valid[j][0]] = win / float(d_period)
+            kv = ((c_i - ll) / (hh - ll)) * 100.0 if hh > ll else 0.0
+            raw_k_valid.append((i, kv))
+
+    # Smooth raw %K with SMA(smooth_k)
+    k_valid: List[Tuple[int, float]] = []
+    if eff_smooth == 1:
+        for idx_i, kv in raw_k_valid:
+            k_out[idx_i] = kv
+            k_valid.append((idx_i, kv))
+    elif len(raw_k_valid) >= eff_smooth:
+        win = sum(x[1] for x in raw_k_valid[:eff_smooth])
+        idx_first = raw_k_valid[eff_smooth - 1][0]
+        val_first = win / float(eff_smooth)
+        k_out[idx_first] = val_first
+        k_valid.append((idx_first, val_first))
+        for j in range(eff_smooth, len(raw_k_valid)):
+            win += raw_k_valid[j][1] - raw_k_valid[j - eff_smooth][1]
+            idx_j = raw_k_valid[j][0]
+            val_j = win / float(eff_smooth)
+            k_out[idx_j] = val_j
+            k_valid.append((idx_j, val_j))
+
+    # %D = SMA(d_period) of smoothed %K
+    if len(k_valid) >= eff_d:
+        win_d = sum(x[1] for x in k_valid[:eff_d])
+        d_out[k_valid[eff_d - 1][0]] = win_d / float(eff_d)
+        for j in range(eff_d, len(k_valid)):
+            win_d += k_valid[j][1] - k_valid[j - eff_d][1]
+            d_out[k_valid[j][0]] = win_d / float(eff_d)
+
     return {"k": k_out, "d": d_out}
 
 
@@ -430,13 +470,40 @@ def compute_roc_series(closes: List[float], period: int = 10) -> List[Optional[f
     return out
 
 
-def rolling_extrema(values: List[float], window: int, find_max: bool) -> List[Optional[float]]:
-    """Monotonic deque O(N) rolling high/low over strictly previous `window` bars."""
+def rolling_extrema(
+    values: List[float],
+    window: int,
+    find_max: bool,
+    *,
+    include_current: bool = False,
+) -> List[Optional[float]]:
+    """
+    Monotonic deque O(N) rolling high/low.
+    - `include_current=False` (default): strictly previous `window` bars `[i - window, i - 1]`
+      (causal breakout reference without self-inclusion).
+    - `include_current=True`: inclusive window `[i - window + 1, i]` (matches Donchian / pandas `.rolling(window)`).
+    """
     n = len(values)
     out: List[Optional[float]] = [None] * n
     if window <= 0 or n == 0:
         return out
     dq: deque[int] = deque()
+    if include_current:
+        for i in range(n):
+            val_add = values[i]
+            if find_max:
+                while dq and values[dq[-1]] <= val_add:
+                    dq.pop()
+            else:
+                while dq and values[dq[-1]] >= val_add:
+                    dq.pop()
+            dq.append(i)
+            while dq and dq[0] <= i - window:
+                dq.popleft()
+            if i >= window - 1 and dq:
+                out[i] = values[dq[0]]
+        return out
+
     for i in range(n):
         if i >= 1:
             idx_add = i - 1
@@ -555,11 +622,13 @@ class IndicatorToolkit:
         return self._np.asarray(data, dtype=float)
 
     def _use(self, lib_name: str) -> bool:
-        if self.backend_pref == "builtin":
+        # Canonical builtin implementation is used for both "auto" and "builtin" so
+        # installing/removing external libraries never silently changes indicator numbers.
+        # External backends ("talib", "pandas_ta", "ta") remain available via explicit opt-in
+        # and cross-verification.
+        if self.backend_pref in {"builtin", "auto"}:
             return False
-        if self.backend_pref != "auto":
-            return self.backend_pref == lib_name
-        return True
+        return self.backend_pref == lib_name
 
     def _record_series(self, label: str, values: List[Optional[float]]) -> None:
         if label not in self.recorded_series:
@@ -584,6 +653,7 @@ class IndicatorToolkit:
             out = _to_clean_list(s.tolist(), self.n)
         if out is None:
             out = compute_sma_series(self.closes, period)
+        out = _mask_warmup(out, period - 1)
         self._cache[key] = out
         self._record_series(f"SMA({period})", out)
         return out
@@ -604,6 +674,7 @@ class IndicatorToolkit:
             out = _to_clean_list(s.tolist(), self.n)
         if out is None:
             out = compute_ema_series(self.closes, period)
+        out = _mask_warmup(out, period - 1)
         self._cache[key] = out
         self._record_series(f"EMA({period})", out)
         return out
@@ -624,6 +695,7 @@ class IndicatorToolkit:
             out = _to_clean_list(s.tolist(), self.n)
         if out is None:
             out = compute_rsi_wilder_series(self.closes, period)
+        out = _mask_warmup(out, period)
         self._cache[key] = out
         self._record_series(f"RSI({period})", out)
         return out
@@ -659,11 +731,8 @@ class IndicatorToolkit:
             ).average_true_range()
             atr_vals = _to_clean_list(s.tolist(), self.n)
         if atr_vals is None:
-            res = compute_atr_series(self.candles, period)
-            self._cache[key] = res
-            self._record_series(f"ATR({period})", res[0])
-            self._record_series(f"ATR_Pct({period})", res[1])
-            return res
+            atr_vals, _ = compute_atr_series(self.candles, period)
+        atr_vals = _mask_warmup(atr_vals, period - 1)
         atr_pct = [
             ((atr_vals[i] / self.closes[i]) * 100.0 if (atr_vals[i] is not None and self.closes[i] > 0) else None)
             for i in range(self.n)
@@ -713,6 +782,12 @@ class IndicatorToolkit:
             }
         if out is None:
             out = compute_macd_series(self.closes, fast=fast, slow=slow, signal=signal)
+        sig_warmup = max(0, (slow - 1) + (signal - 1))
+        out = {
+            "macd": _mask_warmup(out["macd"], slow - 1),
+            "signal": _mask_warmup(out["signal"], sig_warmup),
+            "hist": _mask_warmup(out["hist"], sig_warmup),
+        }
         self._cache[key] = out
         self._record_series(f"MACD({fast},{slow},{signal})", out["macd"])
         self._record_series(f"MACD_Signal({fast},{slow},{signal})", out["signal"])
@@ -757,6 +832,11 @@ class IndicatorToolkit:
             }
         if out is None:
             out = compute_bbands_series(self.closes, period=period, std_dev=std_dev)
+        out = {
+            "upper": _mask_warmup(out["upper"], period - 1),
+            "middle": _mask_warmup(out["middle"], period - 1),
+            "lower": _mask_warmup(out["lower"], period - 1),
+        }
         self._cache[key] = out
         self._record_series(f"BB_Upper({period},{std_dev:g})", out["upper"])
         self._record_series(f"BB_Middle({period},{std_dev:g})", out["middle"])
@@ -801,21 +881,73 @@ class IndicatorToolkit:
             }
         if out is None:
             out = compute_adx_series(self.candles, period=period)
+        out = {
+            "adx": _mask_warmup(out["adx"], max(0, 2 * period - 1)),
+            "plus_di": _mask_warmup(out["plus_di"], period),
+            "minus_di": _mask_warmup(out["minus_di"], period),
+        }
         self._cache[key] = out
         self._record_series(f"ADX({period})", out["adx"])
         self._record_series(f"Plus_DI({period})", out["plus_di"])
         self._record_series(f"Minus_DI({period})", out["minus_di"])
         return out
 
-    def stoch(self, k_period: int = 14, d_period: int = 3) -> Dict[str, List[Optional[float]]]:
-        key = ("stoch", k_period, d_period)
+    def stoch(
+        self,
+        k_period: int = 14,
+        d_period: int = 3,
+        smooth_k: int = 3,
+    ) -> Dict[str, List[Optional[float]]]:
+        """
+        Compute Stochastic Oscillator.
+        Defaults to **Slow Stochastic** (`k_period=14, smooth_k=3, d_period=3`), matching
+        TA-Lib `STOCH(14, 3, 0, 3, 0)`. Pass `smooth_k=1` for Fast Stochastic (`STOCHF`).
+        """
+        eff_smooth = max(1, int(smooth_k))
+        key = ("stoch", k_period, d_period, eff_smooth)
         if key in self._cache:
             return self._cache[key]
-        res = compute_stoch_series(self.candles, k_period=k_period, d_period=d_period)
-        self._cache[key] = res
-        self._record_series(f"Stoch_K({k_period},{d_period})", res["k"])
-        self._record_series(f"Stoch_D({k_period},{d_period})", res["d"])
-        return res
+        out: Optional[Dict[str, List[Optional[float]]]] = None
+        if self.has_talib and self._use("talib"):
+            if eff_smooth == 1:
+                fk, fd = self._talib.STOCHF(
+                    self._np_arr(self.highs),
+                    self._np_arr(self.lows),
+                    self._np_arr(self.closes),
+                    fastk_period=k_period,
+                    fastd_period=d_period,
+                    fastd_matype=0,
+                )
+                out = {"k": _to_clean_list(fk, self.n), "d": _to_clean_list(fd, self.n)}
+            else:
+                sk, sd = self._talib.STOCH(
+                    self._np_arr(self.highs),
+                    self._np_arr(self.lows),
+                    self._np_arr(self.closes),
+                    fastk_period=k_period,
+                    slowk_period=eff_smooth,
+                    slowk_matype=0,
+                    slowd_period=d_period,
+                    slowd_matype=0,
+                )
+                out = {"k": _to_clean_list(sk, self.n), "d": _to_clean_list(sd, self.n)}
+        if out is None:
+            out = compute_stoch_series(
+                self.candles,
+                k_period=k_period,
+                d_period=d_period,
+                smooth_k=eff_smooth,
+            )
+        k_warm = max(0, (k_period - 1) + (eff_smooth - 1))
+        d_warm = max(0, k_warm + (d_period - 1))
+        out = {
+            "k": _mask_warmup(out["k"], k_warm),
+            "d": _mask_warmup(out["d"], d_warm),
+        }
+        self._cache[key] = out
+        self._record_series(f"Stoch_K({k_period},{eff_smooth},{d_period})", out["k"])
+        self._record_series(f"Stoch_D({k_period},{eff_smooth},{d_period})", out["d"])
+        return out
 
     def roc(self, period: int = 10) -> List[Optional[float]]:
         key = ("roc", period)
@@ -829,22 +961,58 @@ class IndicatorToolkit:
             out = _to_clean_list(s.tolist(), self.n)
         if out is None:
             out = compute_roc_series(self.closes, period=period)
+        out = _mask_warmup(out, period)
         self._cache[key] = out
         self._record_series(f"ROC({period})", out)
         return out
 
-    def rolling_high(self, window: int) -> List[Optional[float]]:
-        key = ("rolling_high", window)
+    def rolling_high(self, window: int, include_current: bool = False) -> List[Optional[float]]:
+        """
+        Rolling highest high over `window` bars.
+        - `include_current=False` (default): strictly prior `window` bars `[i - window, i - 1]` (breakout reference).
+        - `include_current=True`: inclusive window `[i - window + 1, i]` (matches Donchian / pandas `.rolling().max()`).
+        """
+        key = ("rolling_high", window, bool(include_current))
         if key not in self._cache:
-            self._cache[key] = rolling_extrema(self.highs, window, find_max=True)
-            self._record_series(f"RollingHigh({window})", self._cache[key])
+            self._cache[key] = rolling_extrema(
+                self.highs, window, find_max=True, include_current=bool(include_current)
+            )
+            suffix = ",inc" if include_current else ""
+            self._record_series(f"RollingHigh({window}{suffix})", self._cache[key])
         return self._cache[key]
 
-    def rolling_low(self, window: int) -> List[Optional[float]]:
-        key = ("rolling_low", window)
+    def rolling_low(self, window: int, include_current: bool = False) -> List[Optional[float]]:
+        """
+        Rolling lowest low over `window` bars.
+        - `include_current=False` (default): strictly prior `window` bars `[i - window, i - 1]` (breakdown reference).
+        - `include_current=True`: inclusive window `[i - window + 1, i]` (matches Donchian / pandas `.rolling().min()`).
+        """
+        key = ("rolling_low", window, bool(include_current))
         if key not in self._cache:
-            self._cache[key] = rolling_extrema(self.lows, window, find_max=False)
-            self._record_series(f"RollingLow({window})", self._cache[key])
+            self._cache[key] = rolling_extrema(
+                self.lows, window, find_max=False, include_current=bool(include_current)
+            )
+            suffix = ",inc" if include_current else ""
+            self._record_series(f"RollingLow({window}{suffix})", self._cache[key])
+        return self._cache[key]
+
+    def custom(self, indicator_id: str, **params: Any) -> Dict[str, List[Optional[float]]]:
+        """
+        Invoke a registered custom `BaseIndicator` plugin by ID and cache/record its output series.
+        """
+        from indicators.registry import indicator_registry
+
+        ind = indicator_registry.get(indicator_id)
+        resolved = ind.resolve_params(params)
+        key = ("custom", ind.id, tuple(sorted(resolved.items())))
+        if key not in self._cache:
+            res = ind.compute(self.candles, resolved)
+            if not isinstance(res, dict):
+                raise ValueError(f"Custom indicator '{ind.id}' must return a dict of series.")
+            self._cache[key] = res
+            for s_name, s_vals in res.items():
+                if isinstance(s_vals, list) and len(s_vals) == self.n:
+                    self._record_series(f"{ind.id}.{s_name}", s_vals)
         return self._cache[key]
 
     def vcp(self) -> Dict[str, Optional[float]]:

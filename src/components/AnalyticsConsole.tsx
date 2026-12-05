@@ -396,9 +396,9 @@ function buildTimeframeString(numRaw: string, unit: 'minute' | 'day'): string {
 }
 
 const DEFAULT_FALLBACK_COLUMNS: ColumnSpec[] = [
-  { key: 'ema20', label: 'EMA 20', fmt: 'price', decimals: 2, align: 'right' },
-  { key: 'ema50', label: 'EMA 50', fmt: 'price', decimals: 2, align: 'right' },
-  { key: 'rsi14', label: 'RSI (14)', fmt: 'number', decimals: 1, align: 'right' },
+  { key: 'ema_20', label: 'EMA 20', fmt: 'price', decimals: 2, align: 'right' },
+  { key: 'ema_50', label: 'EMA 50', fmt: 'price', decimals: 2, align: 'right' },
+  { key: 'rsi_14', label: 'RSI (14)', fmt: 'number', decimals: 1, align: 'right' },
   { key: 'atr_pct', label: 'ATR%', fmt: 'pct', decimals: 2, align: 'right' },
   { key: 'vol_ratio', label: 'Vol Ratio', fmt: 'ratio', decimals: 2, align: 'right' },
   { key: 'supertrend', label: 'Supertrend', fmt: 'badge', decimals: 0, align: 'left' },

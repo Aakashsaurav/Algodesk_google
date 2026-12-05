@@ -25,16 +25,17 @@ class VcpContractionScreen(BaseScreen):
         ParamSpec("ema_support", "Support EMA Period", "int", 50, min_val=5, max_val=1000, step=1),
     ]
 
-    def required_bars(self, params: Dict[str, Any]) -> int:
-        longest = max(50, int(params.get("ema_support", 50)))
-        return max(65, longest * 4 + 30)
+    def lookback_bars(self, params: Dict[str, Any]) -> int:
+        sup_p = int(params.get("ema_support", 50))
+        return max(350, sup_p * 6 + 30)
 
     def get_columns(self, params: Dict[str, Any]) -> List[ColumnSpec]:
+        sup_p = int(params.get("ema_support", 50))
         return [
             ColumnSpec("range_7d_pct", "7D Range%", "pct", 2),
             ColumnSpec("contraction_ratio", "7D/30D Ratio", "number", 2),
             ColumnSpec("dist_50d_high_pct", "Dist 50D High%", "signed_pct", 2),
-            ColumnSpec("ema50", f"EMA {int(params.get('ema_support', 50))}", "price", 2),
+            ColumnSpec(f"ema_{sup_p}", f"EMA {sup_p}", "price", 2),
             ColumnSpec("vol_ratio", "Vol Ratio", "ratio", 2),
         ]
 
@@ -44,8 +45,9 @@ class VcpContractionScreen(BaseScreen):
         params: Dict[str, Any],
         toolkit: IndicatorToolkit,
     ) -> ScreenMatch:
+        sup_p = int(params["ema_support"])
         ema20 = toolkit.ema(20)[-1]
-        ema_sup = toolkit.ema(int(params["ema_support"]))[-1]
+        ema_sup = toolkit.ema(sup_p)[-1]
         rsi14 = toolkit.rsi(14)[-1]
         _, atr_pct_s = toolkit.atr(14)
         st_dirs, _ = toolkit.supertrend(10, 3.0)
@@ -71,20 +73,21 @@ class VcpContractionScreen(BaseScreen):
             score += 10
         tags = ["VCP"] if matched else ["NEUTRAL"]
 
+        metrics: Dict[str, Any] = {
+            "range_7d_pct": vcp["range_7d_pct"],
+            "contraction_ratio": vcp["contraction_ratio"],
+            "dist_50d_high_pct": vcp["dist_from_50d_high_pct"],
+            "ema_20": round(ema20, 2) if ema20 is not None else None,
+            f"ema_{sup_p}": round(ema_sup, 2) if ema_sup is not None else None,
+            "rsi_14": round(rsi14, 2) if rsi14 is not None else None,
+            "atr_pct": round(atr_pct_s[-1], 2) if atr_pct_s[-1] is not None else None,
+            "vol_ratio": round(vol_ratio, 2),
+            "supertrend": "BULL" if st_dirs[-1] == 1 else ("BEAR" if st_dirs[-1] == -1 else "FLAT"),
+        }
         return ScreenMatch(
             matched=matched,
             signal=tags[0],
             tags=tags,
             score=score,
-            metrics={
-                "range_7d_pct": vcp["range_7d_pct"],
-                "contraction_ratio": vcp["contraction_ratio"],
-                "dist_50d_high_pct": vcp["dist_from_50d_high_pct"],
-                "ema20": round(ema20, 2) if ema20 is not None else None,
-                "ema50": round(ema_sup, 2) if ema_sup is not None else None,
-                "rsi14": round(rsi14, 2) if rsi14 is not None else None,
-                "atr_pct": round(atr_pct_s[-1], 2) if atr_pct_s[-1] is not None else None,
-                "vol_ratio": round(vol_ratio, 2),
-                "supertrend": "BULL" if st_dirs[-1] == 1 else ("BEAR" if st_dirs[-1] == -1 else "FLAT"),
-            },
+            metrics=metrics,
         )

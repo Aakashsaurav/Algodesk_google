@@ -27,6 +27,11 @@ class EmaCrossoverStrategy(BacktestStrategy):
         self._fast: List[Optional[float]] = []
         self._slow: List[Optional[float]] = []
 
+    def required_bars(self, params: Dict[str, Any]) -> int:
+        fp = int(params.get("fast_period", 20))
+        sp = int(params.get("slow_period", 50))
+        return max(fp, sp) + 5
+
     def prepare(
         self,
         candles: List[Dict[str, Any]],
@@ -35,13 +40,16 @@ class EmaCrossoverStrategy(BacktestStrategy):
     ) -> None:
         fp = int(params["fast_period"])
         sp = int(params["slow_period"])
-        if len(candles) < sp + 5 and fp == 20 and sp == 50:
-            fp, sp = 9, 21
+        if len(candles) < self.required_bars(params):
+            # Insufficient history: do NOT silently substitute periods; emit no signals.
+            self._fast = [None] * len(candles)
+            self._slow = [None] * len(candles)
+            return
         self._fast = toolkit.ema(fp)
         self._slow = toolkit.ema(sp)
 
     def signal_at(self, index: int, bar: Dict[str, Any]) -> Tuple[bool, bool]:
-        if index <= 0:
+        if index <= 0 or index >= len(self._fast) or index >= len(self._slow):
             return False, False
         ef, es = self._fast[index], self._slow[index]
         ef_p, es_p = self._fast[index - 1], self._slow[index - 1]

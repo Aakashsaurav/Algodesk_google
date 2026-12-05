@@ -228,6 +228,28 @@ def verify_golden_indicators() -> Dict[str, Any]:
         }
     )
 
+    # 8. Slow Stochastic (14, 3, 3) vs Fast Stochastic (14, 3, 1) exact SMA smoothing identity
+    tk_syn = IndicatorToolkit(syn, backend="builtin")
+    fast_st = tk_syn.stoch(k_period=14, d_period=3, smooth_k=1)
+    slow_st = tk_syn.stoch(k_period=14, d_period=3, smooth_k=3)
+    # Slow %K must equal Fast %D (both are SMA(3) of raw %K)
+    stoch_diffs = [
+        abs(float(slow_st["k"][i]) - float(fast_st["d"][i]))
+        for i in range(len(syn))
+        if slow_st["k"][i] is not None and fast_st["d"][i] is not None
+    ]
+    stoch_err = max(stoch_diffs) if stoch_diffs else 1.0
+    checks.append(
+        {
+            "indicator": "Slow Stochastic(14,3,3) == SMA(3) of Fast %K",
+            "expected": round(float(fast_st["d"][-1] or 0.0), 4),
+            "actual": round(float(slow_st["k"][-1] or 0.0), 4),
+            "max_abs_error": round(stoch_err, 8),
+            "tolerance": 1e-6,
+            "passed": stoch_err <= 1e-6 and len(stoch_diffs) > 0,
+        }
+    )
+
     return {
         "ok": all(c["passed"] for c in checks),
         "passed_count": sum(1 for c in checks if c["passed"]),
@@ -255,6 +277,8 @@ def cross_check_backends(
         "macd": base_tk.macd(12, 26, 9)["macd"][-1],
         "bb_upper": base_tk.bbands(20, 2.0)["upper"][-1],
         "adx_14": base_tk.adx(14)["adx"][-1],
+        "stoch_slow_k": base_tk.stoch(14, 3, 3)["k"][-1],
+        "stoch_slow_d": base_tk.stoch(14, 3, 3)["d"][-1],
     }
 
     comparisons: Dict[str, Any] = {}
@@ -271,6 +295,8 @@ def cross_check_backends(
             "macd": ext_tk.macd(12, 26, 9)["macd"][-1],
             "bb_upper": ext_tk.bbands(20, 2.0)["upper"][-1],
             "adx_14": ext_tk.adx(14)["adx"][-1],
+            "stoch_slow_k": ext_tk.stoch(14, 3, 3)["k"][-1],
+            "stoch_slow_d": ext_tk.stoch(14, 3, 3)["d"][-1],
         }
         diffs: Dict[str, Any] = {}
         for k, b_val in base_readings.items():

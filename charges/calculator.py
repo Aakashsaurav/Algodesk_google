@@ -20,6 +20,13 @@ from dataclasses import asdict, dataclass
 from typing import Any, Dict, List, Optional
 
 
+VALID_PROFILES = (
+    "zerodha",
+    "upstox",
+    "zero",
+    "custom",
+)
+
 VALID_SEGMENTS = (
     "equity_delivery",
     "equity_intraday",
@@ -33,6 +40,51 @@ SEGMENT_LABELS = {
     "equity_futures": "Equity Futures (NFO)",
     "equity_options": "Equity Options (NFO)",
 }
+
+
+def infer_segment_and_holding(
+    timeframe: str = "1day",
+    *,
+    segment: Optional[str] = None,
+    holding_type: Optional[str] = None,
+) -> tuple[str, str]:
+    """
+    Infer default `(segment, holding_type)` from timeframe unless explicitly overridden:
+    - Daily / weekly / monthly swing timeframes default to `equity_delivery` / `CNC`.
+    - Intraday timeframes (`1m`, `5m`, `15m`, `30m`, `60m`, etc.) default to `equity_intraday` / `MIS`.
+    """
+    tf = (timeframe or "1day").strip().lower()
+    is_intraday = tf not in {"1day", "1week", "1month"}
+
+    raw_seg = (segment or "").strip().lower()
+    if raw_seg == "auto":
+        raw_seg = ""
+    raw_hold = (holding_type or "").strip().upper()
+
+    if raw_seg:
+        if raw_seg not in VALID_SEGMENTS:
+            raise ValueError(
+                f"Unknown segment '{segment}'. Valid segments: {', '.join(VALID_SEGMENTS)}."
+            )
+        eff_seg = raw_seg
+        if raw_hold:
+            eff_hold = raw_hold
+            if eff_hold == "CNC" and eff_seg == "equity_intraday":
+                eff_seg = "equity_delivery"
+            elif eff_hold == "MIS" and eff_seg == "equity_delivery":
+                eff_seg = "equity_intraday"
+        else:
+            eff_hold = "MIS" if eff_seg == "equity_intraday" else "CNC"
+        return eff_seg, eff_hold
+
+    if raw_hold:
+        eff_hold = raw_hold
+        eff_seg = "equity_intraday" if eff_hold == "MIS" else "equity_delivery"
+        return eff_seg, eff_hold
+
+    if is_intraday:
+        return "equity_intraday", "MIS"
+    return "equity_delivery", "CNC"
 
 
 @dataclass(frozen=True)
@@ -271,16 +323,23 @@ class ChargesEngine:
         overrides: Optional[Dict[str, Any]] = None,
     ) -> ChargesConfig:
         prof = (profile or "zerodha").strip().lower()
+        if prof not in VALID_PROFILES:
+            raise ValueError(
+                f"Unknown charges_profile '{profile}'. Valid profiles: {', '.join(VALID_PROFILES)}."
+            )
         seg = (segment or "equity_intraday").strip().lower()
         if seg not in VALID_SEGMENTS:
-            seg = "equity_intraday"
-        base_map = PRESET_SCHEDULES.get(prof) or PRESET_SCHEDULES["zerodha"]
+            raise ValueError(
+                f"Unknown segment '{segment}'. Valid segments: {', '.join(VALID_SEGMENTS)}."
+            )
+        base_map = PRESET_SCHEDULES["zerodha"] if prof == "custom" else PRESET_SCHEDULES[prof]
         base = base_map[seg]
-        if not overrides:
+        if not overrides and prof != "custom":
             return base
         data = base.to_dict()
-        data["profile"] = prof if prof in PRESET_SCHEDULES else "custom"
+        data["profile"] = prof
         data["segment"] = seg
+        overrides = overrides or {}
         for key in (
             "brokerage_flat_per_order",
             "brokerage_pct",
@@ -399,7 +458,9 @@ __all__ = [
     "ChargesEngine",
     "PRESET_SCHEDULES",
     "SEGMENT_LABELS",
+    "VALID_PROFILES",
     "VALID_SEGMENTS",
     "charges_engine",
+    "infer_segment_and_holding",
     "list_charge_presets",
 ]

@@ -26,19 +26,28 @@ class TrendFollowingScreen(BaseScreen):
         ParamSpec("require_supertrend_bull", "Require Supertrend BULL", "bool", True),
     ]
 
-    def required_bars(self, params: Dict[str, Any]) -> int:
-        longest = max(
-            int(params.get("ema_fast", 20)),
-            int(params.get("ema_slow", 50)),
-            int(params.get("adx_period", 14)) * 2,
-        )
-        return max(self.min_bars + 15, longest * 4 + 30)
+    def lookback_bars(self, params: Dict[str, Any]) -> int:
+        ef = int(params.get("ema_fast", 20))
+        es = int(params.get("ema_slow", 50))
+        adx_p = int(params.get("adx_period", 14))
+        return max(350, max(ef, es) * 6 + 30, adx_p * 16 + 30)
+
+    @staticmethod
+    def _metric_keys(params: Dict[str, Any]) -> tuple[str, str, str]:
+        ef = int(params.get("ema_fast", 20))
+        es = int(params.get("ema_slow", 50))
+        ap = int(params.get("adx_period", 14))
+        fast_k = f"ema_{ef}"
+        slow_k = f"ema_{es}" if es != ef else f"ema_slow_{es}"
+        adx_k = f"adx_{ap}"
+        return fast_k, slow_k, adx_k
 
     def get_columns(self, params: Dict[str, Any]) -> List[ColumnSpec]:
+        fast_k, slow_k, adx_k = self._metric_keys(params)
         return [
-            ColumnSpec("ema20", f"EMA {int(params.get('ema_fast', 20))}", "price", 2),
-            ColumnSpec("ema50", f"EMA {int(params.get('ema_slow', 50))}", "price", 2),
-            ColumnSpec("adx", f"ADX ({int(params.get('adx_period', 14))})", "number", 1),
+            ColumnSpec(fast_k, f"EMA {int(params.get('ema_fast', 20))}", "price", 2),
+            ColumnSpec(slow_k, f"EMA {int(params.get('ema_slow', 50))}", "price", 2),
+            ColumnSpec(adx_k, f"ADX ({int(params.get('adx_period', 14))})", "number", 1),
             ColumnSpec("plus_di", "+DI", "number", 1),
             ColumnSpec("minus_di", "-DI", "number", 1),
             ColumnSpec("supertrend", "Supertrend", "badge", 0, "left"),
@@ -50,6 +59,7 @@ class TrendFollowingScreen(BaseScreen):
         params: Dict[str, Any],
         toolkit: IndicatorToolkit,
     ) -> ScreenMatch:
+        fast_k, slow_k, adx_k = self._metric_keys(params)
         ema_f_s = toolkit.ema(int(params["ema_fast"]))
         ema_s_s = toolkit.ema(int(params["ema_slow"]))
         rsi14 = toolkit.rsi(14)[-1]
@@ -102,12 +112,12 @@ class TrendFollowingScreen(BaseScreen):
             tags=tags,
             score=score,
             metrics={
-                "ema20": round(ema_f, 2) if ema_f is not None else None,
-                "ema50": round(ema_s, 2) if ema_s is not None else None,
-                "adx": round(adx_val, 2) if adx_val is not None else None,
+                fast_k: round(ema_f, 2) if ema_f is not None else None,
+                slow_k: round(ema_s, 2) if ema_s is not None else None,
+                adx_k: round(adx_val, 2) if adx_val is not None else None,
                 "plus_di": round(plus_di_val, 2) if plus_di_val is not None else None,
                 "minus_di": round(minus_di_val, 2) if minus_di_val is not None else None,
-                "rsi14": round(rsi14, 2) if rsi14 is not None else None,
+                "rsi_14": round(rsi14, 2) if rsi14 is not None else None,
                 "atr_pct": round(atr_pct_s[-1], 2) if atr_pct_s[-1] is not None else None,
                 "vol_ratio": round(vol_ratio, 2),
                 "contraction_ratio": vcp["contraction_ratio"],

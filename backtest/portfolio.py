@@ -33,13 +33,21 @@ from backtest.engine import (
     BacktestEngine,
     backtest_engine,
     collect_strategy_indicators,
+    compute_monthly_returns,
     compute_sharpe_metrics,
+    compute_trade_summary_stats,
     format_bar_timestamp,
     within_time_window,
 )
 from backtest.registry import StrategyRegistry, strategy_registry
 from baskets.store import basket_store
-from charges.calculator import ChargeBreakdown, ChargesConfig, charges_engine
+from charges.calculator import (
+    ChargeBreakdown,
+    ChargesConfig,
+    SEGMENT_LABELS,
+    charges_engine,
+    infer_segment_and_holding,
+)
 from config import IST_TZ, config
 from core.historical import (
     HistoricalDataManager,
@@ -107,13 +115,9 @@ def _compute_metrics_from_curve_and_trades(
             max_dd = dd
 
     sharpe_meta = compute_sharpe_metrics(raw_curve, cap, timeframe, exchange=exchange)
-
-    wins = [t for t in trades if float(t.get("pnl", 0.0)) > 0]
-    losses = [t for t in trades if float(t.get("pnl", 0.0)) < 0]
-    win_rate = (len(wins) / float(len(trades))) * 100.0 if trades else 0.0
-    gross_win = sum(float(t["pnl"]) for t in wins)
-    gross_loss = abs(sum(float(t["pnl"]) for t in losses))
-    profit_factor = (gross_win / gross_loss) if gross_loss > 0 else (99.0 if gross_win > 0 else 0.0)
+    trade_stats = compute_trade_summary_stats(trades, use_gross=False)
+    trade_stats_gross = compute_trade_summary_stats(trades, use_gross=True)
+    monthly_returns = compute_monthly_returns(raw_curve, trades, cap)
 
     return {
         "final_equity": round(final_equity, 2),
@@ -129,11 +133,10 @@ def _compute_metrics_from_curve_and_trades(
         "daily_sharpe_ratio": sharpe_meta["daily_sharpe_ratio"],
         "bar_sharpe_ratio": sharpe_meta["bar_sharpe_ratio"],
         "sharpe_method": sharpe_meta["sharpe_method"],
-        "total_trades": len(trades),
-        "winning_trades": len(wins),
-        "losing_trades": len(losses),
-        "win_rate_pct": round(win_rate, 1),
-        "profit_factor": round(profit_factor, 2),
+        **trade_stats,
+        "stats_net": trade_stats,
+        "stats_gross": trade_stats_gross,
+        "monthly_returns": monthly_returns,
     }
 
 
@@ -686,13 +689,14 @@ class PortfolioBacktestEngine:
         take_profit_pct: float = 7.0,
         trailing_sl_pct: float = 0.0,
         charges_profile: str = "zerodha",
-        segment: str = "equity_intraday",
+        segment: Optional[str] = None,
         charges_overrides: Optional[Dict[str, Any]] = None,
         slippage_bps: float = 5.0,
         spread_bps: float = 0.0,
         max_volume_participation_pct: float = 0.0,
         as_of_date: Optional[str] = None,
         strict_adjustment_consistency: bool = False,
+        adjustment_mode: Optional[str] = None,
         contracts: Optional[Dict[str, Any]] = None,
         provider: Optional[str] = None,
         backend: str = "auto",
@@ -721,13 +725,11 @@ class PortfolioBacktestEngine:
         eff_provider = (provider or config.ACTIVE_DATA_CONNECTION or "yfinance").strip().lower()
 
         eff_side = (side or (rule_def.get("side") if isinstance(rule_def, dict) else None) or "BUY").strip().upper()
-        eff_holding = (holding_type or ("MIS" if segment == "equity_intraday" else "CNC")).strip().upper()
-        eff_segment = segment
-        if holding_type:
-            if eff_holding == "CNC" and segment == "equity_intraday":
-                eff_segment = "equity_delivery"
-            elif eff_holding == "MIS" and segment == "equity_delivery":
-                eff_segment = "equity_intraday"
+        eff_segment, eff_holding = infer_segment_and_holding(
+            tf,
+            segment=segment,
+            holding_type=holding_type,
+        )
 
         eff_as_of = as_of_date or (start_str if (universe and universe.strip().upper() != "CUSTOM") else None)
         resolved_syms, symbol_source, universe_meta = self._resolve_symbols(
@@ -762,12 +764,16 @@ class PortfolioBacktestEngine:
             ov["slippage_bps"] = float(slippage_bps)
         charges_cfg: ChargesConfig = charges_engine.resolve_config(
             profile=charges_profile or "zerodha",
-            segment=eff_segment or "equity_intraday",
+            segment=eff_segment,
             overrides=ov,
         )
 
         probe_strat, strat_mode = self._resolve_strategy(strategy, rule_def=rule_def)
-        resolved_params = probe_strat.resolve_params(params)
+        if hasattr(probe_strat, "resolve_params_with_warnings"):
+            resolved_params, param_warnings = probe_strat.resolve_params_with_warnings(params)
+        else:
+            resolved_params = probe_strat.resolve_params(params)
+            param_warnings = []
         run_id = f"bt-{uuid.uuid4().hex[:10]}"
 
         if eff_mode == "individual":
@@ -798,6 +804,8 @@ class PortfolioBacktestEngine:
                 segment=charges_cfg.segment,
                 charges_overrides=ov,
                 slippage_bps=charges_cfg.slippage_bps,
+                adjustment_mode=adjustment_mode,
+                param_warnings=param_warnings,
                 provider=eff_provider,
                 backend=backend,
                 fetcher=fetcher,
@@ -838,6 +846,8 @@ class PortfolioBacktestEngine:
             max_volume_participation_pct=max(0.0, min(100.0, float(max_volume_participation_pct or 0.0))),
             universe_meta=universe_meta,
             adjustment_consistency=adj_consistency,
+            adjustment_mode=adjustment_mode,
+            param_warnings=param_warnings,
             contracts=contracts,
             provider=eff_provider,
             backend=backend,
@@ -875,15 +885,18 @@ class PortfolioBacktestEngine:
         segment: str,
         charges_overrides: Dict[str, Any],
         slippage_bps: float,
-        provider: str,
-        backend: str,
-        fetcher: Optional[Callable[..., List[Dict[str, Any]]]],
-        progress_cb: Optional[Callable[[int, int, str], None]],
-        cancel_event: Optional[threading.Event],
+        adjustment_mode: Optional[str] = None,
+        param_warnings: Optional[List[str]] = None,
+        provider: str = "yfinance",
+        backend: str = "auto",
+        fetcher: Optional[Callable[..., List[Dict[str, Any]]]] = None,
+        progress_cb: Optional[Callable[[int, int, str], None]] = None,
+        cancel_event: Optional[threading.Event] = None,
     ) -> Dict[str, Any]:
         per_symbol: List[Dict[str, Any]] = []
         all_trades: List[Dict[str, Any]] = []
         errors: List[Dict[str, str]] = []
+        indiv_warnings: List[str] = list(param_warnings or [])
         agg_charges = ChargeBreakdown()
         total_api_calls = 0
         total_skipped = 0
@@ -923,6 +936,7 @@ class PortfolioBacktestEngine:
                     charges_profile=charges_profile,
                     segment=segment,
                     charges_overrides=charges_overrides,
+                    adjustment_mode=adjustment_mode,
                     provider=provider,
                     backend=backend,
                     collect_export=True,
@@ -937,6 +951,10 @@ class PortfolioBacktestEngine:
                     for col_name in exp.get("indicator_columns") or []:
                         if col_name not in export_ind_cols:
                             export_ind_cols.append(col_name)
+
+                for w in res.get("warnings") or []:
+                    if w not in indiv_warnings:
+                        indiv_warnings.append(str(w))
 
                 total_api_calls += int(res.get("api_calls_made", 0))
                 total_skipped += int(res.get("existing_days_skipped", 0))
@@ -961,7 +979,12 @@ class PortfolioBacktestEngine:
                         "symbol": res["symbol"],
                         "bars": res["bars_evaluated"],
                         "trades": res["total_trades"],
+                        "wins": res.get("winning_trades", 0),
+                        "losses": res.get("losing_trades", 0),
+                        "breakeven_trades": res.get("breakeven_trades", 0),
                         "win_rate_pct": res["win_rate_pct"],
+                        "max_win_streak": res.get("max_winning_streak", 0),
+                        "max_loss_streak": res.get("max_losing_streak", 0),
                         "gross_pnl": res["gross_pnl"],
                         "charges": res["total_charges"],
                         "net_pnl": res["net_pnl"],
@@ -970,6 +993,9 @@ class PortfolioBacktestEngine:
                         "max_drawdown_pct": res["max_drawdown_pct"],
                         "sharpe_ratio": res["sharpe_ratio"],
                         "profit_factor": res["profit_factor"],
+                        "stats_net": res.get("stats_net"),
+                        "stats_gross": res.get("stats_gross"),
+                        "monthly_returns": res.get("monthly_returns") or [],
                     }
                 )
                 all_trades.extend(res.get("trades") or [])
@@ -1052,14 +1078,24 @@ class PortfolioBacktestEngine:
             "total_charges": round(agg_charges.total_charges, 2),
             "charges_profile": charges_profile,
             "segment": segment,
+            "cost_model": {
+                "profile": charges_profile,
+                "segment": segment,
+                "segment_label": SEGMENT_LABELS.get(segment, segment),
+                "holding_type": holding_type,
+                "slippage_bps": float(slippage_bps or 0.0),
+            },
             "charges_breakdown": agg_charges.to_dict(),
             "execution_assumptions": {
                 "fill_model": "next_bar_open",
-                "no_same_bar_exit": True,
+                "no_same_bar_strategy_exit": True,
+                "entry_bar_stop_checked": True,
+                "intrabar_tiebreak": "stop_before_target",
                 "gap_through_stops": True,
                 "slippage_bps": float(slippage_bps or 0.0),
                 "sharpe_method": metrics.get("sharpe_method", "daily_resampled_sqrt252"),
             },
+            "warnings": indiv_warnings,
             "indicator_columns": export_ind_cols,
             "has_ohlcv_export": True,
             **metrics,
@@ -1128,6 +1164,8 @@ class PortfolioBacktestEngine:
         max_volume_participation_pct: float = 0.0,
         universe_meta: Optional[Dict[str, Any]] = None,
         adjustment_consistency: Optional[Dict[str, Any]] = None,
+        adjustment_mode: Optional[str] = None,
+        param_warnings: Optional[List[str]] = None,
         contracts: Optional[Dict[str, Any]] = None,
         provider: str = "yfinance",
         backend: str = "auto",
@@ -1174,6 +1212,7 @@ class PortfolioBacktestEngine:
         # Phase 1: Load OHLCV and pre-compute per-symbol signals & indicator series ONCE
         sym_series: Dict[str, Dict[str, Any]] = {}
         errors: List[Dict[str, str]] = []
+        history_warnings: List[str] = list(param_warnings or [])
         total_api_calls = 0
         total_skipped = 0
         all_timestamps: set[str] = set()
@@ -1193,6 +1232,7 @@ class PortfolioBacktestEngine:
                     to_date=to_date,
                     provider=provider,
                     fetcher=fetcher,
+                    adjustment_mode=adjustment_mode,
                 )
                 total_api_calls += int(dl_meta.get("api_calls_made", 0))
                 total_skipped += int(dl_meta.get("existing_days_skipped", 0))
@@ -1201,6 +1241,11 @@ class PortfolioBacktestEngine:
                     continue
 
                 strat_inst, _ = self._resolve_strategy(strategy, rule_def=rule_def)
+                req_bars = int(strat_inst.required_bars(params)) if hasattr(strat_inst, "required_bars") else 0
+                if req_bars > 0 and len(rows) < req_bars:
+                    history_warnings.append(
+                        f"Insufficient history for {dl_meta['symbol']}: {strat_inst.name} needs {req_bars} bars, only {len(rows)} available."
+                    )
                 tk = IndicatorToolkit(rows, backend=backend)
                 strat_inst.prepare(rows, params, tk)
                 ind_map = collect_strategy_indicators(strat_inst, tk, len(rows))
@@ -1485,46 +1530,54 @@ class PortfolioBacktestEngine:
                 bar_ts = format_bar_timestamp(bar, timeframe)
                 sym_series[sym]["last_close"] = b_close
 
-                if sym in positions and sym not in entered_this_step and step_idx > positions[sym]["entry_bar_idx"]:
+                # 3) Intrabar SL/TSL/TP/MIS-EOD checks (INCLUDING entry bar after open fill,
+                #    conservatively checking STOP_LOSS before TAKE_PROFIT).
+                #    STRATEGY_EXIT remains strictly next-bar (step 1 & below).
+                if sym in positions:
                     pos = positions[sym]
+                    entered_here = sym in entered_this_step
                     reason = ""
                     exit_px = b_close
                     if not is_short:
-                        if b_high > pos["extreme"]:
+                        if not entered_here and b_high > pos["extreme"]:
                             pos["extreme"] = b_high
                         stop_lvl = pos["entry_price"] * (1.0 - sl_pct / 100.0)
                         tsl_lvl = pos["extreme"] * (1.0 - tsl_pct / 100.0)
                         tp_lvl = pos["entry_price"] * (1.0 + tp_pct / 100.0)
                         if sl_pct > 0 and b_low <= stop_lvl:
-                            exit_px = min(b_open, stop_lvl) if b_open < stop_lvl else stop_lvl
+                            exit_px = min(b_open, stop_lvl) if (not entered_here and b_open < stop_lvl) else stop_lvl
                             reason = f"STOP_LOSS (-{sl_pct:.1f}%)"
-                        elif tsl_pct > 0 and pos["extreme"] > pos["entry_price"] and b_low <= tsl_lvl:
+                        elif tsl_pct > 0 and (not entered_here) and pos["extreme"] > pos["entry_price"] and b_low <= tsl_lvl:
                             exit_px = min(b_open, tsl_lvl) if b_open < tsl_lvl else tsl_lvl
                             reason = f"TRAILING_SL (-{tsl_pct:.1f}%)"
                         elif tp_pct > 0 and b_high >= tp_lvl:
-                            exit_px = max(b_open, tp_lvl) if b_open > tp_lvl else tp_lvl
+                            exit_px = max(b_open, tp_lvl) if (not entered_here and b_open > tp_lvl) else tp_lvl
                             reason = f"TAKE_PROFIT (+{tp_pct:.1f}%)"
                         elif is_session_last_bar:
                             exit_px = b_close
                             reason = "MIS_EOD_SQUAREOFF"
+                        elif entered_here and b_high > pos["extreme"]:
+                            pos["extreme"] = b_high
                     else:
-                        if b_low < pos["extreme"]:
+                        if not entered_here and b_low < pos["extreme"]:
                             pos["extreme"] = b_low
                         stop_lvl = pos["entry_price"] * (1.0 + sl_pct / 100.0)
                         tsl_lvl = pos["extreme"] * (1.0 + tsl_pct / 100.0)
                         tp_lvl = pos["entry_price"] * (1.0 - tp_pct / 100.0)
                         if sl_pct > 0 and b_high >= stop_lvl:
-                            exit_px = max(b_open, stop_lvl) if b_open > stop_lvl else stop_lvl
+                            exit_px = max(b_open, stop_lvl) if (not entered_here and b_open > stop_lvl) else stop_lvl
                             reason = f"STOP_LOSS (-{sl_pct:.1f}%)"
-                        elif tsl_pct > 0 and pos["extreme"] < pos["entry_price"] and b_high >= tsl_lvl:
+                        elif tsl_pct > 0 and (not entered_here) and pos["extreme"] < pos["entry_price"] and b_high >= tsl_lvl:
                             exit_px = max(b_open, tsl_lvl) if b_open > tsl_lvl else tsl_lvl
                             reason = f"TRAILING_SL (-{tsl_pct:.1f}%)"
                         elif tp_pct > 0 and b_low <= tp_lvl:
-                            exit_px = min(b_open, tp_lvl) if b_open < tp_lvl else tp_lvl
+                            exit_px = min(b_open, tp_lvl) if (not entered_here and b_open < tp_lvl) else tp_lvl
                             reason = f"TAKE_PROFIT (+{tp_pct:.1f}%)"
                         elif is_session_last_bar:
                             exit_px = b_close
                             reason = "MIS_EOD_SQUAREOFF"
+                        elif entered_here and b_low < pos["extreme"]:
+                            pos["extreme"] = b_low
 
                     if not reason and pos.get("expiry") and cur_day >= str(pos["expiry"])[:10]:
                         exit_px = b_close
@@ -1590,19 +1643,49 @@ class PortfolioBacktestEngine:
         )
 
         per_symbol_rows: List[Dict[str, Any]] = []
+        trades_by_sym: Dict[str, List[Dict[str, Any]]] = {}
+        for t in trades:
+            trades_by_sym.setdefault(str(t.get("symbol") or ""), []).append(t)
+
         for s, st in sym_stats.items():
-            tr = int(st["trades"])
-            wr = (st["wins"] / float(tr)) * 100.0 if tr > 0 else 0.0
+            s_trades = trades_by_sym.get(s, [])
+            s_stats = compute_trade_summary_stats(s_trades, use_gross=False)
+            s_stats_gross = compute_trade_summary_stats(s_trades, use_gross=True)
+            # Peak-equity max drawdown % & trade-level equity curve for symbol monthly returns
+            s_eq = initial_capital
+            s_peak = s_eq
+            s_max_dd = 0.0
+            s_curve: List[Dict[str, Any]] = []
+            for t in s_trades:
+                s_eq += float(t.get("pnl", 0.0))
+                if s_eq > s_peak:
+                    s_peak = s_eq
+                dd_s = ((s_peak - s_eq) / s_peak) * 100.0 if s_peak > 0 else 0.0
+                if dd_s > s_max_dd:
+                    s_max_dd = dd_s
+                s_curve.append({"date": str(t.get("exit_date") or t.get("entry_date") or "")[:10], "equity": s_eq})
+            s_monthly = compute_monthly_returns(s_curve, s_trades, initial_capital)
             per_symbol_rows.append(
                 {
                     "symbol": s,
                     "bars": st["bars"],
-                    "trades": tr,
-                    "win_rate_pct": round(wr, 1),
+                    "trades": s_stats["total_trades"],
+                    "wins": s_stats["winning_trades"],
+                    "losses": s_stats["losing_trades"],
+                    "breakeven_trades": s_stats["breakeven_trades"],
+                    "win_rate_pct": s_stats["win_rate_pct"],
+                    "max_win_streak": s_stats["max_winning_streak"],
+                    "max_loss_streak": s_stats["max_losing_streak"],
+                    "profit_factor": s_stats["profit_factor"],
+                    "max_drawdown_pct": round(s_max_dd, 2),
                     "gross_pnl": round(st["gross_pnl"], 2),
                     "charges": round(st["charges"], 2),
                     "net_pnl": round(st["net_pnl"], 2),
+                    "return_pct": round((st["net_pnl"] / initial_capital) * 100.0, 2),
                     "contribution_pct": round((st["net_pnl"] / initial_capital) * 100.0, 2),
+                    "stats_net": s_stats,
+                    "stats_gross": s_stats_gross,
+                    "monthly_returns": s_monthly,
                 }
             )
         per_symbol_rows.sort(key=lambda r: float(r["net_pnl"]), reverse=True)
@@ -1614,7 +1697,7 @@ class PortfolioBacktestEngine:
                 f"Portfolio backtest complete ({len(trades)} trades, Net PnL ₹{metrics['net_pnl']:,.2f}).",
             )
 
-        manifest_warnings: List[str] = []
+        manifest_warnings: List[str] = list(history_warnings)
         if universe_meta and universe_meta.get("survivorship_warning"):
             manifest_warnings.append(str(universe_meta["survivorship_warning"]))
         if adjustment_consistency and adjustment_consistency.get("warning"):
@@ -1691,10 +1774,20 @@ class PortfolioBacktestEngine:
             "total_charges": round(agg_charges.total_charges, 2),
             "charges_profile": charges_cfg.profile,
             "segment": charges_cfg.segment,
+            "cost_model": {
+                "profile": charges_cfg.profile,
+                "segment": charges_cfg.segment,
+                "segment_label": SEGMENT_LABELS.get(charges_cfg.segment, charges_cfg.segment),
+                "holding_type": holding_type,
+                "slippage_bps": float(charges_cfg.slippage_bps or 0.0),
+                "spread_bps": float(spread_bps or 0.0),
+            },
             "charges_breakdown": agg_charges.to_dict(),
             "execution_assumptions": {
                 "fill_model": "next_bar_open",
-                "no_same_bar_exit": True,
+                "no_same_bar_strategy_exit": True,
+                "entry_bar_stop_checked": True,
+                "intrabar_tiebreak": "stop_before_target",
                 "gap_through_stops": True,
                 "slippage_bps": float(charges_cfg.slippage_bps or 0.0),
                 "spread_bps": float(spread_bps or 0.0),

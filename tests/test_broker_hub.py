@@ -97,18 +97,24 @@ class TestBrokerHubArchitecture(unittest.TestCase):
                 svc.save_selection("yfinance", "yfinance")
 
     def test_logout_uses_upstox_base_url(self) -> None:
+        import broker.upstox.auth as upstox_auth_mod
+
         mgr = AuthManager()
-        with patch.dict(os.environ, {"TOKEN_FILE_PATH": "/tmp/algodesk_test_token.json"}):
-            mgr._token_data = {"access_token": "dummy-secret"}
-            with patch("urllib.request.urlopen") as mock_open:
-                mock_open.return_value.__enter__.return_value.status = 200
-                ok = mgr.logout()
-                self.assertTrue(ok)
-                called_req = mock_open.call_args[0][0]
-                self.assertEqual(called_req.full_url, "https://api.upstox.com/v2/logout")
-                self.assertIsNone(mgr._token_data)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tok_file = str(Path(tmpdir) / "algodesk_test_token.json")
+            with patch.dict(os.environ, {"TOKEN_FILE_PATH": tok_file}):
+                mgr._token_data = {"access_token": "dummy-secret"}
+                with patch.object(upstox_auth_mod, "requests", None), patch("urllib.request.urlopen") as mock_open:
+                    mock_open.return_value.__enter__.return_value.status = 200
+                    ok = mgr.logout()
+                    self.assertTrue(ok)
+                    called_req = mock_open.call_args[0][0]
+                    self.assertEqual(called_req.full_url, "https://api.upstox.com/v2/logout")
+                    self.assertIsNone(mgr._token_data)
 
     def test_zerodha_checksum_exchange_and_logout(self) -> None:
+        import broker.zerodha.auth as zerodha_auth_mod
+
         with tempfile.TemporaryDirectory() as tmpdir:
             token_path = str(Path(tmpdir) / "kite_token.json")
             mgr = ZerodhaAuthManager()
@@ -139,7 +145,7 @@ class TestBrokerHubArchitecture(unittest.TestCase):
                 feed.subscribe([738561, 408065], mode=KiteTickerAdapter.MODE_QUOTE)
                 self.assertEqual(feed.status()["subscribed_count"], 2)
 
-                with patch("urllib.request.urlopen") as mock_open:
+                with patch.object(zerodha_auth_mod, "requests", None), patch("urllib.request.urlopen") as mock_open:
                     mock_open.return_value.__enter__.return_value.status = 200
                     ok = mgr.logout()
                     self.assertTrue(ok)
@@ -1372,8 +1378,8 @@ class TestBrokerHubArchitecture(unittest.TestCase):
             self.assertGreater(api_calls, 0)
             by_sym = {r["symbol"]: r for r in first["results"]}
             self.assertEqual(by_sym["TRENDCO"]["supertrend"], "BULL")
-            self.assertIsNotNone(by_sym["TRENDCO"]["rsi14"])
-            self.assertLess(by_sym["DIPCO"]["rsi14"], 35.0)
+            self.assertIsNotNone(by_sym["TRENDCO"]["rsi_14"])
+            self.assertLess(by_sym["DIPCO"]["rsi_14"], 35.0)
 
             # Oversold preset catches DIPCO
             calls_before_second = api_calls
@@ -1697,7 +1703,20 @@ class TestBrokerHubArchitecture(unittest.TestCase):
                     for i in range(25)
                 ],
             )
-            uni = UniverseResolver(instr_idx=instr, hist_mgr=hist)
+            from screener.nse_universe_sync import NSE_UNIVERSE_SOURCES, NseUniverseSync
+
+            uni_dir = root / "universes"
+            uni_dir.mkdir()
+            (uni_dir / NSE_UNIVERSE_SOURCES["NIFTY_50"].filename).write_text(
+                "Symbol\n" + "\n".join(f"N50SYM{i}" for i in range(50)) + "\n",
+                encoding="utf-8",
+            )
+            (uni_dir / NSE_UNIVERSE_SOURCES["NIFTY_500"].filename).write_text(
+                "Symbol\n" + "\n".join(f"N500SYM{i}" for i in range(300)) + "\n",
+                encoding="utf-8",
+            )
+            csv_sync = NseUniverseSync(universes_dir=uni_dir)
+            uni = UniverseResolver(instr_idx=instr, hist_mgr=hist, csv_sync=csv_sync, auto_sync_missing=False)
             nifty50 = uni.resolve("NIFTY_50")
             self.assertGreaterEqual(len(nifty50["symbols"]), 50)
             fno = uni.resolve("NIFTY_FNO")
@@ -1760,7 +1779,7 @@ class TestBrokerHubArchitecture(unittest.TestCase):
             self.assertEqual(past_scan["evaluated_count"], 1)
             row_past = past_scan["results"][0]
             self.assertLessEqual(row_past["last_date"], "2026-10-15")
-            self.assertGreater(row_past["rsi14"], 75.0)
+            self.assertGreater(row_past["rsi_14"], 75.0)
             self.assertEqual(row_past["supertrend"], "BULL")
 
             # Now test editable parameters on oversold_rebound against late scan
@@ -2105,7 +2124,7 @@ class TestBrokerHubArchitecture(unittest.TestCase):
             self.assertGreater(scan_all["lookback_days"], 0)
             all_keys = [c["key"] for c in scan_all["columns"]]
             all_labels = [c["label"] for c in scan_all["columns"]]
-            self.assertEqual(all_keys, ["ema20", "ema50", "rsi14", "atr_pct", "vol_ratio", "supertrend"])
+            self.assertEqual(all_keys, ["ema_15", "ema_40", "rsi_10", "atr_pct", "vol_ratio", "supertrend"])
             self.assertIn("EMA 15", all_labels)
             self.assertIn("EMA 40", all_labels)
             self.assertIn("RSI (10)", all_labels)
@@ -2124,7 +2143,7 @@ class TestBrokerHubArchitecture(unittest.TestCase):
             self.assertIn("range_7d_pct", vcp_keys)
             self.assertIn("contraction_ratio", vcp_keys)
             self.assertIn("dist_50d_high_pct", vcp_keys)
-            self.assertNotIn("rsi14", vcp_keys)
+            self.assertNotIn("rsi_14", vcp_keys)
 
             # Trend-following screen exposes ADX, +DI, -DI, EMA, Supertrend columns
             scan_trend = engine.scan(
@@ -2139,7 +2158,7 @@ class TestBrokerHubArchitecture(unittest.TestCase):
             )
             trend_keys = [c["key"] for c in scan_trend["columns"]]
             trend_labels = [c["label"] for c in scan_trend["columns"]]
-            self.assertIn("adx", trend_keys)
+            self.assertIn("adx_21", trend_keys)
             self.assertIn("plus_di", trend_keys)
             self.assertIn("minus_di", trend_keys)
             self.assertIn("ADX (21)", trend_labels)
@@ -2261,7 +2280,7 @@ class TestBrokerHubArchitecture(unittest.TestCase):
             closes_up_to_as_of = [r["close"] for r in full_rows if r["trade_date"] <= as_of]
             self.assertEqual(row["bars"], len(closes_up_to_as_of))
             expected_ema233 = round(compute_ema_series(closes_up_to_as_of, 233)[-1], 2)
-            self.assertAlmostEqual(row["ema50"], expected_ema233, places=2)
+            self.assertAlmostEqual(row["ema_233"], expected_ema233, places=2)
 
             # Verify other screens also accept >200 EMA periods without clamping
             for sid, pkey in (
@@ -2445,6 +2464,7 @@ class TestBrokerHubArchitecture(unittest.TestCase):
                     provider="upstox",
                     backend="builtin",
                     poll_interval_sec=1.0,
+                    closed_bars_only=False,
                     hist_fetcher=fake_hist_fetcher,
                     live_fetcher=fake_live_fetcher,
                 )

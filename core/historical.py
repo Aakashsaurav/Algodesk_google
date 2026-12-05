@@ -1223,6 +1223,8 @@ class HistoricalDataManager:
             )
             if adj_mode != "raw":
                 actions = self.list_corporate_actions(symbol, exchange)
+                if not actions and not _is_fno_contract(symbol, exchange, instrument_type):
+                    actions = self.sync_corporate_actions(symbol, exchange, from_date=chunk_start, to_date=chunk_end)
                 if actions:
                     rows = apply_corporate_actions(rows, actions, adj_mode)
             return rows
@@ -1238,6 +1240,8 @@ class HistoricalDataManager:
             )
             if adj_mode != "raw":
                 actions = self.list_corporate_actions(symbol, exchange)
+                if not actions and not _is_fno_contract(symbol, exchange, instrument_type):
+                    actions = self.sync_corporate_actions(symbol, exchange, from_date=chunk_start, to_date=chunk_end)
                 if actions:
                     rows = apply_corporate_actions(rows, actions, adj_mode)
             return rows
@@ -1252,6 +1256,83 @@ class HistoricalDataManager:
                 adjustment_mode=adj_mode,
             )
         raise ValueError(f"Unsupported historical data provider '{provider}'.")
+
+    def sync_corporate_actions(
+        self,
+        symbol: str,
+        exchange: str = "NSE",
+        *,
+        from_date: Optional[date] = None,
+        to_date: Optional[date] = None,
+    ) -> List[Dict[str, Any]]:
+        """
+        Automatically ingest split & dividend corporate actions from Yahoo Finance
+        events feed for Indian cash equities and persist them into SQLite
+        `corporate_actions`. Safe no-op on F&O contracts or offline/network errors.
+        """
+        clean = _normalize_symbol(symbol)
+        clean_exch = (exchange or "NSE").strip().upper()
+        if not clean or _is_fno_contract(clean, clean_exch, None) or clean in _YAHOO_SYMBOL_OVERRIDES or clean.startswith("^"):
+            return self.list_corporate_actions(clean, clean_exch)
+        ticker = clean if "." in clean else f"{clean}{'.BO' if clean_exch == 'BSE' else '.NS'}"
+        end_d = to_date or datetime.now(tz=IST_TZ).date()
+        start_d = from_date or (end_d - timedelta(days=3650))
+        p1_dt = datetime.combine(start_d, time(0, 0), tzinfo=IST_TZ)
+        p2_dt = datetime.combine(end_d + timedelta(days=1), time(0, 0), tzinfo=IST_TZ)
+        params = urllib.parse.urlencode(
+            {
+                "period1": str(int(p1_dt.timestamp())),
+                "period2": str(int(p2_dt.timestamp())),
+                "interval": "1d",
+                "events": "div,splits",
+            }
+        )
+        url = f"https://query1.finance.yahoo.com/v8/finance/chart/{urllib.parse.quote(ticker)}?{params}"
+        req = urllib.request.Request(
+            url,
+            headers={"User-Agent": "Mozilla/5.0 AlgoDesk/3.0", "Accept": "application/json"},
+            method="GET",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=8) as resp:
+                payload = json.loads(resp.read().decode("utf-8"))
+            res_list = (payload.get("chart") or {}).get("result") or []
+            if res_list:
+                events_block = res_list[0].get("events") or {}
+                for ev in (events_block.get("splits") or {}).values():
+                    if not isinstance(ev, dict):
+                        continue
+                    ev_ts = ev.get("date")
+                    num = float(ev.get("numerator") or 0.0)
+                    den = float(ev.get("denominator") or 0.0)
+                    if ev_ts and num > 0 and den > 0:
+                        ev_date = datetime.fromtimestamp(int(ev_ts), tz=timezone.utc).astimezone(IST_TZ).date().isoformat()
+                        self.record_corporate_action(
+                            symbol=clean,
+                            exchange=clean_exch,
+                            ex_date=ev_date,
+                            action_type="split",
+                            ratio=num / den,
+                            source="yfinance",
+                        )
+                for ev in (events_block.get("dividends") or {}).values():
+                    if not isinstance(ev, dict):
+                        continue
+                    ev_ts = ev.get("date")
+                    amt = float(ev.get("amount") or 0.0)
+                    if ev_ts and amt > 0:
+                        ev_date = datetime.fromtimestamp(int(ev_ts), tz=timezone.utc).astimezone(IST_TZ).date().isoformat()
+                        self.record_corporate_action(
+                            symbol=clean,
+                            exchange=clean_exch,
+                            ex_date=ev_date,
+                            action_type="dividend",
+                            dividend_amount=amt,
+                            source="yfinance",
+                        )
+        except Exception:
+            pass
+        return self.list_corporate_actions(clean, clean_exch)
 
     def _fetch_upstox_chunk(
         self,
@@ -1688,7 +1769,7 @@ class HistoricalDataManager:
         from_date: Optional[str] = None,
         to_date: Optional[str] = None,
         provider: Optional[str] = None,
-        adjustment_mode: str = "raw",
+        adjustment_mode: Optional[str] = None,
         instrument_type: Optional[str] = None,
         instrument_key: Optional[str] = None,
         fetcher: Optional[Callable[[str, str, str, date, date], List[Dict[str, Any]]]] = None,
@@ -1714,7 +1795,17 @@ class HistoricalDataManager:
         clean_exch = (exchange or "NSE").strip().upper()
         tf = normalize_timeframe(timeframe)
         base_tf = resolve_base_timeframe(tf)
-        adj_mode = _normalize_adjustment_mode(adjustment_mode)
+        if adjustment_mode is not None:
+            adj_mode = _normalize_adjustment_mode(adjustment_mode)
+        else:
+            is_cash_equity = (
+                base_tf == "1day"
+                and clean_exch in {"NSE", "BSE"}
+                and not _is_fno_contract(clean_sym, clean_exch, instrument_type)
+                and clean_sym not in _YAHOO_SYMBOL_OVERRIDES
+                and not clean_sym.startswith("^")
+            )
+            adj_mode = "split_adjusted" if is_cash_equity else "raw"
 
         today_ist = datetime.now(tz=IST_TZ).date()
         end_d = _parse_iso_date(to_date, default=today_ist)
@@ -1814,6 +1905,10 @@ class HistoricalDataManager:
                     fetched_ranges.append({"from": c_start.isoformat(), "to": c_end.isoformat()})
                     if fetcher is not None:
                         chunk_rows = fetcher(clean_sym, clean_exch, base_tf, c_start, c_end)
+                        if adj_mode != "raw":
+                            actions = self.list_corporate_actions(clean_sym, clean_exch)
+                            if actions:
+                                chunk_rows = apply_corporate_actions(chunk_rows, actions, adj_mode)
                     else:
                         chunk_rows = self._fetch_chunk_from_provider(
                             eff_provider,
@@ -2263,6 +2358,19 @@ class HistoricalDataManager:
                 else raw_rows
             )
 
+        hist_meta = self.get_asset_history(
+            clean_sym,
+            clean_exch,
+            base_tf,
+            provider=provider,
+            adjustment_mode=adjustment_mode,
+        )
+        resolved_adj_mode = (
+            _normalize_adjustment_mode(adjustment_mode)
+            if adjustment_mode
+            else str((hist_meta or {}).get("adjustment_mode") or "raw")
+        )
+
         total_rows = len(resampled_rows)
         if total_rows == 0:
             return {
@@ -2272,6 +2380,7 @@ class HistoricalDataManager:
                 "base_timeframe": base_tf,
                 "resampled": tf != base_tf,
                 "view_mode": mode,
+                "adjustment_mode": resolved_adj_mode,
                 "storage_backend": storage_backend,
                 "total_rows": 0,
                 "returned_rows": 0,
@@ -2323,6 +2432,7 @@ class HistoricalDataManager:
             "base_timeframe": base_tf,
             "resampled": tf != base_tf,
             "view_mode": mode,
+            "adjustment_mode": resolved_adj_mode,
             "storage_backend": storage_backend,
             "total_rows": total_rows,
             "returned_rows": len(rows_out),

@@ -13,6 +13,9 @@ interface TechnicalsResult {
   timeframe: string;
   provider: string;
   close: number;
+  last_cached_close?: number;
+  price_label?: string;
+  price_source?: string;
   change_pct: number;
   bars_analyzed: number;
   as_of_date: string;
@@ -29,12 +32,18 @@ interface TechnicalsResult {
   };
   oscillators: {
     summary: { rating: string; buy: number; neutral: number; sell: number };
-    rows: Array<{ name: string; value: number | null; signal: string; note?: string }>;
+    rows: Array<{ name: string; value: number | null; value_label?: string; unit?: string; signal: string; note?: string }>;
+  };
+  volatility?: {
+    atr_14: number | null;
+    atr_pct_14: number | null;
+    excluded_from_votes?: boolean;
   };
   pivots: {
     classic: Record<string, number>;
     camarilla: Record<string, number>;
   };
+  pivots_basis?: string;
   sr_zones: Array<{
     type: string;
     classification: string;
@@ -54,8 +63,26 @@ const TF_OPTIONS = [
   { id: '1week', label: '1W' },
 ];
 
+const PIVOT_ROWS: Array<{ label: string; keys: string[] }> = [
+  { label: 'R3', keys: ['r3', 'R3'] },
+  { label: 'R2', keys: ['r2', 'R2'] },
+  { label: 'R1', keys: ['r1', 'R1'] },
+  { label: 'P', keys: ['pivot', 'P', 'p'] },
+  { label: 'S1', keys: ['s1', 'S1'] },
+  { label: 'S2', keys: ['s2', 'S2'] },
+  { label: 'S3', keys: ['s3', 'S3'] },
+];
+
+function getPivotValue(map: Record<string, number> | undefined, keys: string[]): number | undefined {
+  if (!map) return undefined;
+  for (const k of keys) {
+    if (typeof map[k] === 'number' && Number.isFinite(map[k])) return map[k];
+  }
+  return undefined;
+}
+
 export function TechnicalsView({ initialSymbol }: TechnicalsViewProps = {}) {
-  const [symbol, setSymbol] = useState(initialSymbol || 'RELIANCE');
+  const [symbol, setSymbol] = useState(initialSymbol || '');
   const [exchange, setExchange] = useState('NSE');
   const [timeframe, setTimeframe] = useState('1day');
   const [data, setData] = useState<TechnicalsResult | null>(null);
@@ -99,9 +126,10 @@ export function TechnicalsView({ initialSymbol }: TechnicalsViewProps = {}) {
     return 'text-slate-400';
   };
 
-  // Semicircle SVG Gauge (-1 to +1 score -> -90deg to +90deg needle)
+  // Semicircle SVG Gauge: handles both [-100, +100] backend score and [-1, +1] normalized score
   const renderGauge = (score: number, rating: string) => {
-    const clamped = Math.max(-1, Math.min(1, score));
+    const normalized = Math.abs(score) > 1 ? score / 100 : score;
+    const clamped = Math.max(-1, Math.min(1, normalized));
     const angleDeg = clamped * 80;
     return (
       <div className="flex flex-col items-center">
@@ -139,8 +167,8 @@ export function TechnicalsView({ initialSymbol }: TechnicalsViewProps = {}) {
               value={symbol}
               onChange={(e) => setSymbol(e.target.value.toUpperCase())}
               onKeyDown={(e) => e.key === 'Enter' && void runAnalysis()}
-              placeholder="RELIANCE"
-              className="h-9 w-44 rounded-md border border-slate-700 bg-[#0b1120] pl-8 pr-3 font-mono text-xs text-slate-100 focus:border-sky-400 focus:outline-none"
+              placeholder="Enter NSE/BSE symbol"
+              className="h-9 w-48 rounded-md border border-slate-700 bg-[#0b1120] pl-8 pr-3 font-mono text-xs text-slate-100 focus:border-sky-400 focus:outline-none"
             />
           </div>
         </label>
@@ -174,7 +202,7 @@ export function TechnicalsView({ initialSymbol }: TechnicalsViewProps = {}) {
         <button
           type="button"
           onClick={() => void runAnalysis()}
-          disabled={loading}
+          disabled={loading || !symbol.trim()}
           className="inline-flex h-9 items-center gap-2 rounded-lg bg-sky-400 px-4 text-xs font-semibold text-sky-950 hover:bg-sky-300 disabled:opacity-50"
         >
           <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} />
@@ -186,7 +214,7 @@ export function TechnicalsView({ initialSymbol }: TechnicalsViewProps = {}) {
 
       {!data && !loading && (
         <div className="rounded-xl border border-slate-800 bg-[#111827] p-8 text-center text-sm text-slate-400">
-          Enter any NSE/BSE symbol above and click <strong className="text-slate-200">Analyze Technicals</strong> to compute real-time gauges, pivots, and S&amp;R zones from AlgoDesk&rsquo;s historical data engine.
+          Enter any NSE/BSE symbol above and click <strong className="text-slate-200">Analyze Technicals</strong> to compute indicator gauges, pivots, and S&amp;R zones from historical OHLCV bars.
         </div>
       )}
 
@@ -202,13 +230,20 @@ export function TechnicalsView({ initialSymbol }: TechnicalsViewProps = {}) {
             </div>
 
             <div className="rounded-xl border border-slate-800 bg-[#111827] p-5 space-y-3">
-              <div className="flex items-baseline justify-between">
+              <div className="flex items-baseline justify-between gap-3">
                 <div>
                   <h2 className="text-lg font-bold text-slate-100">{data.symbol}</h2>
-                  <p className="font-mono text-xs text-slate-500">{data.exchange} · {data.timeframe} · {data.bars_analyzed} bars · {data.provider.toUpperCase()}</p>
+                  <p className="font-mono text-xs text-slate-500">
+                    {data.exchange} · {data.timeframe} · {data.bars_analyzed} bars · {data.provider.toUpperCase()}
+                  </p>
                 </div>
                 <div className="text-right font-mono tabular-nums">
-                  <div className="text-lg font-bold text-slate-100">₹{data.close.toLocaleString('en-IN')}</div>
+                  <div className="text-[10px] uppercase tracking-wider text-slate-500">
+                    {data.price_label || 'Last Cached Close'} ({data.as_of_date})
+                  </div>
+                  <div className="text-lg font-bold text-slate-100">
+                    ₹{(data.last_cached_close ?? data.close).toLocaleString('en-IN')}
+                  </div>
                   <div className={`text-xs font-semibold ${data.change_pct >= 0 ? 'text-emerald-400' : 'text-red-400'}`}>
                     {data.change_pct >= 0 ? '+' : ''}{data.change_pct}%
                   </div>
@@ -226,21 +261,43 @@ export function TechnicalsView({ initialSymbol }: TechnicalsViewProps = {}) {
                   <div className="font-mono text-[11px] text-slate-500">B {data.oscillators.summary.buy} · N {data.oscillators.summary.neutral} · S {data.oscillators.summary.sell}</div>
                 </div>
               </div>
+              {data.volatility && (data.volatility.atr_14 !== null || data.volatility.atr_pct_14 !== null) && (
+                <div className="border-t border-slate-800 pt-2.5 flex items-center justify-between font-mono text-[11px] text-slate-400 tabular-nums">
+                  <span>
+                    Volatility (not in votes):{' '}
+                    <strong className="text-slate-200">
+                      ATR(14) {data.volatility.atr_14 != null ? `₹${data.volatility.atr_14}` : '—'}
+                    </strong>
+                  </span>
+                  <strong className="text-sky-300">
+                    {data.volatility.atr_pct_14 != null ? `${data.volatility.atr_pct_14.toFixed(2)}%` : '—'}
+                  </strong>
+                </div>
+              )}
             </div>
 
             <div className="rounded-xl border border-slate-800 bg-[#111827] p-5 space-y-2">
-              <h3 className="text-xs font-semibold uppercase tracking-wider text-slate-400">Classic vs Camarilla Pivots</h3>
+              <div className="flex items-baseline justify-between gap-2">
+                <h3 className="text-xs font-semibold uppercase tracking-wider text-slate-400">Classic vs Camarilla Pivots</h3>
+                <span className="font-mono text-[10px] text-slate-500">{data.pivots_basis || 'Previous Bar Pivots'}</span>
+              </div>
               <div className="grid grid-cols-3 gap-y-1 font-mono text-xs tabular-nums">
                 <span className="text-slate-500">Level</span>
                 <span className="text-right text-slate-500">Classic</span>
                 <span className="text-right text-slate-500">Camarilla</span>
-                {['R3', 'R2', 'R1', 'P', 'S1', 'S2', 'S3'].map((k) => (
-                  <div key={k} className="contents">
-                    <span className={k.startsWith('R') ? 'text-red-400' : k.startsWith('S') ? 'text-emerald-400' : 'text-sky-400'}>{k}</span>
-                    <span className="text-right text-slate-200">{data.pivots.classic[k]?.toLocaleString('en-IN') ?? '—'}</span>
-                    <span className="text-right text-slate-200">{data.pivots.camarilla[k]?.toLocaleString('en-IN') ?? '—'}</span>
-                  </div>
-                ))}
+                {PIVOT_ROWS.map((row) => {
+                  const classicVal = getPivotValue(data.pivots.classic, row.keys);
+                  const camVal = getPivotValue(data.pivots.camarilla, row.keys);
+                  return (
+                    <div key={row.label} className="contents">
+                      <span className={row.label.startsWith('R') ? 'text-red-400' : row.label.startsWith('S') ? 'text-emerald-400' : 'text-sky-400'}>
+                        {row.label}
+                      </span>
+                      <span className="text-right text-slate-200">{classicVal != null ? classicVal.toLocaleString('en-IN') : '—'}</span>
+                      <span className="text-right text-slate-200">{camVal != null ? camVal.toLocaleString('en-IN') : '—'}</span>
+                    </div>
+                  );
+                })}
               </div>
             </div>
           </div>
@@ -273,8 +330,13 @@ export function TechnicalsView({ initialSymbol }: TechnicalsViewProps = {}) {
                 <tbody className="divide-y divide-slate-800/60 font-mono tabular-nums">
                   {data.oscillators.rows.map((r) => (
                     <tr key={r.name}>
-                      <td className="py-2 font-sans text-slate-200">{r.name}</td>
-                      <td className="py-2 text-right text-slate-300">{r.value != null ? r.value.toLocaleString('en-IN') : '—'}</td>
+                      <td className="py-2 font-sans text-slate-200">
+                        <div>{r.name}</div>
+                        {r.note && <div className="font-mono text-[10px] text-slate-500">{r.note}</div>}
+                      </td>
+                      <td className="py-2 text-right text-slate-300">
+                        {r.value_label ?? (r.value != null ? (r.unit === 'pct' ? `${r.value.toFixed(2)}%` : r.value.toLocaleString('en-IN')) : '—')}
+                      </td>
                       <td className={`py-2 text-right font-sans font-semibold ${signalColor(r.signal)}`}>{r.signal}</td>
                     </tr>
                   ))}
@@ -301,7 +363,7 @@ export function TechnicalsView({ initialSymbol }: TechnicalsViewProps = {}) {
                   <tbody className="divide-y divide-slate-800/60 font-mono tabular-nums">
                     {data.sr_zones.map((z, i) => (
                       <tr key={i}>
-                        <td className={`py-2 font-sans font-semibold ${z.type === 'Support' ? 'text-emerald-400' : 'text-red-400'}`}>{z.type}</td>
+                        <td className={`py-2 font-sans font-semibold ${z.type.toUpperCase() === 'SUPPORT' ? 'text-emerald-400' : 'text-red-400'}`}>{z.type}</td>
                         <td className="py-2 font-sans text-slate-300">{z.classification}</td>
                         <td className="py-2 text-right text-slate-300">₹{z.lower} – ₹{z.upper}</td>
                         <td className="py-2 text-right text-slate-100">₹{z.representative_price}</td>

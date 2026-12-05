@@ -25,15 +25,17 @@ class OversoldReboundScreen(BaseScreen):
         ParamSpec("require_positive_bounce", "Require Positive Day", "bool", False),
     ]
 
-    def required_bars(self, params: Dict[str, Any]) -> int:
+    def lookback_bars(self, params: Dict[str, Any]) -> int:
+        # Accounts for EMA 50 (~6x50+30), Wilder RSI(rsi_period) (~12x+30), ATR 14, Supertrend 10, VCP 50
         rsi_p = int(params.get("rsi_period", 14))
-        return max(45, rsi_p * 3 + 15)
+        return max(350, rsi_p * 12 + 30)
 
     def get_columns(self, params: Dict[str, Any]) -> List[ColumnSpec]:
+        rsi_p = int(params.get("rsi_period", 14))
         return [
-            ColumnSpec("rsi14", f"RSI ({int(params.get('rsi_period', 14))})", "number", 1),
+            ColumnSpec(f"rsi_{rsi_p}", f"RSI ({rsi_p})", "number", 1),
             ColumnSpec("atr_pct", "ATR%", "pct", 2),
-            ColumnSpec("ema20", "EMA 20", "price", 2),
+            ColumnSpec("ema_20", "EMA 20", "price", 2),
             ColumnSpec("vol_ratio", "Vol Ratio", "ratio", 2),
             ColumnSpec("supertrend", "Supertrend", "badge", 0, "left"),
         ]
@@ -44,7 +46,8 @@ class OversoldReboundScreen(BaseScreen):
         params: Dict[str, Any],
         toolkit: IndicatorToolkit,
     ) -> ScreenMatch:
-        rsi_v = toolkit.rsi(int(params["rsi_period"]))[-1]
+        rsi_p = int(params["rsi_period"])
+        rsi_v = toolkit.rsi(rsi_p)[-1]
         ema20 = toolkit.ema(20)[-1]
         ema50 = toolkit.ema(50)[-1]
         _, atr_pct_s = toolkit.atr(14)
@@ -82,9 +85,9 @@ class OversoldReboundScreen(BaseScreen):
             tags=tags,
             score=score,
             metrics={
-                "ema20": round(ema20, 2) if ema20 is not None else None,
-                "ema50": round(ema50, 2) if ema50 is not None else None,
-                "rsi14": round(rsi_v, 2) if rsi_v is not None else None,
+                "ema_20": round(ema20, 2) if ema20 is not None else None,
+                "ema_50": round(ema50, 2) if ema50 is not None else None,
+                f"rsi_{rsi_p}": round(rsi_v, 2) if rsi_v is not None else None,
                 "atr_pct": round(atr_pct_s[-1], 2) if atr_pct_s[-1] is not None else None,
                 "vol_ratio": round(vol_ratio, 2),
                 "contraction_ratio": vcp["contraction_ratio"],

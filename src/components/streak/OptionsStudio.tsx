@@ -20,16 +20,24 @@ interface OptionsAnalysis {
   net_premium: number;
   net_premium_label: string;
   max_profit: number;
+  max_profit_net?: number;
+  max_profit_gross?: number;
   max_profit_unlimited: boolean;
   max_loss: number;
+  max_loss_net?: number;
+  max_loss_gross?: number;
   max_loss_unlimited: boolean;
   risk_reward: number | null;
+  risk_reward_net?: number | null;
+  risk_reward_gross?: number | null;
   breakevens: number[];
+  breakevens_net?: number[];
+  breakevens_gross?: number[];
   estimated_margin_inr: number;
   charges: ChargeBreakdown;
   net_greeks: { delta: number; gamma: number; theta: number; vega: number };
   legs: Array<OptionLeg & { qty: number; bs_price: number; delta: number; gamma: number; theta: number; vega: number }>;
-  payoff_curve: Array<{ spot: number; expiry_pnl: number; t0_pnl: number }>;
+  payoff_curve: Array<{ spot: number; expiry_pnl: number; expiry_gross_pnl?: number; t0_pnl: number }>;
 }
 
 interface Props {
@@ -291,30 +299,47 @@ export function OptionsStudio({ templates, initialTemplate }: Props) {
 
       {error && <div className="rounded-lg border border-red-900/60 bg-red-950/30 px-4 py-3 text-xs text-red-300">{error}</div>}
 
-      {/* KPI Strip */}
+      {/* KPI Strip (Net after charges + Gross before charges) */}
       {analysis && (
         <div className="grid grid-cols-2 gap-3 lg:grid-cols-6">
           <div className="rounded-xl border border-slate-800 bg-[#111827] p-4">
-            <p className="text-[11px] uppercase tracking-wider text-slate-500">Max Profit</p>
+            <p className="text-[11px] uppercase tracking-wider text-slate-500">Max Profit (Net)</p>
             <p className="mt-1 font-mono text-lg font-semibold text-emerald-400 tabular-nums">
-              {analysis.max_profit_unlimited ? 'Unlimited' : fmtInr(analysis.max_profit)}
+              {analysis.max_profit_unlimited ? 'Unlimited' : fmtInr(analysis.max_profit_net ?? analysis.max_profit)}
             </p>
+            {!analysis.max_profit_unlimited && analysis.max_profit_gross !== undefined && (
+              <p className="mt-0.5 font-mono text-[11px] text-slate-500 tabular-nums">
+                Gross: {fmtInr(analysis.max_profit_gross)}
+              </p>
+            )}
           </div>
           <div className="rounded-xl border border-slate-800 bg-[#111827] p-4">
-            <p className="text-[11px] uppercase tracking-wider text-slate-500">Max Loss</p>
+            <p className="text-[11px] uppercase tracking-wider text-slate-500">Max Loss (Net)</p>
             <p className="mt-1 font-mono text-lg font-semibold text-red-400 tabular-nums">
-              {analysis.max_loss_unlimited ? 'Unlimited' : fmtInr(analysis.max_loss)}
+              {analysis.max_loss_unlimited ? 'Unlimited' : fmtInr(analysis.max_loss_net ?? analysis.max_loss)}
             </p>
+            {!analysis.max_loss_unlimited && analysis.max_loss_gross !== undefined && (
+              <p className="mt-0.5 font-mono text-[11px] text-slate-500 tabular-nums">
+                Gross: {fmtInr(analysis.max_loss_gross)}
+              </p>
+            )}
           </div>
           <div className="rounded-xl border border-slate-800 bg-[#111827] p-4">
             <p className="text-[11px] uppercase tracking-wider text-slate-500">{analysis.net_premium_label}</p>
             <p className="mt-1 font-mono text-lg font-semibold text-slate-100 tabular-nums">{fmtInr(Math.abs(analysis.net_premium))}</p>
           </div>
           <div className="rounded-xl border border-slate-800 bg-[#111827] p-4">
-            <p className="text-[11px] uppercase tracking-wider text-slate-500">Breakevens</p>
+            <p className="text-[11px] uppercase tracking-wider text-slate-500">Breakevens (Net)</p>
             <p className="mt-1 font-mono text-sm font-semibold text-amber-300 tabular-nums">
-              {analysis.breakevens.length ? analysis.breakevens.map((b) => b.toLocaleString('en-IN')).join(' / ') : '—'}
+              {(analysis.breakevens_net ?? analysis.breakevens).length
+                ? (analysis.breakevens_net ?? analysis.breakevens).map((b) => b.toLocaleString('en-IN')).join(' / ')
+                : '—'}
             </p>
+            {analysis.breakevens_gross && analysis.breakevens_gross.length > 0 && (
+              <p className="mt-0.5 font-mono text-[10px] text-slate-500 tabular-nums">
+                Gross: {analysis.breakevens_gross.map((b) => b.toLocaleString('en-IN')).join(' / ')}
+              </p>
+            )}
           </div>
           <div className="rounded-xl border border-slate-800 bg-[#111827] p-4">
             <p className="text-[11px] uppercase tracking-wider text-slate-500">Est. Margin</p>
@@ -332,8 +357,11 @@ export function OptionsStudio({ templates, initialTemplate }: Props) {
         <div className="grid grid-cols-1 gap-4 lg:grid-cols-[1fr_280px]">
           <div className="rounded-xl border border-slate-800 bg-[#111827] p-4">
             <div className="mb-2 flex items-center justify-between text-xs text-slate-400">
-              <span className="font-semibold text-slate-200">Payoff Curve (Solid: Expiry · Dashed: T+0)</span>
-              <span className="font-mono">DTE: {analysis.dte_days}d · RR: {analysis.risk_reward ?? '—'}</span>
+              <span className="font-semibold text-slate-200">Payoff Curve (Solid: Net Expiry · Dashed: T+0)</span>
+              <span className="font-mono">
+                DTE: {analysis.dte_days}d · RR (Net): {analysis.risk_reward_net ?? analysis.risk_reward ?? '—'}
+                {analysis.risk_reward_gross != null ? ` · Gross: ${analysis.risk_reward_gross}` : ''}
+              </span>
             </div>
             {renderPayoffSvg()}
           </div>
@@ -343,21 +371,21 @@ export function OptionsStudio({ templates, initialTemplate }: Props) {
             <div className="grid grid-cols-2 gap-3 font-mono text-xs tabular-nums">
               <div className="rounded-lg border border-slate-800 bg-[#0b1120] p-3">
                 <div className="text-slate-500">Delta</div>
-                <div className="mt-1 text-base font-semibold text-slate-100">{analysis.net_greeks.delta}</div>
+                <div className="mt-1 text-base font-semibold text-slate-100">{analysis.net_greeks.delta.toFixed(4)}</div>
               </div>
               <div className="rounded-lg border border-slate-800 bg-[#0b1120] p-3">
                 <div className="text-slate-500">Gamma</div>
-                <div className="mt-1 text-base font-semibold text-slate-100">{analysis.net_greeks.gamma}</div>
+                <div className="mt-1 text-base font-semibold text-slate-100">{analysis.net_greeks.gamma.toFixed(6)}</div>
               </div>
               <div className="rounded-lg border border-slate-800 bg-[#0b1120] p-3">
                 <div className="text-slate-500">Theta / Day</div>
                 <div className={`mt-1 text-base font-semibold ${analysis.net_greeks.theta >= 0 ? 'text-emerald-400' : 'text-red-400'}`}>
-                  {analysis.net_greeks.theta}
+                  {analysis.net_greeks.theta.toFixed(4)}
                 </div>
               </div>
               <div className="rounded-lg border border-slate-800 bg-[#0b1120] p-3">
                 <div className="text-slate-500">Vega / 1% IV</div>
-                <div className="mt-1 text-base font-semibold text-slate-100">{analysis.net_greeks.vega}</div>
+                <div className="mt-1 text-base font-semibold text-slate-100">{analysis.net_greeks.vega.toFixed(4)}</div>
               </div>
             </div>
             <div className="border-t border-slate-800 pt-3 text-xs text-slate-400 space-y-1 font-mono tabular-nums">

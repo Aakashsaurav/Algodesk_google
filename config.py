@@ -457,7 +457,10 @@ class AppConfig:
             from cryptography.fernet import Fernet  # type: ignore
 
             f_key = base64.urlsafe_b64encode(master[:32])
-            raw_bytes = Fernet(f_key).decrypt(str(envelope["ciphertext"]).encode("ascii"))
+            try:
+                raw_bytes = Fernet(f_key).decrypt(str(envelope["ciphertext"]).encode("ascii"))
+            except Exception as exc:
+                raise ValueError("Encrypted credentials vault failed integrity verification (Fernet token invalid).") from exc
             parsed = json.loads(raw_bytes.decode("utf-8"))
             return {str(k): str(v) for k, v in parsed.items() if v is not None} if isinstance(parsed, dict) else {}
 

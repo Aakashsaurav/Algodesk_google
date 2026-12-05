@@ -29,29 +29,47 @@ class ParamSpec:
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
 
-    def coerce(self, raw: Any) -> Any:
+    def coerce_with_warning(self, raw: Any) -> tuple[Any, Optional[str]]:
         if raw is None or raw == "":
-            return self.default
+            return self.default, None
         if self.type == "bool":
             if isinstance(raw, bool):
-                return raw
+                return raw, None
             text = str(raw).strip().lower()
-            return text in {"1", "true", "yes", "on"}
+            return text in {"1", "true", "yes", "on"}, None
         if self.type == "int":
-            val = int(round(float(raw)))
+            orig = int(round(float(raw)))
+            val = orig
             if self.min_val is not None:
                 val = max(int(self.min_val), val)
             if self.max_val is not None:
                 val = min(int(self.max_val), val)
-            return val
+            warn = None
+            if val != orig:
+                warn = (
+                    f"Parameter '{self.name}' clamped from {orig} to {val} "
+                    f"(allowed range: [{self.min_val}, {self.max_val}])."
+                )
+            return val, warn
         if self.type == "float":
-            val_f = float(raw)
+            orig_f = float(raw)
+            val_f = orig_f
             if self.min_val is not None:
                 val_f = max(float(self.min_val), val_f)
             if self.max_val is not None:
                 val_f = min(float(self.max_val), val_f)
-            return val_f
-        return str(raw).strip()
+            warn = None
+            if val_f != orig_f:
+                warn = (
+                    f"Parameter '{self.name}' clamped from {orig_f} to {val_f} "
+                    f"(allowed range: [{self.min_val}, {self.max_val}])."
+                )
+            return val_f, warn
+        return str(raw).strip(), None
+
+    def coerce(self, raw: Any) -> Any:
+        val, _ = self.coerce_with_warning(raw)
+        return val
 
 
 @dataclass(frozen=True)
@@ -84,6 +102,10 @@ class BaseScreen(ABC):
     Base class for all drop-in market screens in `screener/screens/*.py`.
     Any subclass placed in `screener/screens/` is automatically discovered and
     hot-reloaded on save without restarting the server.
+
+    Custom screens should override `lookback_bars(self, params)` to declare the
+    exact minimum number of historical bars required for all indicators used in
+    `evaluate()` to stabilize (within 0.01 of full-history values).
     """
 
     id: str = "custom_screen"
@@ -97,29 +119,64 @@ class BaseScreen(ABC):
     params: List[ParamSpec] = []
     columns: List[ColumnSpec] = []
 
-    def resolve_params(self, overrides: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    def resolve_params_with_warnings(
+        self, overrides: Optional[Dict[str, Any]] = None
+    ) -> tuple[Dict[str, Any], List[str]]:
         raw = dict(overrides or {})
         resolved: Dict[str, Any] = {}
+        warnings: List[str] = []
         for spec in self.params:
-            resolved[spec.name] = spec.coerce(raw.get(spec.name, spec.default))
+            val, warn = spec.coerce_with_warning(raw.get(spec.name, spec.default))
+            resolved[spec.name] = val
+            if warn:
+                warnings.append(warn)
+        return resolved, warnings
+
+    def resolve_params(self, overrides: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+        resolved, _ = self.resolve_params_with_warnings(overrides)
         return resolved
 
-    def required_bars(self, params: Dict[str, Any]) -> int:
+    def lookback_bars(self, params: Dict[str, Any]) -> int:
         """
-        Compute minimum OHLCV bars needed prior to As-Of Date for accurate
-        indicator stabilization (accounts for recursive EMA/Wilder RSI/ATR/ADX warmup).
-        Subclasses can override for exact custom indicator windows.
+        Explicit warm-up bar count required for every indicator used by this
+        screen to converge cleanly. Subclasses should override this method
+        explicitly instead of relying on parameter-name heuristics.
         """
         max_period = int(self.min_bars or 15)
         for spec in self.params:
             if spec.type == "int":
                 name_l = spec.name.lower()
-                if any(tok in name_l for tok in ("period", "ema", "sma", "rsi", "atr", "adx", "window", "len", "high", "low", "lookback")):
+                if any(
+                    tok in name_l
+                    for tok in (
+                        "period",
+                        "ema",
+                        "sma",
+                        "rsi",
+                        "atr",
+                        "adx",
+                        "window",
+                        "len",
+                        "high",
+                        "low",
+                        "lookback",
+                        "span",
+                        "fast",
+                        "slow",
+                        "bars",
+                    )
+                ) or name_l == "n":
                     val = int(params.get(spec.name, spec.default) or 0)
                     if val > max_period:
                         max_period = val
-        # Recursive indicators (EMA, Wilder RSI/ATR/ADX) converge within <0.2% after ~4x period warmup
-        return max(int(self.min_bars or 15) + 15, max_period * 4 + 30)
+        # Recursive indicators (EMA, Wilder RSI/ATR/ADX) converge tightly after ~6x period warmup
+        return max(int(self.min_bars or 15) + 30, max_period * 6 + 30)
+
+    def required_bars(self, params: Dict[str, Any]) -> int:
+        """
+        Backward-compatible alias delegating to explicit `lookback_bars(params)`.
+        """
+        return self.lookback_bars(params)
 
     def get_columns(self, params: Dict[str, Any]) -> List[ColumnSpec]:
         """
@@ -130,13 +187,15 @@ class BaseScreen(ABC):
 
     def metadata(self) -> Dict[str, Any]:
         default_params = self.resolve_params(None)
+        lb = max(int(self.lookback_bars(default_params)), int(self.required_bars(default_params)))
         return {
             "id": self.id,
             "name": self.name,
             "description": self.description,
             "category": self.category,
             "min_bars": self.min_bars,
-            "required_bars": self.required_bars(default_params),
+            "lookback_bars": lb,
+            "required_bars": lb,
             "supports_multi_timeframe": bool(self.supports_multi_timeframe),
             "default_timeframes": list(self.default_timeframes),
             "multi_row": bool(self.multi_row),

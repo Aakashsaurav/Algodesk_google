@@ -264,6 +264,8 @@ class LiveScreenerEngine:
         self._required_bars: int = 0
         self._lookback_days: int = 0
         self._poll_interval_sec: float = 2.0
+        self._closed_bars_only: bool = True
+        self._param_warnings: List[str] = []
         self._columns: List[Dict[str, Any]] = []
         self._started_at_ist: Optional[str] = None
 
@@ -453,16 +455,42 @@ class LiveScreenerEngine:
                 continue
 
             new_base, new_forming, combined = merge_live_tick_into_candles(base_bars, forming_bar, q, tf)
-            row = self._evaluate_symbol(
-                sym,
-                combined,
-                live_quote=q,
-                prev_ltp=prev_ltp,
-                prev_matched=prev_matched,
-                active_feed=active_feed or self._active_feed,
-            )
-            if row is None:
-                continue
+            bar_closed = len(new_base) > len(base_bars)
+
+            if self._closed_bars_only and not bar_closed and st.get("row") is not None:
+                # N-11: Do NOT re-evaluate indicators/alerts on an unclosed forming bar.
+                # Keep closed-bar signal/metrics intact and refresh only live LTP/volume display fields.
+                existing_row = dict(st["row"])
+                prev_close = float(existing_row.get("prev_close") or existing_row.get("close") or new_ltp)
+                day_chg_pct = ((new_ltp - prev_close) / prev_close) * 100.0 if prev_close > 0 else 0.0
+                tick_dir = "flat"
+                if prev_ltp is not None:
+                    if new_ltp > prev_ltp:
+                        tick_dir = "up"
+                    elif new_ltp < prev_ltp:
+                        tick_dir = "down"
+                existing_row["ltp"] = round(new_ltp, 2)
+                existing_row["change_pct"] = round(day_chg_pct, 2)
+                existing_row["volume"] = new_vol if new_vol > 0 else int(existing_row.get("volume") or 0)
+                existing_row["tick_direction"] = tick_dir
+                existing_row["live_source"] = q.get("source") or active_feed or self._active_feed or "live"
+                existing_row["live_updated_ist"] = q.get("ts_ist") or now_ist
+                existing_row["is_live"] = True
+                existing_row["evaluation_mode"] = "closed_bars_only"
+                row = existing_row
+            else:
+                eval_candles = new_base if self._closed_bars_only else combined
+                row = self._evaluate_symbol(
+                    sym,
+                    eval_candles,
+                    live_quote=q,
+                    prev_ltp=prev_ltp,
+                    prev_matched=prev_matched,
+                    active_feed=active_feed or self._active_feed,
+                )
+                if row is None:
+                    continue
+                row["evaluation_mode"] = "closed_bars_only" if self._closed_bars_only else "forming_bar_live"
 
             with self._lock:
                 if sym in self._sym_state:
@@ -484,6 +512,7 @@ class LiveScreenerEngine:
                 "session_id": self._session_id,
                 "phase": self._phase,
                 "running": self._running,
+                "closed_bars_only": self._closed_bars_only,
                 "tick_seq": self._tick_seq,
                 "ticks_processed": self._ticks_processed,
                 "updated_count": len(updated_rows),
@@ -517,6 +546,7 @@ class LiveScreenerEngine:
         provider: Optional[str] = None,
         backend: str = "auto",
         poll_interval_sec: float = 2.0,
+        closed_bars_only: bool = True,
         hist_fetcher: Optional[Callable[..., List[Dict[str, Any]]]] = None,
         live_fetcher: Optional[Callable[[List[str]], Dict[str, Dict[str, Any]]]] = None,
     ) -> Dict[str, Any]:
@@ -539,13 +569,18 @@ class LiveScreenerEngine:
                 if stored_rule is None:
                     raise
                 screen = compile_visual_screen(stored_rule)
-        resolved_params = screen.resolve_params(params)
+        if hasattr(screen, "resolve_params_with_warnings"):
+            resolved_params, param_warnings = screen.resolve_params_with_warnings(params)
+        else:
+            resolved_params = screen.resolve_params(params)
+            param_warnings = []
 
         tf = normalize_timeframe(timeframe)
         base_tf = resolve_base_timeframe(tf)
         eff_exch = (exchange or "NSE").strip().upper()
         eff_provider = (provider or config.ACTIVE_DATA_CONNECTION or "yfinance").strip().lower()
-        req_bars = int(screen.required_bars(resolved_params))
+        lb_bars = int(screen.lookback_bars(resolved_params)) if hasattr(screen, "lookback_bars") else 0
+        req_bars = max(lb_bars, int(screen.required_bars(resolved_params)))
         auto_days = compute_auto_lookback_days(req_bars, tf)
 
         uni_bundle = self._universes.resolve(
@@ -572,6 +607,7 @@ class LiveScreenerEngine:
             self._screen_id = screen.id
             self._screen_name = screen.name
             self._resolved_params = resolved_params
+            self._param_warnings = list(param_warnings)
             self._universe_id = uni_bundle["universe"]
             self._universe_label = uni_bundle["label"]
             self._exchange = eff_exch
@@ -582,6 +618,7 @@ class LiveScreenerEngine:
             self._required_bars = req_bars
             self._lookback_days = auto_days
             self._poll_interval_sec = interval
+            self._closed_bars_only = bool(closed_bars_only)
             self._columns = declared_cols
             self._started_at_ist = datetime.now(tz=IST_TZ).isoformat(timespec="seconds")
 
@@ -810,6 +847,7 @@ class LiveScreenerEngine:
                 "screen_id": self._screen_id,
                 "screen_name": self._screen_name,
                 "params": dict(self._resolved_params),
+                "warnings": list(self._param_warnings),
                 "universe": self._universe_id,
                 "universe_label": self._universe_label,
                 "exchange": self._exchange,
@@ -820,6 +858,7 @@ class LiveScreenerEngine:
                 "required_bars": self._required_bars,
                 "lookback_days": self._lookback_days,
                 "poll_interval_sec": self._poll_interval_sec,
+                "closed_bars_only": self._closed_bars_only,
                 "columns": list(self._columns),
                 "warmup": {
                     "completed": self._warmup_completed,
@@ -844,6 +883,7 @@ class LiveScreenerEngine:
                 "results": rows,
                 "alerts": list(self._alerts[:20]),
                 "available_backends": available_backends(),
+                "ta_backends": available_backends(),
             }
 
 

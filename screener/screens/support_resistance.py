@@ -205,12 +205,12 @@ class SupportResistanceScreen(BaseScreen):
         ColumnSpec("confluence", "Confluence", "text", 0, "left"),
     ]
 
-    def required_bars(self, params: Dict[str, Any]) -> int:
-        """Enough bars for reliable fractal pivots, multi-touch history, and ATR."""
+    def lookback_bars(self, params: Dict[str, Any]) -> int:
+        """Enough bars for reliable fractal pivots, multi-touch history, and converged Wilder ATR."""
         lb = int(params.get("left_bars", 5) or 5)
         rb = int(params.get("right_bars", 5) or 5)
         atr_p = int(params.get("atr_period", 14) or 14)
-        return max(120, atr_p * 4 + (lb + rb) * 8)
+        return max(200, atr_p * 12 + (lb + rb) * 8)
 
     def required_bars_for_timeframe(self, timeframe: str, params: Dict[str, Any]) -> int:
         """Per-timeframe bar targets balanced for structural depth and provider retention."""

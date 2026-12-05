@@ -23,16 +23,31 @@ logger = logging.getLogger(__name__)
 
 
 class StrategyRegistry:
-    """Thread-safe mtime-aware loader for `backtest/strategies/*.py`."""
+    """Thread-safe mtime-aware loader for `backtest/strategies/*.py` (and single-file bundles)."""
 
-    def __init__(self, strategies_dir: Optional[Path] = None) -> None:
+    def __init__(
+        self,
+        strategies_dir: Optional[Path] = None,
+        extra_dirs: Optional[List[Path]] = None,
+    ) -> None:
+        repo_root = Path(__file__).resolve().parent.parent
         self._dir = strategies_dir or (Path(__file__).resolve().parent / "strategies")
+        if extra_dirs is not None:
+            self._extra_dirs = list(extra_dirs)
+        elif strategies_dir is None:
+            self._extra_dirs = [
+                repo_root / "indicators" / "custom",
+                repo_root / "screener" / "screens",
+            ]
+        else:
+            self._extra_dirs = []
         self._base_file = Path(__file__).resolve().parent / "base.py"
         self._base_mtime: Optional[int] = self._safe_mtime(self._base_file)
         self._lock = threading.RLock()
         self._mtimes: Dict[Path, int] = {}
         self._classes: Dict[str, Type[Any]] = {}
         self._prototypes: Dict[str, Any] = {}
+        self._contracts: Dict[str, Dict[str, Any]] = {}
         self._file_to_ids: Dict[Path, List[str]] = {}
         self._errors: Dict[str, str] = {}
 
@@ -59,6 +74,13 @@ class StrategyRegistry:
     def strategies_dir(self) -> Path:
         return self._dir
 
+    def _all_scan_dirs(self) -> List[Path]:
+        dirs = [self._dir]
+        for d in self._extra_dirs:
+            if d not in dirs:
+                dirs.append(d)
+        return dirs
+
     def refresh_if_changed(self, force: bool = False) -> bool:
         with self._lock:
             changed = False
@@ -66,28 +88,32 @@ class StrategyRegistry:
                 force = True
                 changed = True
 
-            if not self._dir.exists():
+            current_files: set[Path] = set()
+            for scan_dir in self._all_scan_dirs():
+                if not scan_dir.exists():
+                    continue
+                for p in sorted(scan_dir.glob("*.py")):
+                    if p.is_file() and not p.name.startswith("_"):
+                        current_files.add(p)
+
+            if not current_files and not self._dir.exists():
                 self._classes.clear()
                 self._prototypes.clear()
+                self._contracts.clear()
                 self._mtimes.clear()
                 self._file_to_ids.clear()
                 return False
-
-            current_files = {
-                p
-                for p in sorted(self._dir.glob("*.py"))
-                if p.is_file() and not p.name.startswith("_")
-            }
 
             for rf in set(self._mtimes.keys()) - current_files:
                 changed = True
                 for sid in self._file_to_ids.pop(rf, []):
                     self._classes.pop(sid, None)
                     self._prototypes.pop(sid, None)
+                    self._contracts.pop(sid, None)
                 self._mtimes.pop(rf, None)
                 self._errors.pop(rf.name, None)
 
-            for fpath in current_files:
+            for fpath in sorted(current_files):
                 try:
                     mtime = fpath.stat().st_mtime_ns
                 except OSError:
@@ -95,16 +121,29 @@ class StrategyRegistry:
                 if not force and self._mtimes.get(fpath) == mtime:
                     continue
                 changed = True
-                self._load_file_locked(fpath, mtime)
+                is_primary = fpath.parent.resolve() == self._dir.resolve()
+                self._load_file_locked(fpath, mtime, is_primary=is_primary)
 
             return changed
 
-    def _load_file_locked(self, fpath: Path, mtime: int) -> None:
+    def _load_file_locked(self, fpath: Path, mtime: int, *, is_primary: bool = True) -> None:
         for old_id in self._file_to_ids.pop(fpath, []):
             self._classes.pop(old_id, None)
             self._prototypes.pop(old_id, None)
+            self._contracts.pop(old_id, None)
         self._errors.pop(fpath.name, None)
         self._mtimes[fpath] = mtime
+
+        if not is_primary:
+            try:
+                src_text = fpath.read_text(encoding="utf-8", errors="ignore")
+            except OSError:
+                return
+            if "BacktestStrategy" not in src_text:
+                self._file_to_ids[fpath] = []
+                return
+
+        from indicators.contracts import run_strategy_contracts
 
         base_cls = getattr(_backtest_base_mod, "BacktestStrategy")
         mod_name = f"algodesk_strategy_{fpath.stem}_{mtime}"
@@ -127,13 +166,17 @@ class StrategyRegistry:
                         continue
                     self._classes[sid] = obj
                     self._prototypes[sid] = inst
+                    self._contracts[sid] = run_strategy_contracts(obj)
                     discovered_ids.append(sid)
 
             self._file_to_ids[fpath] = discovered_ids
-            if not discovered_ids:
-                self._errors[fpath.name] = "No concrete BacktestStrategy subclass found in file."
+            if is_primary and not discovered_ids:
+                src_text = fpath.read_text(encoding="utf-8", errors="ignore")
+                if "BaseIndicator" not in src_text and "BaseScreen" not in src_text:
+                    self._errors[fpath.name] = "No concrete BacktestStrategy subclass found in file."
         except Exception as exc:
-            self._errors[fpath.name] = f"{exc}\n{traceback.format_exc(limit=3)}"
+            if is_primary:
+                self._errors[fpath.name] = f"{exc}\n{traceback.format_exc(limit=3)}"
             logger.warning("Failed loading strategy %s: %s", fpath.name, exc)
         finally:
             sys.modules.pop(mod_name, None)
@@ -157,6 +200,13 @@ class StrategyRegistry:
                     return fpath
         return None
 
+    def get_contract_status(self, strategy_id: str) -> Optional[Dict[str, Any]]:
+        self.refresh_if_changed()
+        clean_id = (strategy_id or "ema_crossover").strip().lower()
+        with self._lock:
+            status = self._contracts.get(clean_id)
+            return dict(status) if status is not None else None
+
     def list_strategies(self) -> List[Dict[str, Any]]:
         self.refresh_if_changed()
         with self._lock:
@@ -170,6 +220,8 @@ class StrategyRegistry:
                 meta = dict(proto.metadata())
                 if sid in id_to_file:
                     meta["source_file"] = id_to_file[sid]
+                if sid in self._contracts:
+                    meta["contract_status"] = dict(self._contracts[sid])
                 items.append(meta)
         items.sort(key=lambda x: x["name"].lower())
         return items

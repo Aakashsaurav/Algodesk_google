@@ -124,6 +124,22 @@ export interface ParamSpecMeta {
   help?: string;
 }
 
+export interface PluginContractStatus {
+  ok: boolean;
+  checks?: Array<{ name: string; ok: boolean; detail?: string }>;
+  failed_checks?: string[];
+  error?: string;
+}
+
+export interface CustomIndicatorSpecMeta {
+  id: string;
+  name: string;
+  description: string;
+  source_file?: string;
+  params: ParamSpecMeta[];
+  contract_status?: PluginContractStatus;
+}
+
 export interface ScreenSpecMeta {
   id: string;
   name: string;
@@ -133,6 +149,7 @@ export interface ScreenSpecMeta {
   supports_multi_timeframe?: boolean;
   default_timeframes?: string[];
   params?: ParamSpecMeta[];
+  contract_status?: PluginContractStatus;
 }
 
 export interface StrategySpecMeta {
@@ -141,6 +158,7 @@ export interface StrategySpecMeta {
   description: string;
   source_file?: string;
   params: ParamSpecMeta[];
+  contract_status?: PluginContractStatus;
 }
 
 export interface UniverseMeta {
@@ -155,6 +173,7 @@ export interface StreakMetaPayload {
   selections: { trading_broker: string; data_connection: string };
   screens: ScreenSpecMeta[];
   strategy_specs: StrategySpecMeta[];
+  custom_indicators?: CustomIndicatorSpecMeta[];
   universes: UniverseMeta[];
   timeframes: Array<{ id: string; label: string; base: string; resampled: boolean }>;
   indicator_backends: Record<string, { available?: boolean; version?: string; label?: string }> | string[];
@@ -337,6 +356,41 @@ export interface BacktestTradeRow {
   exit_reason: string;
 }
 
+export interface BackendTradeStats {
+  total_pnl: number;
+  total_trades: number;
+  winning_trades: number;
+  losing_trades: number;
+  breakeven_trades: number;
+  win_rate_pct: number;
+  profit_factor: number;
+  max_winning_streak: number;
+  max_losing_streak: number;
+  max_gain: number;
+  max_loss: number;
+  avg_win: number;
+  avg_loss: number;
+  avg_trade_pnl: number;
+  weekday_summary?: Array<{
+    day: string;
+    avg: number;
+    max_profit: number;
+    max_loss: number;
+    count: number;
+  }>;
+}
+
+export interface BackendMonthlyReturn {
+  month_key: string;
+  year: number;
+  month: number;
+  start_equity: number;
+  end_equity: number;
+  pnl: number;
+  return_pct: number;
+  trades: number;
+}
+
 export interface BacktestFullResult extends BacktestRunSummary {
   ok: boolean;
   side?: 'LONG' | 'SHORT';
@@ -345,6 +399,15 @@ export interface BacktestFullResult extends BacktestRunSummary {
   end_time?: string | null;
   indicator_columns?: string[];
   has_ohlcv_export?: boolean;
+  adjustment_mode?: string;
+  cost_model?: {
+    profile: string;
+    segment: string;
+    segment_label?: string;
+    holding_type?: string;
+    slippage_bps?: number;
+    spread_bps?: number;
+  };
   cagr_pct: number | null;
   annualized_return_pct?: number | null;
   duration_days?: number;
@@ -361,18 +424,34 @@ export interface BacktestFullResult extends BacktestRunSummary {
     entry_fill?: string;
     stop_fill?: string;
     same_bar_exit?: boolean;
+    entry_bar_stop_checked?: boolean;
+    no_same_bar_strategy_exit?: boolean;
     sharpe_method?: string;
     spread_bps?: number;
     max_volume_participation_pct?: number;
   };
   profit_factor: number;
+  winning_trades?: number;
+  losing_trades?: number;
+  breakeven_trades?: number;
+  max_winning_streak?: number;
+  max_losing_streak?: number;
+  stats_net?: BackendTradeStats;
+  stats_gross?: BackendTradeStats;
+  monthly_returns?: BackendMonthlyReturn[];
   charges_breakdown: ChargeBreakdown;
   equity_curve: Array<{ date: string; equity: number; drawdown_pct: number; open_positions?: number }>;
   per_symbol: Array<{
     symbol: string;
     bars: number;
     trades: number;
+    wins?: number;
+    losses?: number;
+    breakeven_trades?: number;
     win_rate_pct: number;
+    max_win_streak?: number;
+    max_loss_streak?: number;
+    profit_factor?: number;
     gross_pnl: number;
     charges: number;
     net_pnl: number;
@@ -380,6 +459,9 @@ export interface BacktestFullResult extends BacktestRunSummary {
     contribution_pct?: number;
     cagr_pct?: number;
     max_drawdown_pct?: number;
+    stats_net?: BackendTradeStats;
+    stats_gross?: BackendTradeStats;
+    monthly_returns?: BackendMonthlyReturn[];
   }>;
   trades: BacktestTradeRow[];
   errors?: Array<{ symbol: string; error: string }>;

@@ -28,20 +28,28 @@ class MomentumBreakoutScreen(BaseScreen):
         ParamSpec("min_day_chg_pct", "Or Min Day Chg %", "float", 1.5, min_val=0.0, max_val=15.0, step=0.25),
     ]
 
-    def required_bars(self, params: Dict[str, Any]) -> int:
-        longest = max(
-            int(params.get("ema_fast", 20)),
-            int(params.get("ema_slow", 50)),
-            int(params.get("rsi_period", 14)),
-            21,
-        )
-        return max(self.min_bars + 15, longest * 4 + 30)
+    def lookback_bars(self, params: Dict[str, Any]) -> int:
+        ef = int(params.get("ema_fast", 20))
+        es = int(params.get("ema_slow", 50))
+        rp = int(params.get("rsi_period", 14))
+        return max(350, max(ef, es) * 6 + 30, rp * 12 + 30)
+
+    @staticmethod
+    def _metric_keys(params: Dict[str, Any]) -> tuple[str, str, str]:
+        ef = int(params.get("ema_fast", 20))
+        es = int(params.get("ema_slow", 50))
+        rp = int(params.get("rsi_period", 14))
+        fast_k = f"ema_{ef}"
+        slow_k = f"ema_{es}" if es != ef else f"ema_slow_{es}"
+        rsi_k = f"rsi_{rp}"
+        return fast_k, slow_k, rsi_k
 
     def get_columns(self, params: Dict[str, Any]) -> List[ColumnSpec]:
+        fast_k, slow_k, rsi_k = self._metric_keys(params)
         return [
-            ColumnSpec("ema20", f"EMA {int(params.get('ema_fast', 20))}", "price", 2),
-            ColumnSpec("ema50", f"EMA {int(params.get('ema_slow', 50))}", "price", 2),
-            ColumnSpec("rsi14", f"RSI ({int(params.get('rsi_period', 14))})", "number", 1),
+            ColumnSpec(fast_k, f"EMA {int(params.get('ema_fast', 20))}", "price", 2),
+            ColumnSpec(slow_k, f"EMA {int(params.get('ema_slow', 50))}", "price", 2),
+            ColumnSpec(rsi_k, f"RSI ({int(params.get('rsi_period', 14))})", "number", 1),
             ColumnSpec("vol_ratio", "Vol Ratio (20B)", "ratio", 2),
             ColumnSpec("supertrend", "Supertrend", "badge", 0, "left"),
         ]
@@ -52,6 +60,7 @@ class MomentumBreakoutScreen(BaseScreen):
         params: Dict[str, Any],
         toolkit: IndicatorToolkit,
     ) -> ScreenMatch:
+        fast_k, slow_k, rsi_k = self._metric_keys(params)
         ema_f = toolkit.ema(int(params["ema_fast"]))[-1]
         ema_s = toolkit.ema(int(params["ema_slow"]))[-1]
         rsi_v = toolkit.rsi(int(params["rsi_period"]))[-1]
@@ -95,9 +104,9 @@ class MomentumBreakoutScreen(BaseScreen):
             tags=tags,
             score=score,
             metrics={
-                "ema20": round(ema_f, 2) if ema_f is not None else None,
-                "ema50": round(ema_s, 2) if ema_s is not None else None,
-                "rsi14": round(rsi_v, 2) if rsi_v is not None else None,
+                fast_k: round(ema_f, 2) if ema_f is not None else None,
+                slow_k: round(ema_s, 2) if ema_s is not None else None,
+                rsi_k: round(rsi_v, 2) if rsi_v is not None else None,
                 "atr_pct": round(atr_pct_s[-1], 2) if atr_pct_s[-1] is not None else None,
                 "vol_ratio": round(vol_ratio, 2),
                 "contraction_ratio": vcp["contraction_ratio"],

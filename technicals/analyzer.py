@@ -149,7 +149,15 @@ class TechnicalsAnalyzer:
         osc_rows: List[Dict[str, Any]] = []
         osc_buy = osc_sell = osc_neutral = 0
 
-        def _add_osc(name: str, val: Optional[float], sig: str) -> None:
+        def _add_osc(
+            name: str,
+            val: Optional[float],
+            sig: str,
+            *,
+            unit: str = "index",
+            value_label: Optional[str] = None,
+            note: Optional[str] = None,
+        ) -> None:
             nonlocal osc_buy, osc_sell, osc_neutral
             if val is None:
                 return
@@ -159,7 +167,17 @@ class TechnicalsAnalyzer:
                 osc_sell += 1
             else:
                 osc_neutral += 1
-            osc_rows.append({"name": name, "value": round(float(val), 2), "signal": sig})
+            row: Dict[str, Any] = {
+                "name": name,
+                "value": round(float(val), 2),
+                "signal": sig,
+                "unit": unit,
+            }
+            if value_label is not None:
+                row["value_label"] = value_label
+            if note is not None:
+                row["note"] = note
+            osc_rows.append(row)
 
         rsi_v = tk.rsi(14)[-1]
         if rsi_v is not None:
@@ -178,22 +196,41 @@ class TechnicalsAnalyzer:
                 adx_sig = "Buy" if pdi_v > mdi_v else "Sell"
             _add_osc("ADX (14)", adx_v, adx_sig)
 
-        st_d = tk.stoch(14, 3)
+        st_d = tk.stoch(14, 3, 3)
         stk_v, std_v = st_d["k"][-1], st_d["d"][-1]
         if stk_v is not None and std_v is not None:
-            _add_osc("Stochastic %K (14, 3)", stk_v, "Buy" if stk_v > std_v and stk_v < 80 else ("Sell" if stk_v < std_v and stk_v > 20 else "Neutral"))
+            _add_osc(
+                "Stochastic Slow %K (14, 3, 3)",
+                stk_v,
+                "Buy" if stk_v > std_v and stk_v < 80 else ("Sell" if stk_v < std_v and stk_v > 20 else "Neutral"),
+                note=f"%D: {round(float(std_v), 2)}",
+            )
 
         roc_v = tk.roc(10)[-1]
         if roc_v is not None:
-            _add_osc("ROC (10)", roc_v, "Buy" if roc_v > 0.5 else ("Sell" if roc_v < -0.5 else "Neutral"))
+            _add_osc("ROC (10)", roc_v, "Buy" if roc_v > 0.5 else ("Sell" if roc_v < -0.5 else "Neutral"), unit="pct")
 
         st_dirs, st_stops = tk.supertrend(10, 3.0)
         if st_stops[-1] is not None:
-            _add_osc("Supertrend (10, 3)", st_stops[-1], "Buy" if st_dirs[-1] == 1 else ("Sell" if st_dirs[-1] == -1 else "Neutral"))
+            st_stop_val = round(float(st_stops[-1]), 2)
+            _add_osc(
+                "Supertrend (10, 3)",
+                st_stop_val,
+                "Buy" if st_dirs[-1] == 1 else ("Sell" if st_dirs[-1] == -1 else "Neutral"),
+                unit="price",
+                value_label=f"Stop ₹{st_stop_val:,.2f}",
+                note="Trend stop price",
+            )
 
+        # Volatility metrics are descriptive only and intentionally excluded from Buy/Sell oscillator votes
         atr_vals, atr_pcts = tk.atr(14)
-        if atr_pcts[-1] is not None:
-            _add_osc("ATR % (14)", atr_pcts[-1], "Neutral")
+        atr_abs_last = round(float(atr_vals[-1]), 2) if atr_vals[-1] is not None else None
+        atr_pct_last = round(float(atr_pcts[-1]), 2) if atr_pcts[-1] is not None else None
+        volatility_block = {
+            "atr_14": atr_abs_last,
+            "atr_pct_14": atr_pct_last,
+            "excluded_from_votes": True,
+        }
 
         tot_buy = ma_buy + osc_buy
         tot_sell = ma_sell + osc_sell
@@ -202,6 +239,14 @@ class TechnicalsAnalyzer:
 
         # 3) Pivot points + Support/Resistance major zones
         pivots = _compute_pivots(prev)
+        if tf == "1day":
+            pivots_basis = "Daily Pivots (Previous Day)"
+        elif tf == "1week":
+            pivots_basis = "Weekly Pivots (Previous Week)"
+        elif tf == "1month":
+            pivots_basis = "Monthly Pivots (Previous Month)"
+        else:
+            pivots_basis = f"Previous Bar Pivots ({tf})"
         sr_res = analyze_single_timeframe(rows, timeframe=tf)
         raw_zones = sr_res.get("zones", []) if isinstance(sr_res, dict) else getattr(sr_res, "zones", [])
 
@@ -244,6 +289,8 @@ class TechnicalsAnalyzer:
         osc_rating = _sentiment_label(osc_buy, osc_sell, osc_buy + osc_sell + osc_neutral)
         last_ts = str(last.get("ts_ist") or "")
 
+        from indicators.toolkit import available_backends
+
         return {
             "ok": True,
             "symbol": dl_meta["symbol"],
@@ -251,9 +298,13 @@ class TechnicalsAnalyzer:
             "timeframe": tf,
             "base_timeframe": base_tf,
             "provider": str(provider or dl_meta.get("provider") or "cache"),
+            "ta_backends": available_backends(),
             "bars_analyzed": len(rows),
             "ltp": round(ltp, 2),
             "close": round(ltp, 2),
+            "last_cached_close": round(ltp, 2),
+            "price_source": "cached_ohlcv_close",
+            "price_label": "Last Cached Close",
             "change_pct": round(chg_pct, 2),
             "last_ts_ist": last_ts,
             "as_of_date": str(last.get("trade_date") or last_ts[:10]),
@@ -283,7 +334,9 @@ class TechnicalsAnalyzer:
                 "summary": {"rating": osc_rating, "buy": osc_buy, "neutral": osc_neutral, "sell": osc_sell},
                 "rows": osc_rows,
             },
+            "volatility": volatility_block,
             "pivots": pivots,
+            "pivots_basis": pivots_basis,
             "sr_zones": sr_zones[:8],
             "support_zones": major_supports,
             "resistance_zones": major_resistances,

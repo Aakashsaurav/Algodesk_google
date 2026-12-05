@@ -617,7 +617,7 @@ class CompiledVisualStrategy(BacktestStrategy):
         self._entry_prep: Optional[_PreparedConditionGroup] = None
         self._exit_prep: Optional[_PreparedConditionGroup] = None
 
-    def required_bars(self) -> int:
+    def required_bars(self, params: Optional[Dict[str, Any]] = None) -> int:
         return max(
             30,
             _estimate_required_bars_for_group(self._entry_group),

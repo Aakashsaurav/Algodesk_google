@@ -26,11 +26,29 @@ class BacktestStrategy(ABC):
     params: List[ParamSpec] = []
 
     def resolve_params(self, overrides: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+        resolved, _ = self.resolve_params_with_warnings(overrides)
+        return resolved
+
+    def resolve_params_with_warnings(
+        self, overrides: Optional[Dict[str, Any]] = None
+    ) -> Tuple[Dict[str, Any], List[str]]:
         raw = dict(overrides or {})
         resolved: Dict[str, Any] = {}
+        warnings: List[str] = []
         for spec in self.params:
-            resolved[spec.name] = spec.coerce(raw.get(spec.name, spec.default))
-        return resolved
+            val = raw.get(spec.name, spec.default)
+            if hasattr(spec, "coerce_with_warning"):
+                coerced, warn = spec.coerce_with_warning(val)
+                resolved[spec.name] = coerced
+                if warn:
+                    warnings.append(warn)
+            else:
+                resolved[spec.name] = spec.coerce(val)
+        return resolved, warnings
+
+    def required_bars(self, params: Dict[str, Any]) -> int:
+        """Minimum number of bars required before signals can be generated."""
+        return 0
 
     def metadata(self) -> Dict[str, Any]:
         return {

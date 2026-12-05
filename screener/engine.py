@@ -15,6 +15,7 @@ from datetime import date, datetime, timedelta
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from config import IST_TZ, config
+from core.calendar import is_trading_day
 from core.historical import (
     HistoricalDataManager,
     _parse_iso_date,
@@ -31,6 +32,41 @@ from screener.nse_universe_sync import nse_universe_sync
 from screener.registry import ScreenRegistry, screen_registry
 from screener.sr_engine import filter_complete_weekly_candles, short_tf_label, slice_candles_as_of
 from screener.universes import UniverseResolver, universe_resolver
+
+
+def count_stale_trading_days(last_bar_date: str, ref_date: date, exchange: str = "NSE") -> int:
+    """Count completed exchange trading days strictly after `last_bar_date` up to `ref_date`."""
+    try:
+        last_d = date.fromisoformat(str(last_bar_date)[:10])
+    except Exception:
+        return 0
+    if last_d >= ref_date:
+        return 0
+    count = 0
+    cur = last_d + timedelta(days=1)
+    while cur <= ref_date:
+        if is_trading_day(cur, exchange=exchange):
+            count += 1
+        cur += timedelta(days=1)
+    return count
+
+
+def _price_adjustment_note(adj_mode: str) -> str:
+    mode = (adj_mode or "raw").strip().lower()
+    if mode == "split_adjusted":
+        return (
+            "Split-adjusted historical OHLCV preserved without dividend total-return distortion; "
+            "incomplete weekly candles excluded as of as_of_date."
+        )
+    if mode == "total_return":
+        return (
+            "Total-return adjusted historical OHLCV (splits and dividends); "
+            "incomplete weekly candles excluded as of as_of_date."
+        )
+    return (
+        "Raw unadjusted OHLCV bars used (no corporate-action adjustment applied); "
+        "incomplete weekly candles excluded as of as_of_date."
+    )
 
 
 _OPTION_SYMBOL_RE = re.compile(r"(?:\d+(?:\.\d+)?(?:CE|PE)$|\bOPT(?:STK|IDX)?\b)", re.IGNORECASE)
@@ -299,17 +335,22 @@ class ScreenerEngine:
         from_date: str,
         to_date: str,
         provider: str,
+        adjustment_mode: Optional[str] = None,
         fetcher: Optional[Callable[..., List[Dict[str, Any]]]] = None,
     ):
-        dl_meta = self._hist.download(
-            symbol=symbol,
-            exchange=exchange,
-            timeframe=timeframe,
-            from_date=from_date,
-            to_date=to_date,
-            provider=provider,
-            fetcher=fetcher,
-        )
+        dl_kwargs: Dict[str, Any] = {
+            "symbol": symbol,
+            "exchange": exchange,
+            "timeframe": timeframe,
+            "from_date": from_date,
+            "to_date": to_date,
+            "provider": provider,
+            "fetcher": fetcher,
+        }
+        if adjustment_mode is not None:
+            dl_kwargs["adjustment_mode"] = adjustment_mode
+        dl_meta = self._hist.download(**dl_kwargs)
+        eff_adj = dl_meta.get("adjustment_mode") or adjustment_mode
         # Read ALL locally cached bars <= to_date (zero extra API calls) so recursive
         # indicators like Slow EMA (200/233), Wilder RSI, and ADX achieve maximum convergence.
         records = self._hist.get_records(
@@ -319,7 +360,9 @@ class ScreenerEngine:
             from_date=None,
             to_date=to_date,
             view="full",
+            adjustment_mode=eff_adj,
         )
+        dl_meta["adjustment_mode"] = records.get("adjustment_mode") or eff_adj or "raw"
         return records.get("rows", []), dl_meta
 
     def _scan_multi_timeframe(
@@ -340,6 +383,8 @@ class ScreenerEngine:
         cancel_event: Optional[threading.Event],
         segments: Optional[List[str]] = None,
         exchanges: Optional[List[str]] = None,
+        adjustment_mode: Optional[str] = None,
+        max_stale_trading_days: int = 3,
     ) -> Dict[str, Any]:
         """
         Multi-timeframe orchestration layer reusing canonical base series:
@@ -403,6 +448,7 @@ class ScreenerEngine:
         total_api_calls = 0
         total_cached_skipped = 0
 
+        observed_adj_modes: set[str] = set()
         total = len(targets)
         for idx, target in enumerate(targets):
             sym = target["symbol"]
@@ -424,6 +470,7 @@ class ScreenerEngine:
             sym_norm = sym.strip().upper()
             candles_by_tf: Dict[str, List[Dict[str, Any]]] = {}
             sym_missing: List[Dict[str, str]] = []
+            sym_adj_mode = "raw" if inst_cat == "FUT" else (adjustment_mode or "split_adjusted")
 
             # 1) Intraday base fetch: download & read `1minute` ONCE per symbol
             if intraday_tfs:
@@ -437,9 +484,11 @@ class ScreenerEngine:
                         from_date=intra_from_date,
                         to_date=to_date,
                         provider=eff_provider,
+                        adjustment_mode=sym_adj_mode,
                         fetcher=fetcher,
                     )
                     sym_norm = dl_1m["symbol"]
+                    sym_adj_mode = str(dl_1m.get("adjustment_mode") or sym_adj_mode)
                     sym_api_calls += int(dl_1m.get("api_calls_made", 0))
                     total_api_calls += int(dl_1m.get("api_calls_made", 0))
                     total_cached_skipped += int(dl_1m.get("existing_days_skipped", 0))
@@ -450,6 +499,7 @@ class ScreenerEngine:
                         from_date=None,
                         to_date=to_date,
                         view="full",
+                        adjustment_mode=sym_adj_mode,
                     )
                     raw_1m = slice_candles_as_of(rec_1m.get("rows", []), to_date)
                 except JobCancelledError:
@@ -458,9 +508,27 @@ class ScreenerEngine:
                     intra_err = str(exc)
 
                 if raw_1m:
-                    for itf in intraday_tfs:
-                        resampled = raw_1m if itf == "1minute" else resample_ohlcv_rows(raw_1m, itf, exchange=target_exch)
-                        candles_by_tf[itf] = resampled
+                    last_1m_date = str(raw_1m[-1].get("trade_date") or str(raw_1m[-1].get("ts_ist", ""))[:10])[:10]
+                    stale_days = count_stale_trading_days(last_1m_date, eff_end_d, exchange=target_exch)
+                    if max_stale_trading_days >= 0 and stale_days > max_stale_trading_days:
+                        reason = (
+                            f"Stale/halted data: last 1minute bar {last_1m_date} is {stale_days} trading day(s) "
+                            f"behind {to_date} (limit {max_stale_trading_days})."
+                        )
+                        for itf in intraday_tfs:
+                            sym_missing.append(
+                                {
+                                    "symbol": sym_norm,
+                                    "exchange": target_exch,
+                                    "timeframe": short_tf_label(itf),
+                                    "canonical_timeframe": itf,
+                                    "reason": reason,
+                                }
+                            )
+                    else:
+                        for itf in intraday_tfs:
+                            resampled = raw_1m if itf == "1minute" else resample_ohlcv_rows(raw_1m, itf, exchange=target_exch)
+                            candles_by_tf[itf] = resampled
                 else:
                     reason = intra_err or f"No 1minute intraday data available from {eff_provider.upper()} up to {to_date}"
                     for itf in intraday_tfs:
@@ -486,9 +554,11 @@ class ScreenerEngine:
                         from_date=daily_from_date,
                         to_date=to_date,
                         provider=eff_provider,
+                        adjustment_mode=sym_adj_mode,
                         fetcher=fetcher,
                     )
                     sym_norm = dl_1d["symbol"]
+                    sym_adj_mode = str(dl_1d.get("adjustment_mode") or sym_adj_mode)
                     sym_api_calls += int(dl_1d.get("api_calls_made", 0))
                     total_api_calls += int(dl_1d.get("api_calls_made", 0))
                     total_cached_skipped += int(dl_1d.get("existing_days_skipped", 0))
@@ -499,6 +569,7 @@ class ScreenerEngine:
                         from_date=None,
                         to_date=to_date,
                         view="full",
+                        adjustment_mode=sym_adj_mode,
                     )
                     raw_1d = slice_candles_as_of(rec_1d.get("rows", []), to_date)
                 except JobCancelledError:
@@ -507,13 +578,31 @@ class ScreenerEngine:
                     daily_err = str(exc)
 
                 if raw_1d:
-                    for dtf in daily_tfs:
-                        if dtf == "1day":
-                            candles_by_tf[dtf] = raw_1d
-                        elif dtf == "1week":
-                            candles_by_tf[dtf] = filter_complete_weekly_candles(raw_1d, as_of_date=to_date, exchange=target_exch)
-                        else:
-                            candles_by_tf[dtf] = resample_ohlcv_rows(raw_1d, dtf, exchange=target_exch)
+                    last_1d_date = str(raw_1d[-1].get("trade_date") or str(raw_1d[-1].get("ts_ist", ""))[:10])[:10]
+                    stale_days = count_stale_trading_days(last_1d_date, eff_end_d, exchange=target_exch)
+                    if max_stale_trading_days >= 0 and stale_days > max_stale_trading_days:
+                        reason = (
+                            f"Stale/halted data: last 1day bar {last_1d_date} is {stale_days} trading day(s) "
+                            f"behind {to_date} (limit {max_stale_trading_days})."
+                        )
+                        for dtf in daily_tfs:
+                            sym_missing.append(
+                                {
+                                    "symbol": sym_norm,
+                                    "exchange": target_exch,
+                                    "timeframe": short_tf_label(dtf),
+                                    "canonical_timeframe": dtf,
+                                    "reason": reason,
+                                }
+                            )
+                    else:
+                        for dtf in daily_tfs:
+                            if dtf == "1day":
+                                candles_by_tf[dtf] = raw_1d
+                            elif dtf == "1week":
+                                candles_by_tf[dtf] = filter_complete_weekly_candles(raw_1d, as_of_date=to_date, exchange=target_exch)
+                            else:
+                                candles_by_tf[dtf] = resample_ohlcv_rows(raw_1d, dtf, exchange=target_exch)
                 else:
                     reason = daily_err or f"No 1day data available from {eff_provider.upper()} up to {to_date}"
                     for dtf in daily_tfs:
@@ -527,6 +616,7 @@ class ScreenerEngine:
                             }
                         )
 
+            observed_adj_modes.add(sym_adj_mode)
             missing_data.extend(sym_missing)
 
             if not candles_by_tf:
@@ -550,7 +640,7 @@ class ScreenerEngine:
                     "instrument_category": inst_cat,
                     "contract_expiry": contract_expiry,
                     "data_source": eff_provider,
-                    "adjustment_basis": "split_adjusted_ohlcv",
+                    "adjustment_basis": sym_adj_mode,
                 }
                 eval_out = screen.evaluate_multi_timeframe(**eval_kwargs)
                 if eval_out.get("evaluated_timeframes"):
@@ -628,10 +718,15 @@ class ScreenerEngine:
             "minor_count": minor_count,
             "missing_data_count": len(missing_data),
             "missing_data": missing_data,
-            "price_adjustment_note": (
-                "Split-adjusted historical OHLCV preserved without dividend total-return distortion; "
-                "incomplete weekly candles excluded as of as_of_date."
+            "adjustment_mode": (
+                next(iter(observed_adj_modes))
+                if len(observed_adj_modes) == 1
+                else ("mixed" if len(observed_adj_modes) > 1 else (adjustment_mode or "split_adjusted"))
             ),
+            "price_adjustment_note": _price_adjustment_note(
+                next(iter(observed_adj_modes)) if len(observed_adj_modes) == 1 else (adjustment_mode or "raw")
+            ),
+            "max_stale_trading_days": int(max_stale_trading_days),
             "api_calls_made": total_api_calls,
             "existing_days_skipped": total_cached_skipped,
             "generated_at_ist": datetime.now(tz=IST_TZ).isoformat(timespec="seconds"),
@@ -658,6 +753,8 @@ class ScreenerEngine:
         params: Optional[Dict[str, Any]] = None,
         provider: Optional[str] = None,
         backend: str = "auto",
+        adjustment_mode: Optional[str] = None,
+        max_stale_trading_days: int = 3,
         fetcher: Optional[Callable[..., List[Dict[str, Any]]]] = None,
         progress_cb: Optional[Callable[[int, int, str], None]] = None,
         cancel_event: Optional[threading.Event] = None,
@@ -677,7 +774,11 @@ class ScreenerEngine:
                 if stored_rule is None:
                     raise
                 screen = compile_visual_screen(stored_rule)
-        resolved_params = screen.resolve_params(params)
+        if hasattr(screen, "resolve_params_with_warnings"):
+            resolved_params, param_warnings = screen.resolve_params_with_warnings(params)
+        else:
+            resolved_params = screen.resolve_params(params)
+            param_warnings = []
 
         eff_exch = (exchange or "NSE").strip().upper()
         eff_provider = (provider or config.ACTIVE_DATA_CONNECTION or "yfinance").strip().lower()
@@ -706,7 +807,7 @@ class ScreenerEngine:
                 exchange=eff_exch,
                 timeframe=norm_tfs[0] if norm_tfs else "1day",
             )
-            return self._scan_multi_timeframe(
+            mtf_res = self._scan_multi_timeframe(
                 screen=screen,
                 resolved_params=resolved_params,
                 clean_symbols=uni_bundle["symbols"],
@@ -722,13 +823,19 @@ class ScreenerEngine:
                 cancel_event=cancel_event,
                 segments=segments,
                 exchanges=exchanges,
+                adjustment_mode=adjustment_mode,
+                max_stale_trading_days=max_stale_trading_days,
             )
+            if param_warnings:
+                mtf_res["warnings"] = list(param_warnings)
+            return mtf_res
 
         # Standard Single-Timeframe path (100% preserved for all existing screens)
         tf = normalize_timeframe(timeframe)
         base_tf = resolve_base_timeframe(tf)
 
-        req_bars = int(screen.required_bars(resolved_params))
+        lb_bars = int(screen.lookback_bars(resolved_params)) if hasattr(screen, "lookback_bars") else 0
+        req_bars = max(lb_bars, int(screen.required_bars(resolved_params)))
         auto_days = compute_auto_lookback_days(req_bars, tf)
         if lookback_days is not None and int(lookback_days) > 0:
             days = max(auto_days, min(int(lookback_days), 3650))
@@ -753,7 +860,9 @@ class ScreenerEngine:
         inferred_cols: Optional[List[ColumnSpec]] = None
 
         results: List[Dict[str, Any]] = []
+        missing_data: List[Dict[str, str]] = []
         errors: List[Dict[str, str]] = []
+        observed_adj_modes: set[str] = set()
         total_api_calls = 0
         total_cached_skipped = 0
 
@@ -771,8 +880,10 @@ class ScreenerEngine:
                     from_date=from_date,
                     to_date=to_date,
                     provider=eff_provider,
+                    adjustment_mode=adjustment_mode,
                     fetcher=fetcher,
                 )
+                observed_adj_modes.add(str(dl_meta.get("adjustment_mode") or "raw"))
                 total_api_calls += int(dl_meta.get("api_calls_made", 0))
                 total_cached_skipped += int(dl_meta.get("existing_days_skipped", 0))
 
@@ -782,6 +893,25 @@ class ScreenerEngine:
                 min_req = max(5, int(getattr(screen, "min_bars", 15) or 15))
                 if len(rows) < min_req:
                     errors.append({"symbol": sym, "error": f"Insufficient bars ({len(rows)} < {min_req}) up to {to_date}."})
+                    continue
+
+                # N-06: Stale / halted symbol freshness check relative to as_of_date
+                last_date_str = str(rows[-1].get("trade_date") or str(rows[-1].get("ts_ist", ""))[:10])[:10]
+                stale_days = count_stale_trading_days(last_date_str, eff_end_d, exchange=eff_exch)
+                if max_stale_trading_days >= 0 and stale_days > max_stale_trading_days:
+                    missing_data.append(
+                        {
+                            "symbol": dl_meta["symbol"],
+                            "exchange": dl_meta["exchange"],
+                            "timeframe": tf,
+                            "last_date": last_date_str,
+                            "stale_trading_days": str(stale_days),
+                            "reason": (
+                                f"Stale/halted data: last bar {last_date_str} is {stale_days} trading day(s) "
+                                f"behind {to_date} (limit {max_stale_trading_days})."
+                            ),
+                        }
+                    )
                     continue
 
                 tk = IndicatorToolkit(rows, backend=backend)
@@ -799,7 +929,7 @@ class ScreenerEngine:
                     "symbol": dl_meta["symbol"],
                     "exchange": dl_meta["exchange"],
                     "bars": len(rows),
-                    "last_date": str(last.get("trade_date") or str(last.get("ts_ist", ""))[:10]),
+                    "last_date": last_date_str,
                     "close": round(last_close, 2),
                     "ltp": round(last_close, 2),
                     "volume": int(last.get("volume") or 0),
@@ -825,6 +955,11 @@ class ScreenerEngine:
 
         active_columns = declared_cols or inferred_cols or []
         storage_meta = self._hist.storage_info()
+        eff_adj_summary = (
+            next(iter(observed_adj_modes))
+            if len(observed_adj_modes) == 1
+            else ("mixed" if len(observed_adj_modes) > 1 else (adjustment_mode or "split_adjusted"))
+        )
         return {
             "ok": True,
             "screen_id": screen.id,
@@ -832,6 +967,7 @@ class ScreenerEngine:
             "preset_label": screen.name,
             "screen_name": screen.name,
             "params": resolved_params,
+            "warnings": param_warnings,
             "columns": [c.to_dict() for c in active_columns],
             "universe": uni_bundle["universe"],
             "universe_label": uni_bundle["label"],
@@ -846,11 +982,16 @@ class ScreenerEngine:
             "required_bars": req_bars,
             "lookback_days": days,
             "lookback_mode": lookback_mode,
+            "adjustment_mode": eff_adj_summary,
+            "price_adjustment_note": _price_adjustment_note(eff_adj_summary),
+            "max_stale_trading_days": int(max_stale_trading_days),
             "storage_backend": storage_meta["active_mode"],
             "ta_backends": available_backends(),
             "scanned_count": len(clean_symbols),
             "evaluated_count": len(results),
             "matched_count": len(matched_rows),
+            "missing_data_count": len(missing_data),
+            "missing_data": missing_data,
             "api_calls_made": total_api_calls,
             "existing_days_skipped": total_cached_skipped,
             "generated_at_ist": datetime.now(tz=IST_TZ).isoformat(timespec="seconds"),

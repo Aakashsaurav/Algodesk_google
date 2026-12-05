@@ -390,6 +390,81 @@ class CustomBreakoutStrategy(BacktestStrategy):
         return enter, exit_sig
 `;
 
+const PYTHON_INDICATOR_TEMPLATE = `"""Single-File Custom Indicator + Screen + Strategy Plugin (indicators/custom/)."""
+from __future__ import annotations
+from typing import Any, Dict, List, Optional, Tuple
+from indicators.base import BaseIndicator
+from indicators.toolkit import IndicatorToolkit
+from screener.base import BaseScreen, ColumnSpec, ParamSpec, ScreenMatch
+from backtest.base import BacktestStrategy
+
+
+class CustomRatioIndicator(BaseIndicator):
+    id = "custom_ratio"
+    name = "Custom Close/SMA Ratio"
+    description = "Causal Close / SMA(period) ratio."
+    params = [ParamSpec(name="period", label="SMA Period", kind="int", default=20, min=5, max=200)]
+
+    def warmup(self, params: Dict[str, Any]) -> int:
+        return int(params.get("period", 20))
+
+    def compute(self, candles: List[Dict[str, Any]], params: Dict[str, Any]) -> List[Optional[float]]:
+        period = int(params.get("period", 20))
+        tk = IndicatorToolkit(candles)
+        sma = tk.sma(period)
+        out: List[Optional[float]] = []
+        for i, bar in enumerate(candles):
+            s = sma[i]
+            out.append(None if s is None or s <= 0 else round(float(bar["close"]) / float(s), 4))
+        return out
+
+
+class CustomRatioScreen(BaseScreen):
+    id = "custom_ratio_screen"
+    name = "Custom Ratio Breakout"
+    description = "Matches symbols where Close/SMA(period) exceeds threshold."
+    params = [
+        ParamSpec(name="period", label="SMA Period", kind="int", default=20, min=5, max=200),
+        ParamSpec(name="threshold", label="Min Ratio", kind="float", default=1.02, min=0.5, max=2.0, step=0.01),
+    ]
+
+    def lookback_bars(self, params: Dict[str, Any]) -> int:
+        return int(params.get("period", 20)) + 5
+
+    def columns(self, params: Dict[str, Any]) -> List[ColumnSpec]:
+        p = int(params.get("period", 20))
+        return [ColumnSpec(key=f"ratio_{p}", label=f"Ratio ({p})", fmt="number", decimals=3)]
+
+    def evaluate(self, symbol: str, candles: List[Dict[str, Any]], params: Dict[str, Any], toolkit: IndicatorToolkit) -> ScreenMatch:
+        p = int(params.get("period", 20))
+        thr = float(params.get("threshold", 1.02))
+        vals = toolkit.custom("custom_ratio", period=p)
+        last = vals[-1] if vals else None
+        matched = last is not None and last >= thr
+        return ScreenMatch(matched=matched, signal="BULLISH" if matched else "NEUTRAL", score=80 if matched else 20, metrics={f"ratio_{p}": last})
+
+
+class CustomRatioStrategy(BacktestStrategy):
+    id = "custom_ratio_strategy"
+    name = "Custom Ratio Trend Strategy"
+    description = "Long when Close/SMA exceeds threshold; exit below 1.0."
+    params = [
+        ParamSpec(name="period", label="SMA Period", kind="int", default=20, min=5, max=200),
+        ParamSpec(name="threshold", label="Entry Ratio", kind="float", default=1.02, min=0.5, max=2.0, step=0.01),
+    ]
+
+    def prepare(self, candles: List[Dict[str, Any]], params: Dict[str, Any], toolkit: IndicatorToolkit) -> None:
+        self._p = int(params.get("period", 20))
+        self._thr = float(params.get("threshold", 1.02))
+        self._ratio = toolkit.custom("custom_ratio", period=self._p)
+
+    def signal_at(self, index: int, bar: Dict[str, Any]) -> Tuple[bool, bool]:
+        v = self._ratio[index]
+        if v is None:
+            return False, False
+        return v >= self._thr, v < 1.0
+`;
+
 export function StreakConditionBuilder({
   kind,
   mode,
@@ -423,6 +498,7 @@ export function StreakConditionBuilder({
 
   // Python code editor state
   const [pyEditorOpen, setPyEditorOpen] = useState(false);
+  const [pyTargetKind, setPyTargetKind] = useState<'screen' | 'strategy' | 'indicator'>(kind);
   const [pyFilename, setPyFilename] = useState(kind === 'screen' ? 'custom_momentum_py.py' : 'custom_breakout_py.py');
   const [pyCode, setPyCode] = useState(kind === 'screen' ? PYTHON_SCREEN_TEMPLATE : PYTHON_STRATEGY_TEMPLATE);
   const [pyBusy, setPyBusy] = useState(false);
@@ -584,6 +660,7 @@ export function StreakConditionBuilder({
       );
       const body = await res.json();
       if (!res.ok) throw new Error(body.detail || 'Could not load source file.');
+      setPyTargetKind(kind);
       setPyFilename(body.filename || `${selectedPythonId}.py`);
       setPyCode(body.code || '');
       setPyEditorOpen(true);
@@ -601,11 +678,11 @@ export function StreakConditionBuilder({
       const res = await apiFetch('/api/streak/plugins/python', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ kind, filename: pyFilename, code: pyCode }),
+        body: JSON.stringify({ kind: pyTargetKind, filename: pyFilename, code: pyCode }),
       });
       const body = await res.json();
       if (!res.ok) throw new Error(body.detail || 'Save failed.');
-      setPyFeedback({ type: 'ok', text: `Saved ${body.filename} and hot-reloaded registry.` });
+      setPyFeedback({ type: 'ok', text: `Saved ${body.filename} (${pyTargetKind}) and hot-reloaded registries.` });
       if (onRefreshPlugins) onRefreshPlugins();
     } catch (err) {
       setPyFeedback({ type: 'err', text: err instanceof Error ? err.message : 'Save failed.' });
@@ -1467,6 +1544,7 @@ export function StreakConditionBuilder({
               <button
                 type="button"
                 onClick={() => {
+                  setPyTargetKind(kind);
                   setPyFilename(kind === 'screen' ? 'custom_screen_py.py' : 'custom_strategy_py.py');
                   setPyCode(kind === 'screen' ? PYTHON_SCREEN_TEMPLATE : PYTHON_STRATEGY_TEMPLATE);
                   setPyEditorOpen((o) => !o);
@@ -1475,6 +1553,20 @@ export function StreakConditionBuilder({
               >
                 <Plus className="h-3.5 w-3.5" />
                 <span>New .py File</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setPyTargetKind('indicator');
+                  setPyFilename('custom_ratio_bundle.py');
+                  setPyCode(PYTHON_INDICATOR_TEMPLATE);
+                  setPyEditorOpen(true);
+                }}
+                title="Author a single .py file containing BaseIndicator + BaseScreen + BacktestStrategy"
+                className="inline-flex min-h-[38px] items-center gap-1.5 rounded-lg border border-emerald-700/70 bg-emerald-950/30 px-3 text-xs font-semibold text-emerald-300 hover:border-emerald-400"
+              >
+                <Plus className="h-3.5 w-3.5" />
+                <span>New Indicator .py</span>
               </button>
               {onRefreshPlugins && (
                 <button
@@ -1490,12 +1582,30 @@ export function StreakConditionBuilder({
           </div>
 
           {selectedPlugin && (
-            <p className="text-xs text-slate-400">
-              {selectedPlugin.description}
-              {selectedPlugin.source_file && (
-                <span className="ml-2 font-mono text-[11px] text-slate-500">· {selectedPlugin.source_file}</span>
+            <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-400">
+              <p>
+                {selectedPlugin.description}
+                {selectedPlugin.source_file && (
+                  <span className="ml-2 font-mono text-[11px] text-slate-500">· {selectedPlugin.source_file}</span>
+                )}
+              </p>
+              {selectedPlugin.contract_status && (
+                <span
+                  className={`font-mono text-[11px] font-semibold ${
+                    selectedPlugin.contract_status.ok ? 'text-emerald-400' : 'text-red-400'
+                  }`}
+                  title={
+                    selectedPlugin.contract_status.ok
+                      ? 'Passed load-time causality, warm-up, and parameter contract checks'
+                      : (selectedPlugin.contract_status.failed_checks || []).join(', ') || selectedPlugin.contract_status.error
+                  }
+                >
+                  {selectedPlugin.contract_status.ok
+                    ? 'Contracts: OK'
+                    : `Contracts: Failed (${(selectedPlugin.contract_status.failed_checks || ['error']).join(', ')})`}
+                </span>
               )}
-            </p>
+            </div>
           )}
 
           {/* Multi-Timeframe checkboxes for Support & Resistance screen */}
@@ -1693,7 +1803,17 @@ export function StreakConditionBuilder({
                 AlgoDesk server process. Static AST checks are defense-in-depth only — upload only code you wrote or trust.
               </div>
               <div className="flex flex-wrap items-center justify-between gap-2">
-                <div className="flex items-center gap-2">
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="text-xs font-semibold text-slate-300">Folder:</span>
+                  <select
+                    value={pyTargetKind}
+                    onChange={(e) => setPyTargetKind(e.target.value as 'screen' | 'strategy' | 'indicator')}
+                    className="min-h-[32px] rounded-md border border-slate-700 bg-[#111827] px-2 font-mono text-xs text-slate-100 focus:border-sky-400 focus:outline-none"
+                  >
+                    <option value="screen">screener/screens/</option>
+                    <option value="strategy">backtest/strategies/</option>
+                    <option value="indicator">indicators/custom/ (Single-File Bundle)</option>
+                  </select>
                   <span className="text-xs font-semibold text-slate-300">Filename:</span>
                   <input
                     type="text"

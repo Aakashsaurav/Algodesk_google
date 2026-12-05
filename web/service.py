@@ -47,6 +47,7 @@ from core.preflight import PreflightChecker, kill_switch_controller
 from deploy.manager import deployment_manager
 from discover.catalog import list_discover_catalog
 from execution.oms import oms_manager
+from indicators.registry import indicator_registry
 from indicators.toolkit import available_backends, backend_diagnostics, refresh_backend_cache
 from notifications.telegram import telegram_notifier
 from options.payoff import (
@@ -788,6 +789,7 @@ class BrokerHubService:
         from core.historical import VALID_TIMEFRAMES
 
         sel = self._store.load()
+        custom_indicators = indicator_registry.list_indicators()
         screens = screen_registry.list_screens()
         strat_specs = strategy_registry.list_strategies()
         timeframes = [
@@ -801,15 +803,18 @@ class BrokerHubService:
             "screens": screens,
             "strategies": {s["id"]: s["name"] for s in strat_specs},
             "strategy_specs": strat_specs,
+            "custom_indicators": custom_indicators,
             "universes": universe_resolver.list_universes(),
             "timeframes": timeframes,
             "indicator_backends": available_backends(),
             "indicator_backend_diagnostics": backend_diagnostics(),
             "storage": historical_data_manager.storage_info(),
             "file_errors": {
+                "indicators": indicator_registry.get_errors(),
                 "screens": screen_registry.get_errors(),
                 "strategies": strategy_registry.get_errors(),
             },
+            "indicators_dir": str(indicator_registry.indicators_dir),
             "screens_dir": str(screen_registry.screens_dir),
             "strategies_dir": str(strategy_registry.strategies_dir),
             "universes_dir": str(nse_universe_sync.universes_dir),
@@ -845,6 +850,7 @@ class BrokerHubService:
         provider: Optional[str] = None,
         backend: str = "auto",
         poll_interval_sec: float = 2.0,
+        closed_bars_only: bool = True,
     ) -> Dict[str, Any]:
         sel = self._store.load()
         eff_provider = (provider or sel.get("data_connection") or "yfinance").strip().lower()
@@ -866,6 +872,7 @@ class BrokerHubService:
             provider=eff_provider,
             backend=backend,
             poll_interval_sec=poll_interval_sec,
+            closed_bars_only=closed_bars_only,
         )
 
     def stop_live_screener(self) -> Dict[str, Any]:
@@ -908,6 +915,7 @@ class BrokerHubService:
 
     def reload_analytics_plugins(self) -> Dict[str, Any]:
         refresh_backend_cache()
+        indicator_registry.refresh_if_changed(force=True)
         screen_registry.refresh_if_changed(force=True)
         strategy_registry.refresh_if_changed(force=True)
         return self.get_analytics_metadata()
@@ -931,6 +939,8 @@ class BrokerHubService:
         params: Optional[Dict[str, Any]] = None,
         provider: Optional[str] = None,
         backend: str = "auto",
+        adjustment_mode: Optional[str] = None,
+        max_stale_trading_days: int = 3,
         async_job: bool = False,
     ) -> Dict[str, Any]:
         sel = self._store.load()
@@ -971,6 +981,8 @@ class BrokerHubService:
                 params=params,
                 provider=eff_provider,
                 backend=backend,
+                adjustment_mode=adjustment_mode,
+                max_stale_trading_days=max_stale_trading_days,
                 progress_cb=progress_cb,
                 cancel_event=cancel_ev,
             )
@@ -1333,6 +1345,7 @@ class BrokerHubService:
             "selections": analytics["selections"],
             "screens": analytics["screens"],
             "strategy_specs": analytics["strategy_specs"],
+            "custom_indicators": analytics["custom_indicators"],
             "universes": analytics["universes"],
             "timeframes": analytics["timeframes"],
             "indicator_backends": analytics["indicator_backends"],
@@ -1436,7 +1449,7 @@ class BrokerHubService:
         take_profit_pct: float = 7.0,
         trailing_sl_pct: float = 0.0,
         charges_profile: str = "zerodha",
-        segment: str = "equity_intraday",
+        segment: Optional[str] = None,
         charges_overrides: Optional[Dict[str, Any]] = None,
         slippage_bps: float = 5.0,
         provider: Optional[str] = None,
@@ -1792,20 +1805,29 @@ class BrokerHubService:
 
     def get_python_plugin_source(self, kind: str, plugin_id: str) -> Dict[str, Any]:
         clean_kind = (kind or "screen").strip().lower()
-        if clean_kind not in {"screen", "strategy"}:
-            raise ValueError("kind must be 'screen' or 'strategy'.")
-        base_dir = (
-            screen_registry.screens_dir.resolve()
-            if clean_kind == "screen"
-            else strategy_registry.strategies_dir.resolve()
-        )
-        if clean_kind == "screen":
+        if clean_kind not in {"screen", "strategy", "indicator"}:
+            raise ValueError("kind must be 'screen', 'strategy', or 'indicator'.")
+        allowed_dirs = {
+            screen_registry.screens_dir.resolve(),
+            strategy_registry.strategies_dir.resolve(),
+            indicator_registry.indicators_dir.resolve(),
+        }
+        if clean_kind == "indicator":
+            indicator_registry.refresh_if_changed(force=False)
+            try:
+                plugin_obj = indicator_registry.get(plugin_id)
+            except (KeyError, ValueError):
+                plugin_obj = None
+            src_path = indicator_registry.get_source_path(plugin_id)
+            contract_status = indicator_registry.get_contract_status(plugin_id)
+        elif clean_kind == "screen":
             screen_registry.refresh_if_changed(force=False)
             try:
                 plugin_obj = screen_registry.get(plugin_id)
             except (KeyError, ValueError):
                 plugin_obj = None
             src_path = screen_registry.get_source_path(plugin_id)
+            contract_status = screen_registry.get_contract_status(plugin_id)
         else:
             strategy_registry.refresh_if_changed(force=False)
             try:
@@ -1813,12 +1835,13 @@ class BrokerHubService:
             except (KeyError, ValueError):
                 plugin_obj = None
             src_path = strategy_registry.get_source_path(plugin_id)
+            contract_status = strategy_registry.get_contract_status(plugin_id)
 
         if plugin_obj is None or src_path is None:
             raise ValueError(f"Python {clean_kind} plugin '{plugin_id}' not found.")
 
         candidate = Path(src_path).resolve()
-        if candidate.parent != base_dir and not str(candidate).startswith(str(base_dir) + "/"):
+        if not any(candidate.parent == d or str(candidate).startswith(str(d) + "/") for d in allowed_dirs):
             raise ValueError("Invalid plugin path.")
         if not candidate.exists():
             raise ValueError(f"Source file '{candidate.name}' does not exist.")
@@ -1829,6 +1852,7 @@ class BrokerHubService:
             "name": getattr(plugin_obj, "name", plugin_id),
             "filename": candidate.name,
             "code": candidate.read_text(encoding="utf-8"),
+            "contract_status": contract_status,
         }
 
     def save_python_plugin(
@@ -1839,8 +1863,8 @@ class BrokerHubService:
         code: str,
     ) -> Dict[str, Any]:
         clean_kind = (kind or "screen").strip().lower()
-        if clean_kind not in {"screen", "strategy"}:
-            raise ValueError("kind must be 'screen' or 'strategy'.")
+        if clean_kind not in {"screen", "strategy", "indicator"}:
+            raise ValueError("kind must be 'screen', 'strategy', or 'indicator'.")
         raw_filename = str(filename or "").strip()
         if not raw_filename or "/" in raw_filename or "\\" in raw_filename or ".." in raw_filename:
             raise ValueError("Invalid filename: path separators and '..' are not allowed.")
@@ -1859,29 +1883,47 @@ class BrokerHubService:
         if ast_violations:
             raise ValueError("Plugin rejected by safety policy: " + "; ".join(ast_violations[:3]))
 
-        base_dir = (
-            screen_registry.screens_dir.resolve()
-            if clean_kind == "screen"
-            else strategy_registry.strategies_dir.resolve()
-        )
+        if clean_kind == "indicator":
+            base_dir = indicator_registry.indicators_dir.resolve()
+        elif clean_kind == "screen":
+            base_dir = screen_registry.screens_dir.resolve()
+        else:
+            base_dir = strategy_registry.strategies_dir.resolve()
         base_dir.mkdir(parents=True, exist_ok=True)
         out_path = (base_dir / f"{stem}.py").resolve()
         if out_path.parent != base_dir:
             raise ValueError("Target filename escapes plugin directory.")
 
         out_path.write_text(raw_code, encoding="utf-8")
-        if clean_kind == "screen":
-            screen_registry.refresh_if_changed(force=True)
-            specs = screen_registry.list_screens()
+        # Refresh all three registries (indicators first so screens/strategies can call toolkit.custom())
+        indicator_registry.refresh_if_changed(force=True)
+        screen_registry.refresh_if_changed(force=True)
+        strategy_registry.refresh_if_changed(force=True)
+
+        ind_specs = indicator_registry.list_indicators()
+        scr_specs = screen_registry.list_screens()
+        strat_specs = strategy_registry.list_strategies()
+
+        if clean_kind == "indicator":
+            specs = ind_specs
+        elif clean_kind == "screen":
+            specs = scr_specs
         else:
-            strategy_registry.refresh_if_changed(force=True)
-            specs = strategy_registry.list_strategies()
+            specs = strat_specs
 
         return {
             "ok": True,
             "kind": clean_kind,
             "filename": out_path.name,
             "specs": specs,
+            "custom_indicators": ind_specs,
+            "screens": scr_specs,
+            "strategy_specs": strat_specs,
+            "file_errors": {
+                "indicators": indicator_registry.get_errors(),
+                "screens": screen_registry.get_errors(),
+                "strategies": strategy_registry.get_errors(),
+            },
             "plugin_trust_notice": PLUGIN_TRUST_NOTICE,
         }
 

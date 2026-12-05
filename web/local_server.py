@@ -410,6 +410,7 @@ class _StdlibBrokerHandler(BaseHTTPRequestHandler):
                                     provider=cmd.get("provider"),
                                     backend=str(cmd.get("backend", "auto")),
                                     poll_interval_sec=float(cmd.get("poll_interval_sec", 2.0) or 2.0),
+                                    closed_bars_only=bool(cmd.get("closed_bars_only", True)),
                                 )
                                 send_ws_text(sock, json.dumps({"type": "live_screen:state", **res}), send_lock)
                             elif action == "stop":
@@ -926,6 +927,7 @@ class _StdlibBrokerHandler(BaseHTTPRequestHandler):
                         provider=body.get("provider"),
                         backend=str(body.get("backend", "auto")),
                         poll_interval_sec=float(body.get("poll_interval_sec", 2.0) or 2.0),
+                        closed_bars_only=bool(body.get("closed_bars_only", True)),
                     ),
                 )
                 return
@@ -961,6 +963,8 @@ class _StdlibBrokerHandler(BaseHTTPRequestHandler):
                         params=body.get("params") if isinstance(body.get("params"), dict) else None,
                         provider=body.get("provider"),
                         backend=str(body.get("backend", "auto")),
+                        adjustment_mode=body.get("adjustment_mode"),
+                        max_stale_trading_days=int(body.get("max_stale_trading_days", 3)) if body.get("max_stale_trading_days") not in (None, "") else 3,
                         async_job=is_async,
                     ),
                 )
@@ -1101,7 +1105,7 @@ class _StdlibBrokerHandler(BaseHTTPRequestHandler):
                         take_profit_pct=7.0 if body.get("take_profit_pct") in (None, "") else float(body.get("take_profit_pct")),
                         trailing_sl_pct=0.0 if body.get("trailing_sl_pct") in (None, "") else float(body.get("trailing_sl_pct")),
                         charges_profile=str(body.get("charges_profile", "zerodha")),
-                        segment=str(body.get("segment", "equity_intraday")),
+                        segment=(str(body["segment"]).strip() if body.get("segment") not in (None, "") else None),
                         charges_overrides=body.get("charges_overrides") if isinstance(body.get("charges_overrides"), dict) else None,
                         slippage_bps=5.0 if body.get("slippage_bps") in (None, "") else float(body.get("slippage_bps")),
                         provider=body.get("provider"),

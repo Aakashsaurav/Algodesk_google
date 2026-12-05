@@ -73,8 +73,8 @@ def black_scholes_greeks(
         "price": round(max(0.0, price), 2),
         "delta": round(delta, 4),
         "gamma": round(gamma, 6),
-        "theta": round(theta_day, 2),
-        "vega": round(vega, 2),
+        "theta": round(theta_day, 4),
+        "vega": round(vega, 4),
     }
 
 
@@ -316,8 +316,8 @@ def analyze_options_strategy(
                 "trading_symbol": str(raw.get("trading_symbol") or f"{underlying.upper()} {int(strike)} {otype}"),
                 "delta": round(sign * g["delta"], 4),
                 "gamma": round(sign * g["gamma"], 6),
-                "theta": round(sign * g["theta"], 2),
-                "vega": round(sign * g["vega"], 2),
+                "theta": round(sign * g["theta"], 4),
+                "vega": round(sign * g["vega"], 4),
                 "greeks": g,
                 "entry_charges": round(leg_chg.total_charges, 2),
             }
@@ -358,43 +358,55 @@ def analyze_options_strategy(
             }
         )
 
-    # Detect exact breakeven crossings on net expiry curve
-    breakevens: List[float] = []
-    for i in range(1, len(payoff_curve)):
-        y1 = payoff_curve[i - 1]["expiry_pnl"]
-        y2 = payoff_curve[i]["expiry_pnl"]
-        if y1 == 0:
-            breakevens.append(payoff_curve[i - 1]["spot"])
-        elif (y1 < 0 and y2 > 0) or (y1 > 0 and y2 < 0):
-            x1, x2 = payoff_curve[i - 1]["spot"], payoff_curve[i]["spot"]
-            frac = abs(y1) / (abs(y1) + abs(y2))
-            breakevens.append(round(x1 + frac * (x2 - x1), 2))
+    def _find_breakevens(field: str) -> List[float]:
+        found: List[float] = []
+        for i in range(1, len(payoff_curve)):
+            y1 = payoff_curve[i - 1][field]
+            y2 = payoff_curve[i][field]
+            if y1 == 0:
+                found.append(payoff_curve[i - 1]["spot"])
+            elif (y1 < 0 and y2 > 0) or (y1 > 0 and y2 < 0):
+                x1, x2 = payoff_curve[i - 1]["spot"], payoff_curve[i]["spot"]
+                frac = abs(y1) / (abs(y1) + abs(y2))
+                found.append(round(x1 + frac * (x2 - x1), 2))
+        return found[:4]
 
-    exp_vals = [p["expiry_pnl"] for p in payoff_curve]
-    max_profit = max(exp_vals)
-    max_loss = min(exp_vals)
+    breakevens_net = _find_breakevens("expiry_pnl")
+    breakevens_gross = _find_breakevens("expiry_gross_pnl")
+
+    exp_vals_net = [p["expiry_pnl"] for p in payoff_curve]
+    exp_vals_gross = [p["expiry_gross_pnl"] for p in payoff_curve]
+    max_profit_net = max(exp_vals_net)
+    max_loss_net = min(exp_vals_net)
+    max_profit_gross = max(exp_vals_gross)
+    max_loss_gross = min(exp_vals_gross)
 
     # Check tail slopes to identify theoretically unlimited profit/loss
-    right_slope = payoff_curve[-1]["expiry_pnl"] - payoff_curve[-2]["expiry_pnl"]
+    right_slope = payoff_curve[-1]["expiry_gross_pnl"] - payoff_curve[-2]["expiry_gross_pnl"]
     unlimited_profit = right_slope > 1e-3
     unlimited_loss = right_slope < -1e-3
 
     # Practical NSE SPAN+Exposure hedge margin estimate
     if sell_notional > 0:
-        est_margin = max(abs(max_loss), sell_notional * (0.045 if not unlimited_loss else 0.11)) + buy_debit
+        est_margin = max(abs(max_loss_net), sell_notional * (0.045 if not unlimited_loss else 0.11)) + buy_debit
     else:
         est_margin = buy_debit
 
-    risk_reward = (
-        round(abs(max_profit / max_loss), 2)
-        if (not unlimited_profit and not unlimited_loss and max_loss < 0)
+    risk_reward_net = (
+        round(abs(max_profit_net / max_loss_net), 2)
+        if (not unlimited_profit and not unlimited_loss and max_loss_net < 0)
+        else None
+    )
+    risk_reward_gross = (
+        round(abs(max_profit_gross / max_loss_gross), 2)
+        if (not unlimited_profit and not unlimited_loss and max_loss_gross < 0)
         else None
     )
     net_greeks = {
-        "delta": round(net_delta, 2),
-        "gamma": round(net_gamma, 4),
-        "theta": round(net_theta, 2),
-        "vega": round(net_vega, 2),
+        "delta": round(net_delta, 4),
+        "gamma": round(net_gamma, 6),
+        "theta": round(net_theta, 4),
+        "vega": round(net_vega, 4),
     }
 
     return {
@@ -405,12 +417,20 @@ def analyze_options_strategy(
         "dte_days": round(dte, 2),
         "net_premium": round(net_credit, 2),
         "net_premium_label": "Net Credit" if net_credit >= 0 else "Net Debit",
-        "max_profit": round(max_profit, 2),
+        "max_profit": round(max_profit_net, 2),
+        "max_profit_net": round(max_profit_net, 2),
+        "max_profit_gross": round(max_profit_gross, 2),
         "max_profit_unlimited": unlimited_profit,
-        "max_loss": round(max_loss, 2),
+        "max_loss": round(max_loss_net, 2),
+        "max_loss_net": round(max_loss_net, 2),
+        "max_loss_gross": round(max_loss_gross, 2),
         "max_loss_unlimited": unlimited_loss,
-        "risk_reward": risk_reward,
-        "breakevens": breakevens[:4],
+        "risk_reward": risk_reward_net,
+        "risk_reward_net": risk_reward_net,
+        "risk_reward_gross": risk_reward_gross,
+        "breakevens": breakevens_net,
+        "breakevens_net": breakevens_net,
+        "breakevens_gross": breakevens_gross,
         "estimated_margin_inr": round(est_margin, 2),
         "charges": total_charges_bd.to_dict(),
         "net_greeks": net_greeks,
@@ -418,13 +438,21 @@ def analyze_options_strategy(
         "summary": {
             "net_credit": round(net_credit, 2),
             "entry_charges": round(total_entry_charges, 2),
-            "max_profit": None if unlimited_profit else round(max_profit, 2),
-            "max_loss": None if unlimited_loss else round(max_loss, 2),
+            "max_profit": None if unlimited_profit else round(max_profit_net, 2),
+            "max_profit_net": None if unlimited_profit else round(max_profit_net, 2),
+            "max_profit_gross": None if unlimited_profit else round(max_profit_gross, 2),
+            "max_loss": None if unlimited_loss else round(max_loss_net, 2),
+            "max_loss_net": None if unlimited_loss else round(max_loss_net, 2),
+            "max_loss_gross": None if unlimited_loss else round(max_loss_gross, 2),
             "unlimited_profit": unlimited_profit,
             "unlimited_loss": unlimited_loss,
-            "breakevens": breakevens[:4],
+            "breakevens": breakevens_net,
+            "breakevens_net": breakevens_net,
+            "breakevens_gross": breakevens_gross,
             "estimated_margin": round(est_margin, 2),
-            "risk_reward": risk_reward,
+            "risk_reward": risk_reward_net,
+            "risk_reward_net": risk_reward_net,
+            "risk_reward_gross": risk_reward_gross,
         },
         "greeks": net_greeks,
         "payoff_curve": payoff_curve,

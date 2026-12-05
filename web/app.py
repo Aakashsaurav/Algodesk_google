@@ -128,6 +128,8 @@ class ScreenerRequest(BaseModel):
     params: Optional[Dict[str, Any]] = None
     provider: Optional[str] = None
     backend: str = "auto"
+    adjustment_mode: Optional[str] = None
+    max_stale_trading_days: int = 3
     async_job: bool = False
 
 
@@ -163,6 +165,7 @@ class LiveScreenerStartRequest(BaseModel):
     provider: Optional[str] = None
     backend: str = "auto"
     poll_interval_sec: float = 2.0
+    closed_bars_only: bool = True
 
 
 class BacktestRequest(BaseModel):
@@ -792,6 +795,7 @@ def create_app() -> FastAPI:
                             provider=cmd.get("provider"),
                             backend=str(cmd.get("backend", "auto")),
                             poll_interval_sec=float(cmd.get("poll_interval_sec", 2.0) or 2.0),
+                            closed_bars_only=bool(cmd.get("closed_bars_only", True)),
                         )
                         await websocket.send_text(json.dumps({"type": "live_screen:state", **res}))
                     elif action == "stop":
@@ -854,6 +858,7 @@ def create_app() -> FastAPI:
                 provider=req.provider,
                 backend=req.backend,
                 poll_interval_sec=req.poll_interval_sec,
+                closed_bars_only=req.closed_bars_only,
             )
         except Exception as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -896,6 +901,8 @@ def create_app() -> FastAPI:
                 params=req.params,
                 provider=req.provider,
                 backend=req.backend,
+                adjustment_mode=req.adjustment_mode,
+                max_stale_trading_days=req.max_stale_trading_days,
                 async_job=is_async,
             )
         except Exception as exc:
@@ -1070,7 +1077,7 @@ def create_app() -> FastAPI:
                 take_profit_pct=7.0 if payload.get("take_profit_pct") in (None, "") else float(payload.get("take_profit_pct")),
                 trailing_sl_pct=0.0 if payload.get("trailing_sl_pct") in (None, "") else float(payload.get("trailing_sl_pct")),
                 charges_profile=str(payload.get("charges_profile", "zerodha")),
-                segment=str(payload.get("segment", "equity_intraday")),
+                segment=(str(payload["segment"]).strip() if payload.get("segment") not in (None, "") else None),
                 charges_overrides=payload.get("charges_overrides") if isinstance(payload.get("charges_overrides"), dict) else None,
                 slippage_bps=5.0 if payload.get("slippage_bps") in (None, "") else float(payload.get("slippage_bps")),
                 provider=payload.get("provider"),

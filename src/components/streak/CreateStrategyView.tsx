@@ -924,7 +924,7 @@ export function CreateStrategyView({
           <div className="sticky top-20">
             <CandlestickChartPanel
               symbols={symbols}
-              activeSymbol={activeChartSymbol || symbols[0] || 'RELIANCE'}
+              activeSymbol={activeChartSymbol || symbols[0] || ''}
               onSelectSymbol={setActiveChartSymbol}
               timeframe={timeframe}
               onTimeframeChange={setTimeframe}

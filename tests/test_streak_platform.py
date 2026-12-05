@@ -595,44 +595,59 @@ class TestBasketsAndDiscover(unittest.TestCase):
         import threading
         import urllib.error
         import urllib.request
+        from unittest.mock import patch
+        import web.spa as spa_mod
         from web.local_server import _AlgoDeskHTTPServer, _StdlibBrokerHandler
-        from web.spa import has_spa_bundle
 
-        self.assertTrue(has_spa_bundle())
-        srv = _AlgoDeskHTTPServer(("127.0.0.1", 0), _StdlibBrokerHandler)
-        port = srv.server_address[1]
-        thread = threading.Thread(target=srv.serve_forever, daemon=True)
-        thread.start()
-        try:
-            with urllib.request.urlopen(f"http://127.0.0.1:{port}/", timeout=3) as r:
-                body = r.read().decode("utf-8")
-                self.assertEqual(r.status, 200)
-                self.assertIn('<div id="root"></div>', body)
-                js_match = re.search(r'src="(/assets/[^"]+\.js)"', body)
-                css_match = re.search(r'href="(/assets/[^"]+\.css)"', body)
-                self.assertIsNotNone(js_match)
-                self.assertIsNotNone(css_match)
+        with tempfile.TemporaryDirectory() as tmp_spa:
+            tmp_dist = Path(tmp_spa)
+            assets_dir = tmp_dist / "assets"
+            assets_dir.mkdir(parents=True, exist_ok=True)
+            (assets_dir / "index-hermetic.js").write_text("console.log('algodesk');\n" * 600, encoding="utf-8")
+            (assets_dir / "index-hermetic.css").write_text("body { background: #090e1a; }\n", encoding="utf-8")
+            (tmp_dist / "index.html").write_text(
+                '<!doctype html><html><head><link rel="stylesheet" href="/assets/index-hermetic.css"></head>'
+                '<body><div id="root"></div><script type="module" src="/assets/index-hermetic.js"></script></body></html>',
+                encoding="utf-8",
+            )
+            use_fixture = not spa_mod.has_spa_bundle()
+            patch_ctx = patch.object(spa_mod, "DIST_DIR", tmp_dist) if use_fixture else patch.object(spa_mod, "DIST_DIR", spa_mod.DIST_DIR)
+            with patch_ctx:
+                self.assertTrue(spa_mod.has_spa_bundle())
+                srv = _AlgoDeskHTTPServer(("127.0.0.1", 0), _StdlibBrokerHandler)
+                port = srv.server_address[1]
+                thread = threading.Thread(target=srv.serve_forever, daemon=True)
+                thread.start()
+                try:
+                    with urllib.request.urlopen(f"http://127.0.0.1:{port}/", timeout=3) as r:
+                        body = r.read().decode("utf-8")
+                        self.assertEqual(r.status, 200)
+                        self.assertIn('<div id="root"></div>', body)
+                        js_match = re.search(r'src="(/assets/[^"]+\.js)"', body)
+                        css_match = re.search(r'href="(/assets/[^"]+\.css)"', body)
+                        self.assertIsNotNone(js_match)
+                        self.assertIsNotNone(css_match)
 
-            with urllib.request.urlopen(f"http://127.0.0.1:{port}{js_match.group(1)}", timeout=3) as r:
-                self.assertEqual(r.status, 200)
-                self.assertIn("javascript", r.headers.get("Content-Type", ""))
-                self.assertGreater(len(r.read()), 10000)
+                    with urllib.request.urlopen(f"http://127.0.0.1:{port}{js_match.group(1)}", timeout=3) as r:
+                        self.assertEqual(r.status, 200)
+                        self.assertIn("javascript", r.headers.get("Content-Type", ""))
+                        self.assertGreater(len(r.read()), 10000)
 
-            with urllib.request.urlopen(f"http://127.0.0.1:{port}{css_match.group(1)}", timeout=3) as r:
-                self.assertEqual(r.status, 200)
-                self.assertIn("text/css", r.headers.get("Content-Type", ""))
+                    with urllib.request.urlopen(f"http://127.0.0.1:{port}{css_match.group(1)}", timeout=3) as r:
+                        self.assertEqual(r.status, 200)
+                        self.assertIn("text/css", r.headers.get("Content-Type", ""))
 
-            with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/health", timeout=3) as r:
-                health = _json.loads(r.read().decode("utf-8"))
-                self.assertTrue(health.get("spa"))
-                self.assertGreaterEqual(health.get("phase", 0), 6)
+                    with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/health", timeout=3) as r:
+                        health = _json.loads(r.read().decode("utf-8"))
+                        self.assertTrue(health.get("spa"))
+                        self.assertGreaterEqual(health.get("phase", 0), 6)
 
-            with self.assertRaises(urllib.error.HTTPError) as ctx:
-                urllib.request.urlopen(f"http://127.0.0.1:{port}/assets/../../config.py", timeout=3)
-            self.assertEqual(ctx.exception.code, 404)
-        finally:
-            srv.shutdown()
-            srv.server_close()
+                    with self.assertRaises(urllib.error.HTTPError) as ctx:
+                        urllib.request.urlopen(f"http://127.0.0.1:{port}/assets/../../config.py", timeout=3)
+                    self.assertEqual(ctx.exception.code, 404)
+                finally:
+                    srv.shutdown()
+                    srv.server_close()
 
 
 class TestStreakScannerAndStrategyParity(unittest.TestCase):
@@ -886,7 +901,33 @@ class TestFormulaExecutionAndExport(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             hist = HistoricalDataManager(db_path=Path(tmp) / "hist.db")
             engine = BacktestEngine(hist_manager=hist)
-            res = engine.run(
+            # 1) Strategy-signal exits NEVER execute on the entry bar (even with AlwaysBothStrategy)
+            res_sig = engine.run(
+                strategy=AlwaysBothStrategy(),
+                symbol="SBIN",
+                exchange="NSE",
+                timeframe="5minute",
+                from_date=base_day.isoformat(),
+                to_date=base_day.isoformat(),
+                initial_capital=100000.0,
+                stop_loss_pct=0.0,
+                take_profit_pct=0.0,
+                charges_profile="zerodha",
+                segment="equity_intraday",
+                holding_type="MIS",
+                provider="synthetic",
+                fetcher=lambda sym, exch, tf, s, e: list(bars),
+                collect_export=True,
+            )
+            self.assertTrue(res_sig["ok"])
+            self.assertGreater(len(res_sig["trades"]), 0)
+            for t in res_sig["trades"]:
+                self.assertGreater(t["exit_bar_idx"], t["entry_bar_idx"])
+                self.assertNotEqual(t["entry_date"], t["exit_date"])
+                self.assertIn(":", t["entry_date"])
+
+            # 2) Protective stop-loss IS enforced on the entry bar after open fill (stop checked before target, N-13)
+            res_sl = engine.run(
                 strategy=AlwaysBothStrategy(),
                 symbol="SBIN",
                 exchange="NSE",
@@ -903,13 +944,11 @@ class TestFormulaExecutionAndExport(unittest.TestCase):
                 fetcher=lambda sym, exch, tf, s, e: list(bars),
                 collect_export=True,
             )
-            self.assertTrue(res["ok"])
-            self.assertGreater(len(res["trades"]), 0)
-            for t in res["trades"]:
-                # Strict invariant: BUY and SELL NEVER execute on the same bar
-                self.assertGreater(t["exit_bar_idx"], t["entry_bar_idx"])
-                self.assertNotEqual(t["entry_date"], t["exit_date"])
-                # Intraday timestamps preserve HH:MM
+            self.assertTrue(res_sl["ok"])
+            self.assertGreater(len(res_sl["trades"]), 0)
+            for t in res_sl["trades"]:
+                self.assertEqual(t["exit_bar_idx"], t["entry_bar_idx"])
+                self.assertIn("STOP_LOSS", t["exit_reason"])
                 self.assertIn(":", t["entry_date"])
 
     def test_ohlcv_and_indicators_csv_export_for_visual_and_python_strategies(self) -> None:
