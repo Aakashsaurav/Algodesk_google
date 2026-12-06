@@ -218,6 +218,25 @@ def parse_as_of_boundary(
     return eff_d, eff_t
 
 
+def _parse_hhmm_minutes(hhmmss: str) -> Optional[int]:
+    """Convert 'HH:MM' or 'HH:MM:SS' into minutes from midnight."""
+    parts = str(hhmmss or "").split(":")
+    if len(parts) < 2:
+        return None
+    try:
+        return int(parts[0]) * 60 + int(parts[1])
+    except ValueError:
+        return None
+
+
+def _session_bounds_minutes(exchange: str) -> Tuple[int, int]:
+    """Return (session_open_min, session_close_min) in IST minutes from midnight."""
+    ex = (exchange or "NSE").strip().upper()
+    if ex in {"MCX", "MCX_FO"}:
+        return (9 * 60, 23 * 60 + 30)
+    return (9 * 60 + 15, 15 * 60 + 30)
+
+
 def filter_candles_as_of_datetime(
     rows: List[Dict[str, Any]],
     to_date: str,
@@ -244,6 +263,76 @@ def filter_candles_as_of_datetime(
                 continue
         out.append(r)
     return out
+
+
+def filter_completed_intraday_bars(
+    raw_1m_rows: List[Dict[str, Any]],
+    target_tf: str,
+    to_date: str,
+    as_of_time: Optional[str] = None,
+    *,
+    exchange: str = "NSE",
+    now_ist: Optional[datetime] = None,
+) -> List[Dict[str, Any]]:
+    """
+    Filter 1-minute bars (or pre-resampled intraday bars) so that after resampling
+    to `target_tf` (e.g. `5minute`, `15minute`, `60minute`), EVERY bar is a
+    **completed** regular-session candle as of `(to_date, as_of_time)`:
+
+    1. Drops stray pre-open (< 09:15 NSE / < 09:00 MCX) and post-close auction
+       ticks (>= 15:30 NSE / >= 23:30 MCX) that would otherwise form fake 1-minute
+       stub buckets (e.g. a bogus `15:30:00` 5-minute candle).
+    2. For `<N>minute` with `N >= 2`, a candle starting at `bucket_start` finishes
+       at its last constituent 1-minute bar `min(bucket_start + N - 1, session_close - 1)`.
+       At `as_of_time = '10:30'`, the `10:25–10:29` bar (`last_1m = 10:29 <= 10:30`)
+       is complete and included, while the `10:30–10:34` bar (`last_1m = 10:34 > 10:30`)
+       is incomplete and excluded (no partial 1-minute stub bar!).
+    3. When `as_of_time` is omitted and `to_date` is today during live session
+       hours, also excludes the currently-forming trailing candle using `now_ist`.
+    """
+    count, unit = parse_timeframe(target_tf)
+    if unit != "minute":
+        return filter_candles_as_of_datetime(raw_1m_rows, to_date, as_of_time, is_intraday=False)
+
+    open_min, close_min = _session_bounds_minutes(exchange)
+    eff_cutoff_min: Optional[int] = None
+    if as_of_time:
+        eff_cutoff_min = _parse_hhmm_minutes(as_of_time)
+    else:
+        cur_dt = now_ist or datetime.now(tz=IST_TZ)
+        if to_date == cur_dt.date().isoformat():
+            cur_min = cur_dt.hour * 60 + cur_dt.minute
+            if open_min <= cur_min < close_min:
+                eff_cutoff_min = cur_min
+
+    out: List[Dict[str, Any]] = []
+    step = max(1, int(count))
+    for r in raw_1m_rows:
+        ts_raw = str(r.get("ts_ist") or "")
+        td = str(r.get("trade_date") or ts_raw[:10])[:10]
+        if not td or td > to_date:
+            continue
+        if len(ts_raw) >= 16 and ts_raw[10] in ("T", " "):
+            bar_min = _parse_hhmm_minutes(ts_raw[11:16])
+            if bar_min is not None:
+                # Drop pre-open and post-close stray ticks for resampled intraday timeframes
+                if step > 1 and (bar_min < open_min or bar_min >= close_min):
+                    continue
+                if td == to_date and eff_cutoff_min is not None:
+                    if step == 1:
+                        if bar_min > eff_cutoff_min:
+                            continue
+                    else:
+                        if bar_min >= open_min:
+                            bucket_start = open_min + ((bar_min - open_min) // step) * step
+                        else:
+                            bucket_start = (bar_min // step) * step
+                        bucket_last_1m = min(bucket_start + step - 1, close_min - 1)
+                        if bucket_last_1m > eff_cutoff_min:
+                            continue
+        out.append(r)
+    return out
+
 
 
 class ScreenerEngine:
@@ -432,13 +521,15 @@ class ScreenerEngine:
             dl_kwargs["adjustment_mode"] = adjustment_mode
         dl_meta = self._hist.download(**dl_kwargs)
         eff_adj = dl_meta.get("adjustment_mode") or adjustment_mode
+        eff_prov = dl_meta.get("provider") or provider
         target_tf = normalize_timeframe(dl_meta["timeframe"])
         base_tf = resolve_base_timeframe(target_tf)
 
-        # When an intraday as_of_time is specified on a resampled intraday timeframe
-        # (e.g. 5minute as of 10:30), slice raw 1minute bars BEFORE resampling so no
-        # future minute ticks from 10:31+ can leak into the trailing resampled candle.
-        if as_of_time and base_tf == "1minute" and target_tf != "1minute":
+        # For any resampled intraday timeframe (e.g. 5m, 15m, 60m), read canonical
+        # 1minute bars and strictly filter to COMPLETED regular-session candles
+        # BEFORE resampling so neither future ticks nor partial/post-close stub bars
+        # can corrupt volume, close, or indicator values.
+        if base_tf == "1minute" and target_tf != "1minute":
             rec_1m = self._hist.get_records(
                 symbol=dl_meta["symbol"],
                 exchange=dl_meta["exchange"],
@@ -446,17 +537,21 @@ class ScreenerEngine:
                 from_date=None,
                 to_date=to_date,
                 view="full",
+                provider=eff_prov,
                 adjustment_mode=eff_adj,
             )
-            raw_1m = filter_candles_as_of_datetime(
-                rec_1m.get("rows", []),
-                to_date,
-                as_of_time,
-                is_intraday=True,
-            )
-            rows = resample_ohlcv_rows(raw_1m, target_tf, exchange=dl_meta["exchange"])
-            dl_meta["adjustment_mode"] = rec_1m.get("adjustment_mode") or eff_adj or "raw"
-            return rows, dl_meta
+            raw_1m_all = rec_1m.get("rows", [])
+            if raw_1m_all:
+                raw_1m = filter_completed_intraday_bars(
+                    raw_1m_all,
+                    target_tf,
+                    to_date,
+                    as_of_time,
+                    exchange=dl_meta["exchange"],
+                )
+                rows = resample_ohlcv_rows(raw_1m, target_tf, exchange=dl_meta["exchange"])
+                dl_meta["adjustment_mode"] = rec_1m.get("adjustment_mode") or eff_adj or "raw"
+                return rows, dl_meta
 
         # Read ALL locally cached bars <= to_date (zero extra API calls) so recursive
         # indicators like Slow EMA (200/233), Wilder RSI, and ADX achieve maximum convergence.
@@ -467,10 +562,20 @@ class ScreenerEngine:
             from_date=None,
             to_date=to_date,
             view="full",
+            provider=eff_prov,
             adjustment_mode=eff_adj,
         )
         dl_meta["adjustment_mode"] = records.get("adjustment_mode") or eff_adj or "raw"
-        return records.get("rows", []), dl_meta
+        rows_out = records.get("rows", [])
+        if base_tf == "1minute":
+            rows_out = filter_completed_intraday_bars(
+                rows_out,
+                target_tf,
+                to_date,
+                as_of_time,
+                exchange=dl_meta["exchange"],
+            )
+        return rows_out, dl_meta
 
     def _scan_multi_timeframe(
         self,
@@ -607,6 +712,7 @@ class ScreenerEngine:
                         from_date=None,
                         to_date=to_date,
                         view="full",
+                        provider=dl_1m.get("provider") or eff_provider,
                         adjustment_mode=sym_adj_mode,
                     )
                     raw_1m = filter_candles_as_of_datetime(
@@ -640,8 +746,17 @@ class ScreenerEngine:
                             )
                     else:
                         for itf in intraday_tfs:
-                            resampled = raw_1m if itf == "1minute" else resample_ohlcv_rows(raw_1m, itf, exchange=target_exch)
-                            candles_by_tf[itf] = resampled
+                            if itf == "1minute":
+                                candles_by_tf[itf] = raw_1m
+                            else:
+                                filtered_itf = filter_completed_intraday_bars(
+                                    raw_1m,
+                                    itf,
+                                    to_date,
+                                    eff_as_of_time,
+                                    exchange=target_exch,
+                                )
+                                candles_by_tf[itf] = resample_ohlcv_rows(filtered_itf, itf, exchange=target_exch)
                 else:
                     reason = intra_err or f"No 1minute intraday data available from {eff_provider.upper()} up to {to_date}"
                     for itf in intraday_tfs:
@@ -682,6 +797,7 @@ class ScreenerEngine:
                         from_date=None,
                         to_date=to_date,
                         view="full",
+                        provider=dl_1d.get("provider") or eff_provider,
                         adjustment_mode=sym_adj_mode,
                     )
                     raw_1d = slice_candles_as_of(rec_1d.get("rows", []), to_date)
@@ -1004,12 +1120,21 @@ class ScreenerEngine:
                 total_cached_skipped += int(dl_meta.get("existing_days_skipped", 0))
 
                 # Strictly enforce zero-lookahead As-Of Date & intraday As-Of Time boundary on bars
-                rows = filter_candles_as_of_datetime(
-                    rows,
-                    to_date,
-                    eff_as_of_time,
-                    is_intraday=(base_tf == "1minute"),
-                )
+                if base_tf == "1minute":
+                    rows = filter_completed_intraday_bars(
+                        rows,
+                        tf,
+                        to_date,
+                        eff_as_of_time,
+                        exchange=eff_exch,
+                    )
+                else:
+                    rows = filter_candles_as_of_datetime(
+                        rows,
+                        to_date,
+                        eff_as_of_time,
+                        is_intraday=False,
+                    )
 
                 min_req = max(5, int(getattr(screen, "min_bars", 15) or 15))
                 as_of_label = f"{to_date} {eff_as_of_time[:5]} IST" if eff_as_of_time else to_date
@@ -1047,7 +1172,7 @@ class ScreenerEngine:
                 prev_close = float(prev["close"])
                 day_chg_pct = ((last_close - prev_close) / prev_close) * 100.0 if prev_close > 0 else 0.0
 
-                row_payload: Dict[str, Any] = {
+                base_payload: Dict[str, Any] = {
                     "symbol": dl_meta["symbol"],
                     "exchange": dl_meta["exchange"],
                     "bars": len(rows),
@@ -1063,7 +1188,10 @@ class ScreenerEngine:
                     "matched": bool(match.matched),
                     "api_calls": int(dl_meta.get("api_calls_made", 0)),
                 }
-                row_payload.update(match.metrics or {})
+                row_payload: Dict[str, Any] = dict(base_payload)
+                for mk, mv in (match.metrics or {}).items():
+                    if mk not in base_payload:
+                        row_payload[mk] = mv
                 results.append(row_payload)
             except JobCancelledError:
                 raise

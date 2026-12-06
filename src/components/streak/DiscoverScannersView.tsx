@@ -128,7 +128,9 @@ export function DiscoverScannersView({
   const [tfOverride, setTfOverride] = useState<string>('1day');
   const [pyParams, setPyParams] = useState<Record<string, number | string | boolean>>({});
   const [scanDateMode, setScanDateMode] = useState<'latest' | 'as_of'>('latest');
-  const [asOfDate, setAsOfDate] = useState<string>(() => new Date().toISOString().slice(0, 10));
+  const [asOfDate, setAsOfDate] = useState<string>(() =>
+    new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Kolkata' }).format(new Date())
+  );
   const [asOfTime, setAsOfTime] = useState<string>('');
 
   // Scan execution state
@@ -138,6 +140,7 @@ export function DiscoverScannersView({
   const [error, setError] = useState('');
   const [scannedAt, setScannedAt] = useState('');
   const [totalScanned, setTotalScanned] = useState<number | undefined>(undefined);
+  const scanSeqRef = useRef(0);
 
   // Live WS state
   const [liveSessionId, setLiveSessionId] = useState<string | null>(null);
@@ -257,7 +260,9 @@ export function DiscoverScannersView({
       overrideParams?: Record<string, number | string | boolean>
     ) => {
       if (!item) return;
+      const reqSeq = ++scanSeqRef.current;
       await stopLiveWs();
+      if (reqSeq !== scanSeqRef.current) return;
       setLoading(true);
       setError('');
       try {
@@ -286,6 +291,7 @@ export function DiscoverScannersView({
           body: JSON.stringify(payload),
         });
         const body = await res.json().catch(() => ({}));
+        if (reqSeq !== scanSeqRef.current) return;
         if (!res.ok) throw new Error(body.detail || 'Scanner execution failed.');
         const resRows = Array.isArray(body.results)
           ? body.results
@@ -297,10 +303,13 @@ export function DiscoverScannersView({
         setScannedAt(body.generated_at_ist || body.as_of_datetime || body.as_of_date || new Date().toISOString());
         setTotalScanned(body.total_scanned ?? body.symbols_scanned ?? body.scanned_count);
       } catch (err) {
+        if (reqSeq !== scanSeqRef.current) return;
         setError(err instanceof Error ? err.message : 'Scan failed.');
         setRows([]);
       } finally {
-        setLoading(false);
+        if (reqSeq === scanSeqRef.current) {
+          setLoading(false);
+        }
       }
     },
     [asOfDate, asOfTime, parseScanTarget, pyParams, scanDateMode, stopLiveWs, tfOverride]
@@ -324,6 +333,8 @@ export function DiscoverScannersView({
     }
     setTfOverride(nextTf);
     setPyParams(nextParams);
+    setRows([]);
+    setColumns([]);
     void runSelectedScan(selected, nextTf, nextParams);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [selected?.key, scanOnKey]);

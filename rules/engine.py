@@ -409,6 +409,7 @@ class _PreparedConditionGroup:
         self._logic = str(self._group.get("logic") or "AND").strip().upper()
         self._compiled: List[Any] = []
         self.watched_series: Dict[str, List[Optional[float]]] = {}
+        self.watched_offsets: Dict[str, int] = {}
 
         for cond in self._group.get("conditions") or []:
             if not isinstance(cond, dict):
@@ -420,6 +421,7 @@ class _PreparedConditionGroup:
                 if not sub.is_empty():
                     self._compiled.append(("group", sub))
                     self.watched_series.update(sub.watched_series)
+                    self.watched_offsets.update(sub.watched_offsets)
                 continue
             # Full mathematical formula condition row: e.g. High(-2) > Max(6, High(0))
             if (
@@ -453,10 +455,14 @@ class _PreparedConditionGroup:
             right_off = int(right_spec.get("offset") or 0) if str(right_spec.get("type") or "").lower() != "formula" else 0
             self._compiled.append(("leaf", left_s, left_off, operator, right_s, right_off, pct))
             if str(left_spec.get("type") or "").lower() != "number":
-                self.watched_series[_operand_label(left_spec)] = left_s
+                lbl_l = _operand_label(left_spec)
+                self.watched_series[lbl_l] = left_s
+                self.watched_offsets[lbl_l] = left_off
                 self.watched_series.update(left_watched)
             if str(right_spec.get("type") or "").lower() != "number":
-                self.watched_series[_operand_label(right_spec)] = right_s
+                lbl_r = _operand_label(right_spec)
+                self.watched_series[lbl_r] = right_s
+                self.watched_offsets[lbl_r] = right_off
                 self.watched_series.update(right_watched)
 
     def is_empty(self) -> bool:
@@ -543,6 +549,19 @@ class CompiledVisualScreen(BaseScreen):
     def required_bars(self, params: Dict[str, Any]) -> int:
         return max(30, self.min_bars)
 
+    @staticmethod
+    def _infer_visual_col_format(op_type: str) -> Tuple[str, int]:
+        op = (op_type or "").strip().lower()
+        if op in {"vol_sma", "volume"}:
+            return ("volume", 0)
+        if op in {"ema", "sma", "wma", "vwap", "rolling_high", "rolling_low", "bb_upper", "bb_middle", "bb_lower", "supertrend_stop"}:
+            return ("price", 2)
+        if op in {"rsi", "rsi_ma", "adx", "plus_di", "minus_di", "stoch_k", "stoch_d"}:
+            return ("number", 1)
+        if op in {"roc"} or "pct" in op:
+            return ("signed_pct", 2)
+        return ("number", 2)
+
     def get_columns(self, params: Dict[str, Any]) -> List[ColumnSpec]:
         cols: List[ColumnSpec] = []
         seen: set[str] = set()
@@ -564,19 +583,23 @@ class CompiledVisualScreen(BaseScreen):
                         v = validate_formula(expr_str, expect_boolean=True)
                         for lbl in (v.get("series_keys") or []):
                             key = re.sub(r"[^a-z0-9]+", "_", str(lbl).lower()).strip("_")
-                            if key and key not in seen:
+                            if key and key not in seen and key not in {"close", "open", "high", "low", "volume"}:
                                 seen.add(key)
                                 cols.append(ColumnSpec(key=key, label=str(lbl), fmt="number", decimals=2))
                     continue
                 for side_k in ("left", "right"):
                     side = cond.get(side_k) or {}
-                    if str(side.get("type") or "").lower() in {"number", "close", "open", "high", "low"}:
+                    op_type = str(side.get("type") or "").lower()
+                    off = int(side.get("offset") or 0)
+                    # Skip unshifted base OHLCV fields that are already shown in standard columns
+                    if op_type == "number" or (op_type in {"close", "open", "high", "low", "volume"} and off == 0):
                         continue
                     lbl = _operand_label(side)
                     key = re.sub(r"[^a-z0-9]+", "_", lbl.lower()).strip("_")
                     if key and key not in seen:
                         seen.add(key)
-                        cols.append(ColumnSpec(key=key, label=lbl, fmt="number", decimals=2))
+                        fmt, dec = self._infer_visual_col_format(op_type)
+                        cols.append(ColumnSpec(key=key, label=lbl, fmt=fmt, decimals=dec))
 
         _walk(self._group)
         return cols[:8]
@@ -591,7 +614,8 @@ class CompiledVisualScreen(BaseScreen):
         metrics: Dict[str, Any] = {}
         for lbl, series in prep.watched_series.items():
             key = re.sub(r"[^a-z0-9]+", "_", lbl.lower()).strip("_")
-            v = series[idx] if idx >= 0 and idx < len(series) else None
+            off = int(prep.watched_offsets.get(lbl, 0))
+            v = _series_val(series, idx, off) if idx >= 0 else None
             metrics[key] = round(float(v), 2) if v is not None else None
         return ScreenMatch(
             matched=matched,
@@ -1230,8 +1254,8 @@ _SEED_VISUAL_RULES: List[Dict[str, Any]] = [
         "kind": "screen",
         "mode": "visual",
         "builder_mode": "advance",
-        "name": "Range Breakout (Volume Surge)",
-        "description": "Volume > 3x SMA(Volume, 15) AND (Close > Max of prior 15 Highs OR Close < Min of prior 15 Lows). Timeframe and multiples are editable.",
+        "name": "Range Breakout (Visual Template)",
+        "description": "Visual-builder version: Volume > 3x SMA(Volume, 15) AND (Close > Prior 15-bar High OR Close < Prior 15-bar Low).",
         "universe": "NIFTY_50",
         "timeframe": "5minute",
         "chart_type": "candlestick",

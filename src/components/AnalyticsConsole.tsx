@@ -31,7 +31,7 @@ interface ParamSpec {
 interface ColumnSpec {
   key: string;
   label: string;
-  fmt: 'price' | 'number' | 'pct' | 'signed_pct' | 'ratio' | 'badge' | 'text';
+  fmt: 'price' | 'number' | 'pct' | 'signed_pct' | 'ratio' | 'badge' | 'text' | 'volume' | 'int';
   decimals: number;
   align: 'left' | 'right';
 }
@@ -174,7 +174,9 @@ interface ScreenerRow {
   exchange: string;
   bars: number;
   last_date: string;
+  last_ts?: string;
   close: number;
+  volume?: number;
   change_pct: number;
   signal: string;
   tags: string[];
@@ -416,6 +418,14 @@ const DEFAULT_FALLBACK_COLUMNS: ColumnSpec[] = [
   { key: 'supertrend', label: 'Supertrend', fmt: 'badge', decimals: 0, align: 'left' },
 ];
 
+function formatCompactVol(vol: number): string {
+  if (!Number.isFinite(vol)) return '—';
+  if (vol >= 10_000_000) return `${(vol / 10_000_000).toFixed(2)}Cr`;
+  if (vol >= 100_000) return `${(vol / 100_000).toFixed(2)}L`;
+  if (vol >= 1_000) return `${(vol / 1_000).toFixed(1)}K`;
+  return Math.round(vol).toLocaleString('en-IN');
+}
+
 function formatDynamicCell(value: unknown, col: ColumnSpec): { text: string; toneClass: string } {
   if (value === null || value === undefined || value === '') {
     return { text: '—', toneClass: 'text-slate-500' };
@@ -450,6 +460,12 @@ function formatDynamicCell(value: unknown, col: ColumnSpec): { text: string; ton
   }
   if (col.fmt === 'ratio') {
     return { text: `${num.toFixed(dec)}x`, toneClass: num >= 1.2 ? 'text-sky-300' : 'text-slate-300' };
+  }
+  if (col.fmt === 'volume') {
+    return { text: formatCompactVol(num), toneClass: 'text-slate-300' };
+  }
+  if (col.fmt === 'int') {
+    return { text: Math.round(num).toLocaleString('en-IN'), toneClass: 'text-slate-200' };
   }
   return { text: num.toFixed(dec), toneClass: 'text-slate-200' };
 }
@@ -1311,7 +1327,11 @@ export function AnalyticsConsole({
               <select
                 id="sc-preset"
                 value={scScreenId}
-                onChange={(e) => setScScreenId(e.target.value)}
+                onChange={(e) => {
+                  setScScreenId(e.target.value);
+                  setScResult(null);
+                  setScError('');
+                }}
                 className="min-h-[40px] w-full rounded-lg border border-slate-700 bg-[#0b1120] px-3 py-2 text-xs text-slate-100 focus:border-sky-400 focus:outline-none"
               >
                 {(meta?.screens && meta.screens.length > 0 ? meta.screens : FALLBACK_SCREENS).map((s) => (
@@ -1979,10 +1999,12 @@ export function AnalyticsConsole({
                     </div>
                   ) : (
                     (() => {
-                      const activeCols =
+                      const skipStd = new Set(['symbol', 'exchange', 'close', 'ltp', 'change_pct', 'volume', 'matched']);
+                      const activeCols = (
                         scResult.columns && scResult.columns.length > 0
                           ? scResult.columns
-                          : DEFAULT_FALLBACK_COLUMNS;
+                          : DEFAULT_FALLBACK_COLUMNS
+                      ).filter((c) => !skipStd.has(c.key.toLowerCase()));
                       return (
                         <div className="max-h-[360px] overflow-auto rounded-lg border border-slate-800">
                           <table className="w-full border-collapse text-left font-mono text-xs tabular-nums">
@@ -1991,10 +2013,11 @@ export function AnalyticsConsole({
                                 <th className="px-3 py-2.5 font-semibold">Symbol</th>
                                 <th className="px-3 py-2.5 text-right font-semibold">Close</th>
                                 <th className="px-3 py-2.5 text-right font-semibold">Chg%</th>
+                                <th className="px-3 py-2.5 text-right font-semibold">Volume</th>
                                 {activeCols.map((col) => (
                                   <th
                                     key={col.key}
-                                    className={`px-3 py-2.5 font-semibold ${col.align === 'left' ? 'text-left' : 'text-right'}`}
+                                    className={`whitespace-nowrap px-3 py-2.5 font-semibold ${col.align === 'left' ? 'text-left' : 'text-right'}`}
                                   >
                                     {col.label}
                                   </th>
@@ -2004,49 +2027,59 @@ export function AnalyticsConsole({
                               </tr>
                             </thead>
                             <tbody className="divide-y divide-slate-800/80 bg-[#111827] text-slate-200">
-                              {scResult.results.map((r) => (
-                                <tr key={`${r.exchange}-${r.symbol}`} className="hover:bg-slate-900/50">
-                                  <td className="px-3 py-2 font-semibold text-slate-100">
-                                    {r.symbol}
-                                    <span className="ml-1.5 text-[10px] font-normal text-slate-500">{r.last_date}</span>
-                                  </td>
-                                  <td className="px-3 py-2 text-right">{r.close.toFixed(2)}</td>
-                                  <td className={`px-3 py-2 text-right ${r.change_pct >= 0 ? 'text-emerald-400' : 'text-red-400'}`}>
-                                    {r.change_pct >= 0 ? '+' : ''}
-                                    {r.change_pct.toFixed(2)}%
-                                  </td>
-                                  {activeCols.map((col) => {
-                                    const cell = formatDynamicCell(r[col.key], col);
-                                    return (
-                                      <td
-                                        key={col.key}
-                                        className={`px-3 py-2 ${col.align === 'left' ? 'text-left' : 'text-right'} ${cell.toneClass}`}
+                              {scResult.results.map((r) => {
+                                const rawTs = String(r.last_ts || r.last_date || '');
+                                const tsLabel =
+                                  rawTs.length >= 16 && (rawTs[10] === 'T' || rawTs[10] === ' ')
+                                    ? `${rawTs.slice(0, 10)} ${rawTs.slice(11, 16)}`
+                                    : rawTs.slice(0, 10);
+                                return (
+                                  <tr key={`${r.exchange}-${r.symbol}`} className="hover:bg-slate-900/50">
+                                    <td className="px-3 py-2 font-semibold text-slate-100">
+                                      {r.symbol}
+                                      <span className="ml-1.5 text-[10px] font-normal text-slate-500">{tsLabel}</span>
+                                    </td>
+                                    <td className="px-3 py-2 text-right">{r.close.toFixed(2)}</td>
+                                    <td className={`px-3 py-2 text-right ${r.change_pct >= 0 ? 'text-emerald-400' : 'text-red-400'}`}>
+                                      {r.change_pct >= 0 ? '+' : ''}
+                                      {r.change_pct.toFixed(2)}%
+                                    </td>
+                                    <td className="px-3 py-2 text-right text-slate-300">
+                                      {typeof r.volume === 'number' ? formatCompactVol(r.volume) : '—'}
+                                    </td>
+                                    {activeCols.map((col) => {
+                                      const cell = formatDynamicCell(r[col.key], col);
+                                      return (
+                                        <td
+                                          key={col.key}
+                                          className={`whitespace-nowrap px-3 py-2 ${col.align === 'left' ? 'text-left' : 'text-right'} ${cell.toneClass}`}
+                                        >
+                                          {cell.text}
+                                        </td>
+                                      );
+                                    })}
+                                    <td className="px-3 py-2">
+                                      <span className={r.score >= 30 ? 'font-semibold text-sky-400' : 'text-slate-400'}>
+                                        {r.signal}
+                                      </span>
+                                    </td>
+                                    <td className="px-3 py-2 text-right">
+                                      <button
+                                        type="button"
+                                        onClick={() => {
+                                          setBtSymbol(r.symbol);
+                                          setBtExchange(r.exchange);
+                                          setActiveTab('backtest');
+                                          void handleRunBacktest(r.symbol, r.exchange);
+                                        }}
+                                        className="rounded border border-slate-700 bg-[#0b1120] px-2.5 py-1 font-sans text-[11px] font-semibold text-sky-300 hover:border-sky-400"
                                       >
-                                        {cell.text}
-                                      </td>
-                                    );
-                                  })}
-                                  <td className="px-3 py-2">
-                                    <span className={r.score >= 30 ? 'font-semibold text-sky-400' : 'text-slate-400'}>
-                                      {r.signal}
-                                    </span>
-                                  </td>
-                                  <td className="px-3 py-2 text-right">
-                                    <button
-                                      type="button"
-                                      onClick={() => {
-                                        setBtSymbol(r.symbol);
-                                        setBtExchange(r.exchange);
-                                        setActiveTab('backtest');
-                                        void handleRunBacktest(r.symbol, r.exchange);
-                                      }}
-                                      className="rounded border border-slate-700 bg-[#0b1120] px-2.5 py-1 font-sans text-[11px] font-semibold text-sky-300 hover:border-sky-400"
-                                    >
-                                      Backtest →
-                                    </button>
-                                  </td>
-                                </tr>
-                              ))}
+                                        Backtest →
+                                      </button>
+                                    </td>
+                                  </tr>
+                                );
+                              })}
                             </tbody>
                           </table>
                         </div>

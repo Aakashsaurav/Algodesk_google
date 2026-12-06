@@ -218,6 +218,7 @@ export interface ScannerResultRow {
   score?: number;
   matched?: boolean;
   last_date?: string;
+  last_ts?: string;
   live_updated_ist?: string;
   tick_direction?: 'up' | 'down' | 'flat';
   is_live?: boolean;

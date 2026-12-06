@@ -78,7 +78,9 @@ export function CreateScannerView({
 
   // Addition #2: Live/Latest vs Historical As-of Date & Time (IST)
   const [scanDateMode, setScanDateMode] = useState<'latest' | 'as_of'>('latest');
-  const [asOfDate, setAsOfDate] = useState(() => new Date().toISOString().slice(0, 10));
+  const [asOfDate, setAsOfDate] = useState(() =>
+    new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Kolkata' }).format(new Date())
+  );
   const [asOfTime, setAsOfTime] = useState('');
   const [indicatorBackend, setIndicatorBackend] = useState('auto');
 
@@ -105,6 +107,7 @@ export function CreateScannerView({
   const [notice, setNotice] = useState('');
   const [scannedAt, setScannedAt] = useState('');
   const [totalScanned, setTotalScanned] = useState<number | undefined>(undefined);
+  const scanSeqRef = useRef(0);
 
   // Live WS state
   const [liveSessionId, setLiveSessionId] = useState<string | null>(null);
@@ -215,7 +218,9 @@ export function CreateScannerView({
   });
 
   const handleRunScan = async () => {
+    const reqSeq = ++scanSeqRef.current;
     await stopLiveWs();
+    if (reqSeq !== scanSeqRef.current) return;
     setLoading(true);
     setError('');
     setNotice('');
@@ -252,6 +257,7 @@ export function CreateScannerView({
         body: JSON.stringify(payload),
       });
       const body = await res.json().catch(() => ({}));
+      if (reqSeq !== scanSeqRef.current) return;
       if (!res.ok) throw new Error(body.detail || 'Scanner run failed.');
       const resRows = Array.isArray(body.results)
         ? body.results
@@ -260,14 +266,17 @@ export function CreateScannerView({
           : [];
       setRows(resRows);
       setColumns(Array.isArray(body.columns) ? body.columns : []);
-      setScannedAt(body.generated_at_ist || body.as_of_date || new Date().toISOString());
+      setScannedAt(body.generated_at_ist || body.as_of_datetime || body.as_of_date || new Date().toISOString());
       setTotalScanned(body.total_scanned ?? body.symbols_scanned ?? body.scanned_count);
       setOptionsNotice(typeof body.options_excluded_notice === 'string' ? body.options_excluded_notice : '');
     } catch (err) {
+      if (reqSeq !== scanSeqRef.current) return;
       setError(err instanceof Error ? err.message : 'Scan failed.');
       setRows([]);
     } finally {
-      setLoading(false);
+      if (reqSeq === scanSeqRef.current) {
+        setLoading(false);
+      }
     }
   };
 

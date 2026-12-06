@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { ArrowDown, ArrowUp, ArrowUpDown, BarChart2, Download, Filter, Radio, Search } from 'lucide-react';
 import type { QuickOrderTarget } from './QuickOrderModal';
 import type { ScannerColumnSpec, ScannerResultRow } from './types';
@@ -22,32 +22,81 @@ interface ScannerResultsTableProps {
   footerActions?: React.ReactNode;
 }
 
-function formatCellValue(value: unknown, col: ScannerColumnSpec): string {
-  if (value === null || value === undefined || value === '') return '—';
-  if (typeof value === 'boolean') return value ? 'Yes' : 'No';
-  if (typeof value === 'number' && Number.isFinite(value)) {
-    const dec = col.decimals ?? col.digits ?? 2;
-    const fmt = col.fmt || col.format || 'number';
-    if (fmt === 'pct' || fmt === 'percent') {
-      return `${value >= 0 ? '+' : ''}${value.toFixed(dec)}%`;
-    }
-    if (fmt === 'int' || fmt === 'volume') {
-      return Math.round(value).toLocaleString('en-IN');
-    }
-    return value.toLocaleString('en-IN', {
-      minimumFractionDigits: dec,
-      maximumFractionDigits: dec,
-    });
-  }
-  return String(value);
-}
-
 function formatVolume(vol?: number): string {
   if (vol === undefined || vol === null || !Number.isFinite(vol)) return '—';
   if (vol >= 10_000_000) return `${(vol / 10_000_000).toFixed(2)}Cr`;
   if (vol >= 100_000) return `${(vol / 100_000).toFixed(2)}L`;
   if (vol >= 1_000) return `${(vol / 1_000).toFixed(1)}K`;
   return Math.round(vol).toLocaleString('en-IN');
+}
+
+function formatBarTimestamp(row: ScannerResultRow): string {
+  const raw = String(row.last_ts || row.last_date || '').trim();
+  if (!raw) return '';
+  if (raw.length >= 16 && (raw[10] === 'T' || raw[10] === ' ')) {
+    return `${raw.slice(0, 10)} ${raw.slice(11, 16)} IST`;
+  }
+  return raw.slice(0, 10);
+}
+
+function formatCellDisplay(value: unknown, col: ScannerColumnSpec): { text: string; toneClass: string } {
+  if (value === null || value === undefined || value === '') {
+    return { text: '—', toneClass: 'text-slate-500' };
+  }
+  if (typeof value === 'boolean') {
+    return { text: value ? 'Yes' : 'No', toneClass: value ? 'text-emerald-400' : 'text-slate-400' };
+  }
+  const fmt = (col.fmt || col.format || 'number').toLowerCase();
+  if (fmt === 'badge') {
+    const raw = String(value).toUpperCase();
+    const toneClass =
+      raw === 'BULL' || raw === 'UP' || raw === 'STRONG' || raw === 'MAJOR'
+        ? 'font-semibold text-emerald-400'
+        : raw === 'BEAR' || raw === 'DOWN'
+          ? 'font-semibold text-red-400'
+          : 'text-slate-400';
+    return { text: raw, toneClass };
+  }
+  if (fmt === 'text') {
+    return { text: String(value), toneClass: 'text-slate-300' };
+  }
+  const num = typeof value === 'number' ? value : Number(value);
+  if (Number.isFinite(num)) {
+    const dec = col.decimals ?? col.digits ?? 2;
+    if (fmt === 'signed_pct') {
+      const sign = num >= 0 ? '+' : '';
+      return {
+        text: `${sign}${num.toFixed(dec)}%`,
+        toneClass: num >= 0 ? 'font-semibold text-emerald-400' : 'font-semibold text-red-400',
+      };
+    }
+    if (fmt === 'pct' || fmt === 'percent') {
+      return {
+        text: `${num.toFixed(dec)}%`,
+        toneClass: 'text-slate-300',
+      };
+    }
+    if (fmt === 'ratio') {
+      return {
+        text: `${num.toFixed(dec)}x`,
+        toneClass: num >= 1.5 ? 'font-semibold text-sky-300' : 'text-slate-300',
+      };
+    }
+    if (fmt === 'volume') {
+      return { text: formatVolume(num), toneClass: 'text-slate-300' };
+    }
+    if (fmt === 'int') {
+      return { text: Math.round(num).toLocaleString('en-IN'), toneClass: 'text-slate-300' };
+    }
+    return {
+      text: num.toLocaleString('en-IN', {
+        minimumFractionDigits: dec,
+        maximumFractionDigits: dec,
+      }),
+      toneClass: 'text-slate-200',
+    };
+  }
+  return { text: String(value), toneClass: 'text-slate-300' };
 }
 
 export function ScannerResultsTable({
@@ -88,8 +137,14 @@ export function ScannerResultsTable({
   // Filter out standard columns so we don't duplicate Symbol/LTP/Change/Volume
   const extraCols = useMemo(() => {
     const skip = new Set(['symbol', 'exchange', 'close', 'ltp', 'change_pct', 'volume', 'matched']);
-    return columns.filter((c) => !skip.has(c.key.toLowerCase())).slice(0, 6);
+    return columns.filter((c) => !skip.has(c.key.toLowerCase()));
   }, [columns]);
+
+  const colSignature = useMemo(() => extraCols.map((c) => c.key).join('|'), [extraCols]);
+  useEffect(() => {
+    setSortKey(null);
+    setSortDir(null);
+  }, [colSignature]);
 
   const filteredRows = useMemo(() => {
     const q = search.trim().toUpperCase();
@@ -146,13 +201,14 @@ export function ScannerResultsTable({
 
   const handleExportCsv = () => {
     if (!filteredRows.length) return;
-    const headers = ['Symbol', 'Exchange', 'LTP', 'Change %', 'Volume', ...extraCols.map((c) => c.label)];
+    const headers = ['Symbol', 'Exchange', 'Bar Time', 'LTP', 'Change %', 'Volume', ...extraCols.map((c) => c.label)];
     const csvLines = [headers.join(',')];
     for (const r of filteredRows) {
       const ltp = Number(r.ltp ?? r.close ?? 0);
       const vals = [
         r.symbol,
         r.exchange || 'NSE',
+        `"${formatBarTimestamp(r)}"`,
         ltp.toFixed(2),
         Number(r.change_pct || 0).toFixed(2),
         String(r.volume ?? ''),
@@ -317,20 +373,23 @@ export function ScannerResultsTable({
                     {renderSortIcon('volume')}
                   </button>
                 </th>
-                {extraCols.map((col) => (
-                  <th key={col.key} className="px-3 py-2.5 text-right">
-                    <button
-                      type="button"
-                      onClick={() => toggleSort(col.key, 'desc')}
-                      className={`group inline-flex items-center justify-end gap-1 uppercase tracking-wide transition-colors hover:text-slate-100 ${
-                        sortKey === col.key ? 'text-sky-300' : ''
-                      }`}
-                    >
-                      <span>{col.label}</span>
-                      {renderSortIcon(col.key)}
-                    </button>
-                  </th>
-                ))}
+                {extraCols.map((col) => {
+                  const isLeft = col.align === 'left';
+                  return (
+                    <th key={col.key} className={`whitespace-nowrap px-3 py-2.5 ${isLeft ? 'text-left' : 'text-right'}`}>
+                      <button
+                        type="button"
+                        onClick={() => toggleSort(col.key, isLeft ? 'asc' : 'desc')}
+                        className={`group inline-flex items-center gap-1 uppercase tracking-wide transition-colors hover:text-slate-100 ${
+                          isLeft ? 'justify-start' : 'justify-end'
+                        } ${sortKey === col.key ? 'text-sky-300' : ''}`}
+                      >
+                        <span>{col.label}</span>
+                        {renderSortIcon(col.key)}
+                      </button>
+                    </th>
+                  );
+                })}
                 <th className="px-4 py-2.5 text-right">Buy / Sell</th>
               </tr>
             </thead>
@@ -339,6 +398,7 @@ export function ScannerResultsTable({
                 const ltp = Number(row.ltp ?? row.close ?? 0);
                 const chg = Number(row.change_pct ?? 0);
                 const isUp = chg >= 0;
+                const barTs = formatBarTimestamp(row);
                 const tickBg =
                   row.tick_direction === 'up'
                     ? 'bg-emerald-950/20'
@@ -359,11 +419,12 @@ export function ScannerResultsTable({
                           {row.exchange || 'NSE'}
                         </span>
                       </div>
-                      {row.signal && row.signal !== 'NEUTRAL' && (
-                        <div className="mt-0.5 font-mono text-[10px] text-slate-400">
-                          {row.signal}
-                        </div>
-                      )}
+                      <div className="mt-0.5 flex flex-wrap items-center gap-1.5 font-mono text-[10px] text-slate-400">
+                        {barTs && <span className="text-slate-500">{barTs}</span>}
+                        {row.signal && row.signal !== 'NEUTRAL' && (
+                          <span className="text-sky-400/90">{row.signal}</span>
+                        )}
+                      </div>
                     </td>
                     <td className="px-3 py-2.5 text-right font-mono font-semibold text-slate-100 tabular-nums">
                       {ltp > 0 ? ltp.toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 }) : '—'}
@@ -379,14 +440,20 @@ export function ScannerResultsTable({
                     <td className="px-3 py-2.5 text-right font-mono text-slate-300 tabular-nums">
                       {formatVolume(row.volume)}
                     </td>
-                    {extraCols.map((col) => (
-                      <td
-                        key={col.key}
-                        className="px-3 py-2.5 text-right font-mono text-slate-300 tabular-nums"
-                      >
-                        {formatCellValue(row[col.key], col)}
-                      </td>
-                    ))}
+                    {extraCols.map((col) => {
+                      const cell = formatCellDisplay(row[col.key], col);
+                      const isLeft = col.align === 'left';
+                      return (
+                        <td
+                          key={col.key}
+                          className={`whitespace-nowrap px-3 py-2.5 font-mono tabular-nums ${
+                            isLeft ? 'text-left' : 'text-right'
+                          } ${cell.toneClass}`}
+                        >
+                          {cell.text}
+                        </td>
+                      );
+                    })}
                     <td className="px-4 py-2.5 text-right">
                       <div className="inline-flex items-center gap-1.5">
                         <button

@@ -108,9 +108,9 @@ class RangeBreakoutScreen(BaseScreen):
         return [
             ColumnSpec("breakout_dir", "Breakout", "badge", 0, "left"),
             ColumnSpec(vol_ratio_k, f"Vol / SMA({v_p})", "ratio", 2),
-            ColumnSpec(vol_sma_k, f"Vol SMA ({v_p})", "number", 0),
-            ColumnSpec(hi_k, f"Range High ({hi_p})", "price", 2),
-            ColumnSpec(lo_k, f"Range Low ({lo_p})", "price", 2),
+            ColumnSpec(vol_sma_k, f"Vol SMA({v_p})", "volume", 0),
+            ColumnSpec(hi_k, f"Prior High({hi_p})", "price", 2),
+            ColumnSpec(lo_k, f"Prior Low({lo_p})", "price", 2),
             ColumnSpec("breakout_pct", "Breakout %", "signed_pct", 2),
         ]
 
