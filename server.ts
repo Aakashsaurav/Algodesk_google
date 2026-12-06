@@ -116,11 +116,36 @@ function resolvePythonBin(): string {
   return 'python3';
 }
 
-function startPythonHub(port = activePythonPort): void {
+let pythonStartPromise: Promise<void> | null = null;
+
+function isLoopbackPortFree(port: number): Promise<boolean> {
+  return new Promise((resolve) => {
+    const tester = net.createServer();
+    tester.once('error', () => {
+      resolve(false);
+    });
+    tester.once('listening', () => {
+      tester.close(() => resolve(true));
+    });
+    tester.listen(port, '127.0.0.1');
+  });
+}
+
+async function findFreePythonPort(startPort: number): Promise<number> {
+  for (let offset = 0; offset < 25; offset++) {
+    const candidate = startPort + offset;
+    if (await isLoopbackPortFree(candidate)) {
+      return candidate;
+    }
+  }
+  return startPort;
+}
+
+function spawnPythonHub(port: number): void {
   if (pythonProc && pythonProc.exitCode === null && !pythonProc.killed) return;
   activePythonPort = port;
   const pythonBin = resolvePythonBin();
-  console.log(`[python-hub] starting with interpreter: ${pythonBin}`);
+  console.log(`[python-hub] starting with interpreter: ${pythonBin} on 127.0.0.1:${activePythonPort}`);
   pythonProc = spawn(
     pythonBin,
     [
@@ -161,12 +186,28 @@ function startPythonHub(port = activePythonPort): void {
   });
 }
 
+function startPythonHub(preferredPort = activePythonPort): Promise<void> {
+  if (pythonProc && pythonProc.exitCode === null && !pythonProc.killed) {
+    return Promise.resolve();
+  }
+  if (pythonStartPromise) {
+    return pythonStartPromise;
+  }
+  pythonStartPromise = (async () => {
+    const port = await findFreePythonPort(preferredPort);
+    spawnPythonHub(port);
+  })().finally(() => {
+    pythonStartPromise = null;
+  });
+  return pythonStartPromise;
+}
+
 async function waitForPythonHub(retries = 25): Promise<boolean> {
-  startPythonHub(activePythonPort);
+  await startPythonHub(activePythonPort);
   for (let i = 0; i < retries; i++) {
     if (!pythonProc || pythonProc.exitCode !== null || pythonProc.killed) {
       activePythonPort += 1;
-      startPythonHub(activePythonPort);
+      await startPythonHub(activePythonPort);
     }
     try {
       const res = await fetch(`${getPythonOrigin()}/api/health`, {
@@ -187,7 +228,7 @@ async function waitForPythonHub(retries = 25): Promise<boolean> {
           }
           pythonProc = null;
         }
-        startPythonHub(activePythonPort);
+        await startPythonHub(activePythonPort);
       }
     } catch {
       await new Promise((r) => setTimeout(r, 120));
@@ -288,7 +329,7 @@ async function proxyToPython(req: Request, res: Response): Promise<void> {
 
 async function bootstrap(): Promise<void> {
   // Spawn Python hub immediately in the background without blocking port 3000 bind.
-  startPythonHub();
+  void startPythonHub();
 
   const app = express();
   app.use(express.json({ limit: '1mb' }));
@@ -358,27 +399,44 @@ export class ErrorOverlay extends HTMLElement {}
       });
     }
 
-    const vitePromise = import('vite').then(({ createServer: createViteServer }) =>
-      createViteServer({
-        server: {
-          middlewareMode: true,
-          hmr: disableHmr ? false : { server },
-          ws: disableHmr ? false : undefined,
-        },
-        appType: 'spa',
-      })
-    );
-    vitePromise
-      .then((vite) => {
-        viteServer = vite;
-      })
-      .catch((err) => {
-        console.error('[vite] failed to initialize dev middleware:', err);
-      });
+    type ViteDevServerHandle = { middlewares: express.RequestHandler; close: () => Promise<void> };
+    let vitePromise: Promise<ViteDevServerHandle> | null = null;
+    const getViteServer = (): Promise<ViteDevServerHandle> => {
+      if (viteServer) {
+        return Promise.resolve(viteServer);
+      }
+      if (!vitePromise) {
+        vitePromise = import('vite')
+          .then(({ createServer: createViteServer }) =>
+            createViteServer({
+              server: {
+                middlewareMode: true,
+                allowedHosts: true,
+                hmr: !disableHmr,
+                ws: disableHmr ? false : { server },
+              },
+              appType: 'spa',
+            })
+          )
+          .then((vite) => {
+            viteServer = vite;
+            return vite;
+          })
+          .catch((err) => {
+            vitePromise = null;
+            console.error('[vite] failed to initialize dev middleware:', err);
+            throw err;
+          });
+      }
+      return vitePromise;
+    };
+
+    // Start warming up Vite in the background immediately.
+    void getViteServer().catch(() => {});
 
     app.use(async (req, res, next) => {
       try {
-        const vite = viteServer ?? (await vitePromise);
+        const vite = await getViteServer();
         vite.middlewares(req, res, next);
       } catch (err) {
         next(err);

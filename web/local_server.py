@@ -18,6 +18,7 @@ import json
 import logging
 import os
 import queue
+import signal
 import socket
 import sys
 import threading
@@ -1378,6 +1379,15 @@ def run_server(
 
     hub_service.start_background_services()
     server = _AlgoDeskHTTPServer((host, port), _StdlibBrokerHandler)
+    prev_sigterm = None
+    if threading.current_thread() is threading.main_thread():
+        def _handle_sigterm(_signum: int, _frame: Any) -> None:
+            threading.Thread(target=server.shutdown, daemon=True).start()
+
+        try:
+            prev_sigterm = signal.signal(signal.SIGTERM, _handle_sigterm)
+        except Exception:
+            prev_sigterm = None
     if open_browser:
         webbrowser.open(url)
     try:
@@ -1385,6 +1395,11 @@ def run_server(
     except KeyboardInterrupt:
         pass
     finally:
+        if prev_sigterm is not None:
+            try:
+                signal.signal(signal.SIGTERM, prev_sigterm)
+            except Exception:
+                pass
         hub_service.stop_background_services()
         server.server_close()
 
