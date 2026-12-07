@@ -124,6 +124,69 @@ class BrokerHubService:
             scanner_alerts_manager._maybe_start_scheduler_if_active()
         except Exception:
             pass
+        self._maybe_boot_intraday_ws_hub()
+
+    def _trigger_intraday_ws_hub_login(self, broker_id: str) -> None:
+        bid = (broker_id or "").strip().lower()
+        if bid not in {"upstox", "zerodha"}:
+            return
+        try:
+            from core.intraday_ws_hub import _is_test_runtime, intraday_ws_hub
+
+            if _is_test_runtime():
+                return
+            intraday_ws_hub.on_broker_login(bid, blocking=False)
+        except Exception as exc:
+            logger.debug("intraday_ws_hub login trigger skipped (%s): %s", bid, exc)
+
+    def _trigger_intraday_ws_hub_logout(self, broker_id: str) -> None:
+        bid = (broker_id or "").strip().lower()
+        if bid not in {"upstox", "zerodha"}:
+            return
+        try:
+            from core.intraday_ws_hub import intraday_ws_hub
+
+            intraday_ws_hub.on_broker_logout(bid)
+        except Exception as exc:
+            logger.debug("intraday_ws_hub logout trigger skipped (%s): %s", bid, exc)
+
+    def _maybe_boot_intraday_ws_hub(self) -> None:
+        """
+        On server boot, if a supported broker (Upstox or Zerodha) already has a valid
+        session token, automatically kick off Nifty 500 1m gap backfill + WS subscription.
+        """
+        try:
+            from core.intraday_ws_hub import _is_test_runtime
+
+            if _is_test_runtime():
+                return
+            sel = self._store.load() or {}
+            pref = str(sel.get("data_connection") or config.ACTIVE_DATA_CONNECTION or "").strip().lower()
+            order = [pref] + [b for b in ("upstox", "zerodha") if b != pref]
+            for bid in order:
+                if bid == "upstox" and upstox_auth_manager.has_data_token():
+                    self._trigger_intraday_ws_hub_login("upstox")
+                    return
+                if bid == "zerodha":
+                    try:
+                        if zerodha_auth_manager.get_valid_token():
+                            self._trigger_intraday_ws_hub_login("zerodha")
+                            return
+                    except Exception:
+                        pass
+        except Exception as exc:
+            logger.debug("_maybe_boot_intraday_ws_hub skipped: %s", exc)
+
+    def get_intraday_ws_hub_status(self) -> Dict[str, Any]:
+        from core.intraday_ws_hub import intraday_ws_hub
+
+        st = intraday_ws_hub.status()
+        bid = st.get("broker_id") or ""
+        return {
+            "ok": True,
+            **st,
+            "broker_ws": feed_manager._broker_ws.status(bid) if bid else feed_manager._broker_ws.status(),
+        }
 
     @staticmethod
     def _auth_for(broker_id: str):
@@ -253,6 +316,14 @@ class BrokerHubService:
 
         saved = self._store.save(trading_broker=t_id, data_connection=d_id)
         feed_manager.sync_primary(d_id)
+        if d_id == "upstox" and upstox_auth_manager.has_data_token():
+            self._trigger_intraday_ws_hub_login("upstox")
+        elif d_id == "zerodha":
+            try:
+                if zerodha_auth_manager.get_valid_token():
+                    self._trigger_intraday_ws_hub_login("zerodha")
+            except Exception:
+                pass
         return {"ok": True, "selections": saved}
 
     def save_credentials(
@@ -281,6 +352,8 @@ class BrokerHubService:
             raise ValueError(f"1-Year Analytics Token is only supported for Upstox (got '{broker_id}').")
         upstox_auth_manager.save_analytics_token(analytics_token)
         snap = self.probe_one("upstox")
+        if str(snap.get("state") or "").upper() == "CONNECTED":
+            self._trigger_intraday_ws_hub_login("upstox")
         return {
             "ok": True,
             "broker": snap,
@@ -292,6 +365,8 @@ class BrokerHubService:
         if bid != "upstox":
             raise ValueError(f"1-Year Analytics Token is only supported for Upstox (got '{broker_id}').")
         upstox_auth_manager.clear_analytics_token()
+        if not upstox_auth_manager.has_data_token():
+            self._trigger_intraday_ws_hub_logout("upstox")
         snap = self.probe_one("upstox")
         return {
             "ok": True,
@@ -521,12 +596,14 @@ class BrokerHubService:
                 self._stop_capture_session_locked(bid)
         if snap.is_connected:
             feed_manager.clear_primary_error(bid)
+            self._trigger_intraday_ws_hub_login(bid)
         return {"ok": snap.is_connected, "broker": snap_dict}
 
     def disconnect_broker(self, broker_id: str) -> Dict[str, Any]:
         bid = broker_id.strip().lower()
         with self._lock:
             self._stop_capture_session_locked(bid)
+        self._trigger_intraday_ws_hub_logout(bid)
         adapter = BrokerRegistry.get(bid)
         adapter.disconnect()
         snap = self.probe_one(bid)

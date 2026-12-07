@@ -511,6 +511,113 @@ class ScreenerEngine:
         today_iso = datetime.now(tz=IST_TZ).date().isoformat()
         target_tf_pre = normalize_timeframe(timeframe)
         base_tf_pre = resolve_base_timeframe(target_tf_pre)
+        clean_sym_pre = str(symbol or "").strip().upper()
+        clean_exch_pre = (exchange or "NSE").strip().upper()
+
+        # Zero-API path: When the Nifty 500 Intraday WS Hub is actively streaming this symbol
+        # and the scan is for today (latest / intraday as_of_time on today), read directly from
+        # the locally persisted + live WebSocket 1-minute store with ZERO outbound REST calls!
+        if fetcher is None and to_date == today_iso:
+            try:
+                from core.intraday_ws_hub import intraday_ws_hub
+
+                if intraday_ws_hub.is_symbol_live_covered(clean_sym_pre, clean_exch_pre, provider):
+                    intraday_ws_hub.flush_dirty_bars([clean_sym_pre])
+                    if base_tf_pre == "1minute":
+                        rec_1m = self._hist.get_records(
+                            symbol=clean_sym_pre,
+                            exchange=clean_exch_pre,
+                            timeframe="1minute",
+                            from_date=None,
+                            to_date=to_date,
+                            view="full",
+                            provider=provider,
+                            adjustment_mode="raw",
+                        )
+                        raw_1m_all = intraday_ws_hub.merge_today_1m_bars(
+                            rec_1m.get("rows", []),
+                            clean_sym_pre,
+                            include_forming=False,
+                        )
+                        raw_1m = filter_completed_intraday_bars(
+                            raw_1m_all,
+                            target_tf_pre,
+                            to_date,
+                            as_of_time,
+                            exchange=clean_exch_pre,
+                        )
+                        rows = (
+                            resample_ohlcv_rows(raw_1m, target_tf_pre, exchange=clean_exch_pre)
+                            if target_tf_pre != "1minute"
+                            else raw_1m
+                        )
+                        dl_meta = {
+                            "ok": True,
+                            "symbol": clean_sym_pre,
+                            "exchange": clean_exch_pre,
+                            "timeframe": target_tf_pre,
+                            "base_timeframe": "1minute",
+                            "provider": provider,
+                            "adjustment_mode": "raw",
+                            "api_calls_made": 0,
+                            "existing_days_skipped": 1,
+                            "cache_hit_only": True,
+                            "ws_hub_backed": True,
+                        }
+                        return rows, dl_meta
+                    elif base_tf_pre == "1day":
+                        rec_1d = self._hist.get_records(
+                            symbol=clean_sym_pre,
+                            exchange=clean_exch_pre,
+                            timeframe="1day",
+                            from_date=None,
+                            to_date=to_date,
+                            view="full",
+                            provider=provider,
+                            adjustment_mode=adjustment_mode,
+                        )
+                        rows_1d = list(rec_1d.get("rows", []))
+                        rec_1m_today = self._hist.get_records(
+                            symbol=clean_sym_pre,
+                            exchange=clean_exch_pre,
+                            timeframe="1minute",
+                            from_date=today_iso,
+                            to_date=today_iso,
+                            view="full",
+                            provider=provider,
+                            adjustment_mode="raw",
+                        )
+                        today_1d = intraday_ws_hub.synthesize_today_1d_bar(
+                            clean_sym_pre,
+                            rec_1m_today.get("rows", []),
+                        )
+                        if today_1d is not None:
+                            by_td = {str(r.get("trade_date") or str(r.get("ts_ist", ""))[:10])[:10]: r for r in rows_1d}
+                            by_td[today_iso] = today_1d
+                            rows_1d = [by_td[k] for k in sorted(by_td.keys())]
+                        if rows_1d:
+                            rows = (
+                                resample_ohlcv_rows(rows_1d, target_tf_pre, exchange=clean_exch_pre)
+                                if target_tf_pre != "1day"
+                                else rows_1d
+                            )
+                            dl_meta = {
+                                "ok": True,
+                                "symbol": clean_sym_pre,
+                                "exchange": clean_exch_pre,
+                                "timeframe": target_tf_pre,
+                                "base_timeframe": "1day",
+                                "provider": provider,
+                                "adjustment_mode": rec_1d.get("adjustment_mode") or adjustment_mode or "raw",
+                                "api_calls_made": 0,
+                                "existing_days_skipped": len(rows_1d),
+                                "cache_hit_only": True,
+                                "ws_hub_backed": True,
+                            }
+                            return rows, dl_meta
+            except Exception:
+                pass
+
         dl_kwargs: Dict[str, Any] = {
             "symbol": symbol,
             "exchange": exchange,
@@ -689,46 +796,79 @@ class ScreenerEngine:
             sym_missing: List[Dict[str, str]] = []
             sym_adj_mode = "raw" if inst_cat == "FUT" else (adjustment_mode or "split_adjusted")
 
-            # 1) Intraday base fetch: download & read `1minute` ONCE per symbol
+            # 1) Intraday base fetch: use WS-backed local 1m store with 0 API calls when hub is active
             if intraday_tfs:
                 raw_1m: List[Dict[str, Any]] = []
                 intra_err = ""
-                try:
-                    dl_1m = self._hist.download(
-                        symbol=sym,
-                        exchange=target_exch,
-                        timeframe="1minute",
-                        from_date=intra_from_date,
-                        to_date=to_date,
-                        provider=eff_provider,
-                        adjustment_mode=sym_adj_mode,
-                        fetcher=fetcher,
-                    )
-                    sym_norm = dl_1m["symbol"]
-                    sym_adj_mode = str(dl_1m.get("adjustment_mode") or sym_adj_mode)
-                    sym_api_calls += int(dl_1m.get("api_calls_made", 0))
-                    total_api_calls += int(dl_1m.get("api_calls_made", 0))
-                    total_cached_skipped += int(dl_1m.get("existing_days_skipped", 0))
-                    rec_1m = self._hist.get_records(
-                        symbol=dl_1m["symbol"],
-                        exchange=dl_1m["exchange"],
-                        timeframe="1minute",
-                        from_date=None,
-                        to_date=to_date,
-                        view="full",
-                        provider=dl_1m.get("provider") or eff_provider,
-                        adjustment_mode=sym_adj_mode,
-                    )
-                    raw_1m = filter_candles_as_of_datetime(
-                        rec_1m.get("rows", []),
-                        to_date,
-                        eff_as_of_time,
-                        is_intraday=True,
-                    )
-                except JobCancelledError:
-                    raise
-                except Exception as exc:
-                    intra_err = str(exc)
+                ws_used_1m = False
+                if fetcher is None and to_date == today_ist.isoformat() and inst_cat != "FUT":
+                    try:
+                        from core.intraday_ws_hub import intraday_ws_hub
+
+                        if intraday_ws_hub.is_symbol_live_covered(sym_norm, target_exch, eff_provider):
+                            intraday_ws_hub.flush_dirty_bars([sym_norm])
+                            rec_1m = self._hist.get_records(
+                                symbol=sym_norm,
+                                exchange=target_exch,
+                                timeframe="1minute",
+                                from_date=None,
+                                to_date=to_date,
+                                view="full",
+                                provider=eff_provider,
+                                adjustment_mode="raw",
+                            )
+                            merged_1m = intraday_ws_hub.merge_today_1m_bars(
+                                rec_1m.get("rows", []),
+                                sym_norm,
+                                include_forming=False,
+                            )
+                            raw_1m = filter_candles_as_of_datetime(
+                                merged_1m,
+                                to_date,
+                                eff_as_of_time,
+                                is_intraday=True,
+                            )
+                            total_cached_skipped += 1
+                            ws_used_1m = True
+                    except Exception:
+                        ws_used_1m = False
+                if not ws_used_1m:
+                    try:
+                        dl_1m = self._hist.download(
+                            symbol=sym,
+                            exchange=target_exch,
+                            timeframe="1minute",
+                            from_date=intra_from_date,
+                            to_date=to_date,
+                            provider=eff_provider,
+                            adjustment_mode=sym_adj_mode,
+                            fetcher=fetcher,
+                        )
+                        sym_norm = dl_1m["symbol"]
+                        sym_adj_mode = str(dl_1m.get("adjustment_mode") or sym_adj_mode)
+                        sym_api_calls += int(dl_1m.get("api_calls_made", 0))
+                        total_api_calls += int(dl_1m.get("api_calls_made", 0))
+                        total_cached_skipped += int(dl_1m.get("existing_days_skipped", 0))
+                        rec_1m = self._hist.get_records(
+                            symbol=dl_1m["symbol"],
+                            exchange=dl_1m["exchange"],
+                            timeframe="1minute",
+                            from_date=None,
+                            to_date=to_date,
+                            view="full",
+                            provider=dl_1m.get("provider") or eff_provider,
+                            adjustment_mode=sym_adj_mode,
+                        )
+                        raw_1m = filter_candles_as_of_datetime(
+                            rec_1m.get("rows", []),
+                            to_date,
+                            eff_as_of_time,
+                            is_intraday=True,
+                        )
+                    except JobCancelledError:
+                        raise
+                    except Exception as exc:
+                        intra_err = str(exc)
 
                 if raw_1m:
                     last_1m_date = str(raw_1m[-1].get("trade_date") or str(raw_1m[-1].get("ts_ist", ""))[:10])[:10]
@@ -774,41 +914,81 @@ class ScreenerEngine:
                             }
                         )
 
-            # 2) Daily/Weekly base fetch: download & read `1day` ONCE per symbol
+            # 2) Daily/Weekly base fetch: use local 1day + WS today bar with 0 API calls when hub is active
             if daily_tfs:
                 raw_1d: List[Dict[str, Any]] = []
                 daily_err = ""
-                try:
-                    dl_1d = self._hist.download(
-                        symbol=sym,
-                        exchange=target_exch,
-                        timeframe="1day",
-                        from_date=daily_from_date,
-                        to_date=to_date,
-                        provider=eff_provider,
-                        adjustment_mode=sym_adj_mode,
-                        fetcher=fetcher,
-                    )
-                    sym_norm = dl_1d["symbol"]
-                    sym_adj_mode = str(dl_1d.get("adjustment_mode") or sym_adj_mode)
-                    sym_api_calls += int(dl_1d.get("api_calls_made", 0))
-                    total_api_calls += int(dl_1d.get("api_calls_made", 0))
-                    total_cached_skipped += int(dl_1d.get("existing_days_skipped", 0))
-                    rec_1d = self._hist.get_records(
-                        symbol=dl_1d["symbol"],
-                        exchange=dl_1d["exchange"],
-                        timeframe="1day",
-                        from_date=None,
-                        to_date=to_date,
-                        view="full",
-                        provider=dl_1d.get("provider") or eff_provider,
-                        adjustment_mode=sym_adj_mode,
-                    )
-                    raw_1d = slice_candles_as_of(rec_1d.get("rows", []), to_date)
-                except JobCancelledError:
-                    raise
-                except Exception as exc:
-                    daily_err = str(exc)
+                ws_used_1d = False
+                if fetcher is None and to_date == today_ist.isoformat() and inst_cat != "FUT":
+                    try:
+                        from core.intraday_ws_hub import intraday_ws_hub
+
+                        if intraday_ws_hub.is_symbol_live_covered(sym_norm, target_exch, eff_provider):
+                            intraday_ws_hub.flush_dirty_bars([sym_norm])
+                            rec_1d = self._hist.get_records(
+                                symbol=sym_norm,
+                                exchange=target_exch,
+                                timeframe="1day",
+                                from_date=None,
+                                to_date=to_date,
+                                view="full",
+                                provider=eff_provider,
+                                adjustment_mode=sym_adj_mode,
+                            )
+                            rows_1d = list(rec_1d.get("rows", []))
+                            rec_1m_today = self._hist.get_records(
+                                symbol=sym_norm,
+                                exchange=target_exch,
+                                timeframe="1minute",
+                                from_date=to_date,
+                                to_date=to_date,
+                                view="full",
+                                provider=eff_provider,
+                                adjustment_mode="raw",
+                            )
+                            today_1d = intraday_ws_hub.synthesize_today_1d_bar(sym_norm, rec_1m_today.get("rows", []))
+                            if today_1d is not None:
+                                by_td = {str(r.get("trade_date") or str(r.get("ts_ist", ""))[:10])[:10]: r for r in rows_1d}
+                                by_td[to_date] = today_1d
+                                rows_1d = [by_td[k] for k in sorted(by_td.keys())]
+                            if rows_1d:
+                                raw_1d = slice_candles_as_of(rows_1d, to_date)
+                                total_cached_skipped += len(rows_1d)
+                                ws_used_1d = True
+                    except Exception:
+                        ws_used_1d = False
+                if not ws_used_1d:
+                    try:
+                        dl_1d = self._hist.download(
+                            symbol=sym,
+                            exchange=target_exch,
+                            timeframe="1day",
+                            from_date=daily_from_date,
+                            to_date=to_date,
+                            provider=eff_provider,
+                            adjustment_mode=sym_adj_mode,
+                            fetcher=fetcher,
+                        )
+                        sym_norm = dl_1d["symbol"]
+                        sym_adj_mode = str(dl_1d.get("adjustment_mode") or sym_adj_mode)
+                        sym_api_calls += int(dl_1d.get("api_calls_made", 0))
+                        total_api_calls += int(dl_1d.get("api_calls_made", 0))
+                        total_cached_skipped += int(dl_1d.get("existing_days_skipped", 0))
+                        rec_1d = self._hist.get_records(
+                            symbol=dl_1d["symbol"],
+                            exchange=dl_1d["exchange"],
+                            timeframe="1day",
+                            from_date=None,
+                            to_date=to_date,
+                            view="full",
+                            provider=dl_1d.get("provider") or eff_provider,
+                            adjustment_mode=sym_adj_mode,
+                        )
+                        raw_1d = slice_candles_as_of(rec_1d.get("rows", []), to_date)
+                    except JobCancelledError:
+                        raise
+                    except Exception as exc:
+                        daily_err = str(exc)
 
                 if raw_1d:
                     last_1d_date = str(raw_1d[-1].get("trade_date") or str(raw_1d[-1].get("ts_ist", ""))[:10])[:10]

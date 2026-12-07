@@ -809,54 +809,129 @@ class LiveScreenerEngine:
         to_date = today_ist.isoformat()
         from_date = (today_ist - timedelta(days=self._lookback_days)).isoformat()
 
-        # ── Phase 1: Historical Warmup (once per symbol) ─────────────────
+        # ── Phase 1: Historical Warmup (0 REST API calls when Nifty 500 WS hub covers symbol) ──
         for idx, sym in enumerate(list(self._symbols)):
             if stop_ev.is_set():
                 return
             try:
-                dl_meta = self._hist.download(
-                    symbol=sym,
-                    exchange=self._exchange,
-                    timeframe=self._timeframe,
-                    from_date=from_date,
-                    to_date=to_date,
-                    provider=self._provider,
-                    fetcher=hist_fetcher,
-                    refresh_today_intraday=(hist_fetcher is None and self._base_timeframe == "1minute"),
-                )
-                if self._base_timeframe == "1minute":
-                    records = self._hist.get_records(
-                        symbol=dl_meta["symbol"],
-                        exchange=dl_meta["exchange"],
-                        timeframe="1minute",
-                        from_date=None,
+                ws_covered = False
+                if hist_fetcher is None:
+                    try:
+                        from core.intraday_ws_hub import intraday_ws_hub
+
+                        if intraday_ws_hub.is_symbol_live_covered(sym, self._exchange, self._provider):
+                            ws_covered = True
+                            intraday_ws_hub.flush_dirty_bars([sym])
+                            if self._base_timeframe == "1minute":
+                                records = self._hist.get_records(
+                                    symbol=sym,
+                                    exchange=self._exchange,
+                                    timeframe="1minute",
+                                    from_date=None,
+                                    to_date=to_date,
+                                    view="full",
+                                    provider=self._provider,
+                                    adjustment_mode="raw",
+                                )
+                                raw_1m = intraday_ws_hub.merge_today_1m_bars(
+                                    records.get("rows", []),
+                                    sym,
+                                    include_forming=False,
+                                )
+                                if self._closed_bars_only:
+                                    raw_1m = filter_completed_intraday_bars(
+                                        raw_1m,
+                                        self._timeframe,
+                                        to_date,
+                                        None,
+                                        exchange=self._exchange,
+                                    )
+                                bars = (
+                                    resample_ohlcv_rows(raw_1m, self._timeframe)
+                                    if self._timeframe != "1minute"
+                                    else raw_1m
+                                )
+                            else:
+                                records = self._hist.get_records(
+                                    symbol=sym,
+                                    exchange=self._exchange,
+                                    timeframe="1day",
+                                    from_date=None,
+                                    to_date=to_date,
+                                    view="full",
+                                    provider=self._provider,
+                                )
+                                rows_1d = list(records.get("rows", []))
+                                rec_1m_today = self._hist.get_records(
+                                    symbol=sym,
+                                    exchange=self._exchange,
+                                    timeframe="1minute",
+                                    from_date=to_date,
+                                    to_date=to_date,
+                                    view="full",
+                                    provider=self._provider,
+                                    adjustment_mode="raw",
+                                )
+                                today_1d = intraday_ws_hub.synthesize_today_1d_bar(
+                                    sym,
+                                    rec_1m_today.get("rows", []),
+                                )
+                                if today_1d is not None:
+                                    by_td = {str(r.get("trade_date") or str(r.get("ts_ist", ""))[:10])[:10]: r for r in rows_1d}
+                                    by_td[to_date] = today_1d
+                                    rows_1d = [by_td[k] for k in sorted(by_td.keys())]
+                                bars = (
+                                    resample_ohlcv_rows(rows_1d, self._timeframe)
+                                    if self._timeframe != "1day"
+                                    else rows_1d
+                                )
+                    except Exception:
+                        ws_covered = False
+
+                if not ws_covered:
+                    dl_meta = self._hist.download(
+                        symbol=sym,
+                        exchange=self._exchange,
+                        timeframe=self._timeframe,
+                        from_date=from_date,
                         to_date=to_date,
-                        view="full",
+                        provider=self._provider,
+                        fetcher=hist_fetcher,
+                        refresh_today_intraday=(hist_fetcher is None and self._base_timeframe == "1minute"),
                     )
-                    raw_1m = records.get("rows", [])
-                    if self._closed_bars_only:
-                        raw_1m = filter_completed_intraday_bars(
-                            raw_1m,
-                            self._timeframe,
-                            to_date,
-                            None,
-                            exchange=self._exchange,
+                    if self._base_timeframe == "1minute":
+                        records = self._hist.get_records(
+                            symbol=dl_meta["symbol"],
+                            exchange=dl_meta["exchange"],
+                            timeframe="1minute",
+                            from_date=None,
+                            to_date=to_date,
+                            view="full",
                         )
-                    bars = (
-                        resample_ohlcv_rows(raw_1m, self._timeframe)
-                        if self._timeframe != "1minute"
-                        else raw_1m
-                    )
-                else:
-                    records = self._hist.get_records(
-                        symbol=dl_meta["symbol"],
-                        exchange=dl_meta["exchange"],
-                        timeframe=dl_meta["timeframe"],
-                        from_date=None,
-                        to_date=to_date,
-                        view="full",
-                    )
-                    bars = records.get("rows", [])
+                        raw_1m = records.get("rows", [])
+                        if self._closed_bars_only:
+                            raw_1m = filter_completed_intraday_bars(
+                                raw_1m,
+                                self._timeframe,
+                                to_date,
+                                None,
+                                exchange=self._exchange,
+                            )
+                        bars = (
+                            resample_ohlcv_rows(raw_1m, self._timeframe)
+                            if self._timeframe != "1minute"
+                            else raw_1m
+                        )
+                    else:
+                        records = self._hist.get_records(
+                            symbol=dl_meta["symbol"],
+                            exchange=dl_meta["exchange"],
+                            timeframe=dl_meta["timeframe"],
+                            from_date=None,
+                            to_date=to_date,
+                            view="full",
+                        )
+                        bars = records.get("rows", [])
                 row = self._evaluate_symbol(sym, bars, live_quote=None, prev_ltp=None, prev_matched=None)
                 if row is not None:
                     row["evaluation_mode"] = "closed_bars_only" if self._closed_bars_only else "forming_bar_live"

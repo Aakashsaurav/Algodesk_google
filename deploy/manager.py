@@ -64,7 +64,13 @@ from charges.calculator import ChargeBreakdown, ChargesConfig, charges_engine
 from config import IST_TZ, config, is_live_trading_enabled
 from core.audit import AuditTrail, audit_trail
 from core.feed_manager import HotStandbyFeedManager, feed_manager
-from core.historical import HistoricalDataManager, historical_data_manager, normalize_timeframe
+from core.historical import (
+    HistoricalDataManager,
+    historical_data_manager,
+    normalize_timeframe,
+    resample_ohlcv_rows,
+    resolve_base_timeframe,
+)
 from core.instruments import InstrumentIndex, instrument_index
 from core.preflight import KillSwitchController, kill_switch_controller
 from execution.oms import OrderManagementSystem, PaperExecutionAdapter, oms_manager
@@ -876,11 +882,12 @@ class DeploymentManager:
             provider = str(spec.get("provider") or "yfinance")
             interval = float(spec.get("poll_interval_sec") or 2.0)
 
-        # 1) Historical Warmup ONCE per symbol via canonical HistoricalDataManager
+        # 1) Historical Warmup (0 REST API calls when Nifty 500 WS hub covers symbol)
         today_ist = datetime.now(tz=IST_TZ).date()
         to_date = today_ist.isoformat()
         lookback_days = compute_auto_lookback_days(220, tf)
         from_date = (today_ist - timedelta(days=lookback_days)).isoformat()
+        base_tf = resolve_base_timeframe(tf)
 
         warmed = 0
         warmup_errors: List[str] = []
@@ -888,25 +895,82 @@ class DeploymentManager:
             if stop_ev.is_set():
                 return
             try:
-                dl_meta = self._hist.download(
-                    symbol=sym,
-                    exchange=exch,
-                    timeframe=tf,
-                    from_date=from_date,
-                    to_date=to_date,
-                    provider=provider,
-                    fetcher=hist_fetcher,
-                    refresh_today_intraday=(hist_fetcher is None),
-                )
-                rec = self._hist.get_records(
-                    symbol=dl_meta["symbol"],
-                    exchange=dl_meta["exchange"],
-                    timeframe=dl_meta["timeframe"],
-                    from_date=None,
-                    to_date=to_date,
-                    view="full",
-                )
-                bars = rec.get("rows", [])
+                bars: List[Dict[str, Any]] = []
+                ws_covered = False
+                if hist_fetcher is None:
+                    try:
+                        from core.intraday_ws_hub import intraday_ws_hub
+
+                        if intraday_ws_hub.is_symbol_live_covered(sym, exch, provider):
+                            ws_covered = True
+                            intraday_ws_hub.flush_dirty_bars([sym])
+                            if base_tf == "1minute":
+                                rec_1m = self._hist.get_records(
+                                    symbol=sym,
+                                    exchange=exch,
+                                    timeframe="1minute",
+                                    from_date=None,
+                                    to_date=to_date,
+                                    view="full",
+                                    provider=provider,
+                                    adjustment_mode="raw",
+                                )
+                                raw_1m = intraday_ws_hub.merge_today_1m_bars(
+                                    rec_1m.get("rows", []),
+                                    sym,
+                                    include_forming=False,
+                                )
+                                bars = resample_ohlcv_rows(raw_1m, tf) if tf != "1minute" else raw_1m
+                            else:
+                                rec_1d = self._hist.get_records(
+                                    symbol=sym,
+                                    exchange=exch,
+                                    timeframe="1day",
+                                    from_date=None,
+                                    to_date=to_date,
+                                    view="full",
+                                    provider=provider,
+                                )
+                                rows_1d = list(rec_1d.get("rows", []))
+                                rec_1m_today = self._hist.get_records(
+                                    symbol=sym,
+                                    exchange=exch,
+                                    timeframe="1minute",
+                                    from_date=to_date,
+                                    to_date=to_date,
+                                    view="full",
+                                    provider=provider,
+                                    adjustment_mode="raw",
+                                )
+                                today_1d = intraday_ws_hub.synthesize_today_1d_bar(sym, rec_1m_today.get("rows", []))
+                                if today_1d is not None:
+                                    by_td = {str(r.get("trade_date") or str(r.get("ts_ist", ""))[:10])[:10]: r for r in rows_1d}
+                                    by_td[to_date] = today_1d
+                                    rows_1d = [by_td[k] for k in sorted(by_td.keys())]
+                                bars = resample_ohlcv_rows(rows_1d, tf) if tf != "1day" else rows_1d
+                    except Exception:
+                        ws_covered = False
+
+                if not ws_covered:
+                    dl_meta = self._hist.download(
+                        symbol=sym,
+                        exchange=exch,
+                        timeframe=tf,
+                        from_date=from_date,
+                        to_date=to_date,
+                        provider=provider,
+                        fetcher=hist_fetcher,
+                        refresh_today_intraday=(hist_fetcher is None),
+                    )
+                    rec = self._hist.get_records(
+                        symbol=dl_meta["symbol"],
+                        exchange=dl_meta["exchange"],
+                        timeframe=dl_meta["timeframe"],
+                        from_date=None,
+                        to_date=to_date,
+                        view="full",
+                    )
+                    bars = rec.get("rows", [])
                 if bars:
                     with self._lock:
                         rt["sym_state"][sym] = {

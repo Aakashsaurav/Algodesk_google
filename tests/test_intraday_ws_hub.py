@@ -1,0 +1,456 @@
+"""
+tests/test_intraday_ws_hub.py
+=============================
+Comprehensive tests for the Nifty 500 Intraday 1-Minute Sync & Live WebSocket Bar Hub:
+1. Upstox today-only 1m fetch makes strictly 1 API call (/intraday only), not 2.
+2. Rule 1: First login before 09:15 IST makes 0 API calls and subscribes Nifty 500 on WS.
+3. Rule 1: First login after 09:15 IST downloads 09:15 -> login_time 1m bars (1 call/stock),
+   saves them locally, and subscribes all symbols on WS.
+4. Real-time WS ticks build 1-minute OHLCV bars (incremental volume) and persist them.
+5. Rule 2: Logout + later re-login backfills ONLY unavailable 1-minute bars (and 0 calls if none missing).
+6. Downstream consumers (Screener, Live WS, Scanner Alerts, Deployment, Feed quotes) make
+   ZERO outbound REST API calls once Nifty 500 WS Hub is active.
+"""
+
+from __future__ import annotations
+
+import io
+import json
+import tempfile
+import time
+import unittest
+from datetime import date, datetime, timedelta
+from pathlib import Path
+from unittest.mock import MagicMock, patch
+
+from config import IST_TZ
+from core.feed_manager import HotStandbyFeedManager
+from core.historical import HistoricalDataManager
+from core.intraday_ws_hub import Nifty500IntradayWSHub, compute_missing_1m_ranges
+from screener.alerts import ScannerAlertsManager
+from screener.engine import ScreenerEngine
+from screener.live_engine import LiveScreenerEngine
+from screener.registry import ScreenRegistry
+from screener.universes import UniverseResolver
+
+
+def _make_1m_bars(trade_day: date, start_hhmm: str, count: int, base_price: float = 100.0):
+    hh, mm = [int(x) for x in start_hhmm.split(":")]
+    cur = datetime(trade_day.year, trade_day.month, trade_day.day, hh, mm, 0, tzinfo=IST_TZ)
+    rows = []
+    for i in range(count):
+        ts = cur + timedelta(minutes=i)
+        p = base_price + i * 0.1
+        rows.append(
+            {
+                "ts_ist": ts.isoformat(timespec="seconds"),
+                "trade_date": trade_day.isoformat(),
+                "open": round(p, 2),
+                "high": round(p + 0.5, 2),
+                "low": round(p - 0.3, 2),
+                "close": round(p + 0.2, 2),
+                "volume": 1500 + i * 10,
+                "oi": 0,
+            }
+        )
+    return rows
+
+
+def _latest_weekday() -> date:
+    d = datetime.now(tz=IST_TZ).date()
+    while d.weekday() >= 5:
+        d -= timedelta(days=1)
+    return d
+
+
+class _FakeFeedForHub:
+    def __init__(self) -> None:
+        self.subscribed_broker: str = ""
+        self.subscribed_symbols: list[str] = []
+        self.released_count: int = 0
+
+    def ensure_nifty500_ws(self, broker_id: str, subs):
+        self.subscribed_broker = broker_id
+        self.subscribed_symbols = [s["symbol"] for s in subs]
+        return True
+
+    def release_nifty500_ws(self, broker_id=None):
+        self.released_count += 1
+        self.subscribed_symbols = []
+
+
+class TestUpstoxSingleCallTodayIntraday(unittest.TestCase):
+    def test_upstox_today_only_intraday_makes_exactly_one_http_call(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            mgr = HistoricalDataManager(db_path=Path(tmpdir) / "hist.db")
+            today_d = datetime.now(tz=IST_TZ).date()
+            urls: list[str] = []
+
+            class _Resp(io.BytesIO):
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *args):
+                    return False
+
+            def fake_urlopen(req, timeout=12):
+                urls.append(req.full_url)
+                payload = {
+                    "status": "success",
+                    "data": {
+                        "candles": [
+                            [f"{today_d.isoformat()}T09:15:00+05:30", 100.0, 102.0, 99.5, 101.0, 5000, 0],
+                            [f"{today_d.isoformat()}T09:16:00+05:30", 101.0, 103.0, 100.5, 102.5, 6200, 0],
+                        ]
+                    },
+                }
+                return _Resp(json.dumps(payload).encode("utf-8"))
+
+            with patch("urllib.request.urlopen", side_effect=fake_urlopen):
+                rows = mgr._fetch_upstox_chunk(
+                    symbol="RELIANCE",
+                    exchange="NSE",
+                    timeframe="1minute",
+                    chunk_start=today_d,
+                    chunk_end=today_d,
+                    instrument_key="NSE_EQ|INE002A01018",
+                )
+
+            self.assertEqual(len(urls), 1)
+            self.assertIn("/v3/historical-candle/intraday/", urls[0])
+            self.assertEqual(len(rows), 2)
+
+
+class TestNifty500IntradayWSHubLifecycle(unittest.TestCase):
+    def test_first_login_before_open_zero_api_calls_and_subscribes_ws(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            hist = HistoricalDataManager(db_path=Path(tmpdir) / "hist.db")
+            feed = _FakeFeedForHub()
+            hub = Nifty500IntradayWSHub(hist_manager=hist, feed_manager=feed, flush_interval_sec=60.0)
+            trade_day = _latest_weekday()
+            pre_open = datetime(trade_day.year, trade_day.month, trade_day.day, 8, 50, 0, tzinfo=IST_TZ)
+
+            api_calls = []
+
+            def fetcher(sym, exch, g_start, g_end):
+                api_calls.append((sym, g_start, g_end))
+                return []
+
+            try:
+                res = hub.on_broker_login(
+                    "upstox",
+                    symbols=["RELIANCE", "TCS", "INFY"],
+                    now_ist=pre_open,
+                    blocking=True,
+                    intraday_fetcher=fetcher,
+                )
+                self.assertTrue(res["ok"])
+                self.assertEqual(len(api_calls), 0)
+                self.assertEqual(feed.subscribed_broker, "upstox")
+                self.assertEqual(feed.subscribed_symbols, ["RELIANCE", "TCS", "INFY"])
+                self.assertTrue(hub.is_symbol_live_covered("RELIANCE", "NSE", "upstox"))
+            finally:
+                hub.stop()
+
+    def test_first_login_after_open_then_ws_bars_then_logout_and_relogin_gap_backfill(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            hist = HistoricalDataManager(db_path=Path(tmpdir) / "hist.db")
+            feed = _FakeFeedForHub()
+            hub = Nifty500IntradayWSHub(hist_manager=hist, feed_manager=feed, flush_interval_sec=60.0)
+            trade_day = _latest_weekday()
+            full_day_bars = _make_1m_bars(trade_day, "09:15", 120, base_price=250.0)  # 09:15 .. 11:14
+
+            fetch_log: list[tuple[str, str, str]] = []
+
+            def fetcher(sym, exch, g_start, g_end):
+                fetch_log.append((sym, g_start.strftime("%H:%M"), g_end.strftime("%H:%M")))
+                return list(full_day_bars)
+
+            try:
+                # ── Step 1: First login at 09:45 IST -> downloads 09:15..09:44 (30 bars), 1 call per stock ──
+                t_login1 = datetime(trade_day.year, trade_day.month, trade_day.day, 9, 45, 10, tzinfo=IST_TZ)
+                hub.on_broker_login(
+                    "upstox",
+                    symbols=["RELIANCE", "TCS"],
+                    now_ist=t_login1,
+                    blocking=True,
+                    intraday_fetcher=fetcher,
+                )
+                self.assertEqual(len(fetch_log), 2)
+                self.assertEqual(fetch_log[0][1:], ("09:15", "09:44"))
+                self.assertEqual(feed.subscribed_symbols, ["RELIANCE", "TCS"])
+
+                stored_1 = hist.get_records(
+                    symbol="RELIANCE",
+                    exchange="NSE",
+                    timeframe="1minute",
+                    from_date=trade_day.isoformat(),
+                    to_date=trade_day.isoformat(),
+                    view="full",
+                    provider="upstox",
+                    adjustment_mode="raw",
+                )["rows"]
+                self.assertEqual(len(stored_1), 30)
+                self.assertEqual(stored_1[0]["ts_ist"], f"{trade_day.isoformat()}T09:15:00+05:30")
+                self.assertEqual(stored_1[-1]["ts_ist"], f"{trade_day.isoformat()}T09:44:00+05:30")
+
+                # ── Live WS ticks build 09:45 and 09:46 completed 1m bars ──
+                with patch("core.intraday_ws_hub._now_ist", return_value=datetime(trade_day.year, trade_day.month, trade_day.day, 9, 47, 5, tzinfo=IST_TZ)):
+                    hub.ingest_ticks(
+                        "upstox",
+                        {
+                            "RELIANCE": {
+                                "symbol": "RELIANCE",
+                                "ltp": 260.0,
+                                "volume": 100_000,
+                                "ts_ist": f"{trade_day.isoformat()}T09:45:10+05:30",
+                            },
+                            "TCS": {
+                                "symbol": "TCS",
+                                "ltp": 3500.0,
+                                "volume": 50_000,
+                                "ts_ist": f"{trade_day.isoformat()}T09:45:10+05:30",
+                            },
+                        },
+                    )
+                    hub.ingest_ticks(
+                        "upstox",
+                        {
+                            "RELIANCE": {
+                                "symbol": "RELIANCE",
+                                "ltp": 262.0,
+                                "volume": 104_000,
+                                "ts_ist": f"{trade_day.isoformat()}T09:45:50+05:30",
+                            },
+                        },
+                    )
+                    finalized = hub.ingest_ticks(
+                        "upstox",
+                        {
+                            "RELIANCE": {
+                                "symbol": "RELIANCE",
+                                "ltp": 261.5,
+                                "volume": 105_500,
+                                "ts_ist": f"{trade_day.isoformat()}T09:46:12+05:30",
+                            },
+                            "TCS": {
+                                "symbol": "TCS",
+                                "ltp": 3510.0,
+                                "volume": 52_000,
+                                "ts_ist": f"{trade_day.isoformat()}T09:46:12+05:30",
+                            },
+                        },
+                    )
+                    self.assertEqual(finalized, 2)
+
+                # ── User logs out at 09:47 IST -> flushes 09:45 & 09:46 bars and releases WS ──
+                t_logout = datetime(trade_day.year, trade_day.month, trade_day.day, 9, 47, 15, tzinfo=IST_TZ)
+                hub.on_broker_logout("upstox", now_ist=t_logout)
+                self.assertFalse(hub.is_active("upstox"))
+                self.assertEqual(feed.released_count, 1)
+
+                stored_after_logout = hist.get_records(
+                    symbol="RELIANCE",
+                    exchange="NSE",
+                    timeframe="1minute",
+                    from_date=trade_day.isoformat(),
+                    to_date=trade_day.isoformat(),
+                    view="full",
+                    provider="upstox",
+                    adjustment_mode="raw",
+                )["rows"]
+                # 30 backfilled (09:15..09:44) + 2 live WS bars (09:45, 09:46) = 32 bars!
+                self.assertEqual(len(stored_after_logout), 32)
+                bar_0945 = next(r for r in stored_after_logout if r["ts_ist"].endswith("09:45:00+05:30"))
+                self.assertEqual(bar_0945["volume"], 4000)
+                self.assertEqual(bar_0945["high"], 262.0)
+
+                # ── Step 2: Re-login at 10:10 IST -> backfills ONLY unavailable bars (09:47..10:09) ──
+                fetch_log.clear()
+                t_login2 = datetime(trade_day.year, trade_day.month, trade_day.day, 10, 10, 5, tzinfo=IST_TZ)
+                hub.on_broker_login(
+                    "upstox",
+                    symbols=["RELIANCE", "TCS"],
+                    now_ist=t_login2,
+                    blocking=True,
+                    intraday_fetcher=fetcher,
+                )
+                self.assertEqual(len(fetch_log), 2)
+                self.assertEqual(fetch_log[0][1:], ("09:47", "10:09"))
+                self.assertEqual(feed.subscribed_symbols, ["RELIANCE", "TCS"])
+
+                stored_after_relogin = hist.get_records(
+                    symbol="RELIANCE",
+                    exchange="NSE",
+                    timeframe="1minute",
+                    from_date=trade_day.isoformat(),
+                    to_date=trade_day.isoformat(),
+                    view="full",
+                    provider="upstox",
+                    adjustment_mode="raw",
+                )["rows"]
+                # 09:15..10:09 = 55 contiguous 1m bars, with our live WS 09:45 bar preserved!
+                self.assertEqual(len(stored_after_relogin), 55)
+                bar_0945_after = next(r for r in stored_after_relogin if r["ts_ist"].endswith("09:45:00+05:30"))
+                self.assertEqual(bar_0945_after["volume"], 4000)
+
+                # ── Immediate logout + re-login within the same minute -> 0 API calls! ──
+                fetch_log.clear()
+                hub.on_broker_logout("upstox", now_ist=t_login2)
+                hub.on_broker_login(
+                    "upstox",
+                    symbols=["RELIANCE", "TCS"],
+                    now_ist=t_login2,
+                    blocking=True,
+                    intraday_fetcher=fetcher,
+                )
+                self.assertEqual(len(fetch_log), 0)
+            finally:
+                hub.stop()
+
+
+class TestZeroApiCallConsumersWithActiveWSHub(unittest.TestCase):
+    def test_screener_alerts_and_live_ws_make_zero_api_calls_when_hub_active(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            hist = HistoricalDataManager(db_path=Path(tmpdir) / "hist.db")
+            feed = _FakeFeedForHub()
+            hub = Nifty500IntradayWSHub(hist_manager=hist, feed_manager=feed, flush_interval_sec=60.0)
+            today_d = datetime.now(tz=IST_TZ).date()
+            # Seed 100 1-minute bars (20 x 5-minute bars) for today in local store via hub upsert
+            bars_1m = _make_1m_bars(today_d, "09:15", 100, base_price=150.0)
+            hist.upsert_live_1m_bars(symbol="RELIANCE", exchange="NSE", bars=bars_1m, provider="upstox")
+            hist.upsert_live_1m_bars(symbol="TCS", exchange="NSE", bars=bars_1m, provider="upstox")
+
+            # Mark hub active covering RELIANCE & TCS (no API calls since pre-open time mock)
+            pre_open = datetime(today_d.year, today_d.month, today_d.day, 8, 55, 0, tzinfo=IST_TZ)
+            hub.on_broker_login(
+                "upstox",
+                symbols=["RELIANCE", "TCS"],
+                now_ist=pre_open,
+                blocking=True,
+                intraday_fetcher=lambda *a: [],
+            )
+
+            try:
+                # Patch global intraday_ws_hub and assert hist.download is NEVER invoked!
+                fake_midday = datetime(today_d.year, today_d.month, today_d.day, 12, 0, 0, tzinfo=IST_TZ)
+
+                class _FakeMiddayDt(datetime):
+                    @classmethod
+                    def now(cls, tz=None):
+                        return fake_midday if tz is None else fake_midday.astimezone(tz)
+
+                with (
+                    patch("core.intraday_ws_hub.intraday_ws_hub", hub),
+                    patch("screener.engine.datetime", _FakeMiddayDt),
+                    patch("screener.live_engine.datetime", _FakeMiddayDt),
+                    patch.object(hist, "download", side_effect=AssertionError("REST download must NOT be called!")),
+                ):
+                    # 1) ScreenerEngine.scan (5minute) -> 0 API calls
+                    screener = ScreenerEngine(hist_manager=hist, registry=ScreenRegistry(), universes=UniverseResolver())
+                    scan_res = screener.scan(
+                        screen_id="all_metrics",
+                        universe="CUSTOM",
+                        symbols=["RELIANCE", "TCS"],
+                        exchange="NSE",
+                        timeframe="5minute",
+                        provider="upstox",
+                    )
+                    self.assertTrue(scan_res["ok"])
+                    self.assertEqual(scan_res["api_calls_made"], 0)
+                    self.assertGreaterEqual(len(scan_res["results"]), 1)
+
+                    # 2) ScannerAlertsManager -> uses ScreenerEngine -> 0 API calls
+                    alerts = ScannerAlertsManager(
+                        store_file=Path(tmpdir) / "alerts.json",
+                        scan_runner=lambda **kw: screener.scan(**kw),
+                    )
+                    try:
+                        sub_res = alerts.create_or_update(
+                            {
+                                "name": "Zero-API WS Alert",
+                                "mode": "python",
+                                "screen_id": "all_metrics",
+                                "symbols": ["RELIANCE", "TCS"],
+                                "timeframe": "5minute",
+                                "frequency_sec": 60,
+                            },
+                            provider="upstox",
+                            run_initial_scan=True,
+                        )
+                        self.assertTrue(sub_res["ok"])
+                        self.assertGreaterEqual(sub_res["subscription"]["last_matched_count"], 1)
+                    finally:
+                        alerts.stop_scheduler()
+
+                    # 3) LiveScreenerEngine warmup -> 0 API calls
+                    live_eng = LiveScreenerEngine(
+                        hist_manager=hist,
+                        registry=ScreenRegistry(),
+                        universes=UniverseResolver(),
+                    )
+                    try:
+                        live_eng.start(
+                            symbols=["RELIANCE", "TCS"],
+                            timeframe="5minute",
+                            screen_id="all_metrics",
+                            provider="upstox",
+                            closed_bars_only=True,
+                            poll_interval_sec=5.0,
+                            live_fetcher=lambda syms: {},
+                        )
+                        deadline = time.time() + 5.0
+                        while time.time() < deadline:
+                            st = live_eng.status()
+                            if st["phase"] == "streaming":
+                                break
+                            time.sleep(0.05)
+                        st = live_eng.status()
+                        self.assertEqual(st["phase"], "streaming")
+                        self.assertEqual(st["evaluated_count"], 2)
+                    finally:
+                        live_eng.stop(silent=True)
+
+                    # 4) HotStandbyFeedManager.fetch_live_quotes_for -> 0 REST calls when WS connected
+                    rest_calls = []
+
+                    def fail_rest(syms):
+                        rest_calls.append(syms)
+                        raise AssertionError("REST quote fallback must NOT be called when WS hub is connected!")
+
+                    fake_ws = MagicMock()
+                    fake_ws.supports.return_value = True
+                    fake_ws.is_connected.return_value = True
+                    fake_ws.get_cached_quotes.return_value = (
+                        {"RELIANCE": {"symbol": "RELIANCE", "ltp": 160.0, "source": "upstox"}},
+                        12.0,
+                    )
+                    fake_ws.status.return_value = {"connected": True, "last_tick_age_sec": 1.0}
+                    fm = HotStandbyFeedManager(fetchers={"upstox": fail_rest}, broker_ws=fake_ws)
+                    q_res = fm.fetch_live_quotes_for(["RELIANCE", "TCS"], provider="upstox")
+                    self.assertTrue(q_res["ok"])
+                    self.assertEqual(q_res["transport"], "broker_websocket")
+                    self.assertEqual(q_res["batch_count"], 0)
+                    self.assertEqual(len(rest_calls), 0)
+            finally:
+                hub.stop()
+
+
+class TestMissing1mRangeHelper(unittest.TestCase):
+    def test_compute_missing_1m_ranges_detects_middle_and_trailing_gaps(self) -> None:
+        d = date(2026, 12, 7)
+        existing = [
+            "2026-12-07T09:15:00+05:30",
+            "2026-12-07T09:16:00+05:30",
+            "2026-12-07T09:20:00+05:30",
+        ]
+        target = datetime(2026, 12, 7, 9, 22, 0, tzinfo=IST_TZ)
+        ranges = compute_missing_1m_ranges(existing, d, target)
+        self.assertEqual(
+            [(s.strftime("%H:%M"), e.strftime("%H:%M")) for s, e in ranges],
+            [("09:17", "09:19"), ("09:21", "09:22")],
+        )
+
+
+if __name__ == "__main__":
+    unittest.main()

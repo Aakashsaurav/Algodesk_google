@@ -521,6 +521,10 @@ def create_app() -> FastAPI:
     def api_data_catalog() -> dict:
         return hub_service.list_historical_catalog()
 
+    @app.get("/api/data/intraday-hub/status")
+    def api_data_intraday_hub_status() -> dict:
+        return hub_service.get_intraday_ws_hub_status()
+
     @app.post("/api/data/download")
     def api_data_download(payload: HistoricalDownloadRequest) -> dict:
         try:

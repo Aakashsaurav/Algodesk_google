@@ -668,6 +668,7 @@ class HistoricalDataManager:
         self._parquet_io = parquet_io or DefaultParquetIO()
         self._lock = threading.RLock()
         self._initialized_paths: set[Path] = set()
+        self._corp_actions_checked: Dict[Tuple[str, str], date] = {}
 
     @property
     def db_path(self) -> Path:
@@ -1211,6 +1212,7 @@ class HistoricalDataManager:
             except NotImplementedError:
                 pass
 
+        base_tf_chk = resolve_base_timeframe(timeframe)
         if eff_prov == "upstox":
             rows = self._fetch_upstox_chunk(
                 symbol,
@@ -1221,9 +1223,16 @@ class HistoricalDataManager:
                 instrument_type=instrument_type,
                 instrument_key=instrument_key,
             )
-            if adj_mode != "raw":
+            if adj_mode != "raw" and base_tf_chk == "1day":
                 actions = self.list_corporate_actions(symbol, exchange)
-                if not actions and not _is_fno_contract(symbol, exchange, instrument_type):
+                chk_key = (_normalize_symbol(symbol), (exchange or "NSE").strip().upper())
+                today_d = datetime.now(tz=IST_TZ).date()
+                if (
+                    not actions
+                    and not _is_fno_contract(symbol, exchange, instrument_type)
+                    and self._corp_actions_checked.get(chk_key) != today_d
+                ):
+                    self._corp_actions_checked[chk_key] = today_d
                     actions = self.sync_corporate_actions(symbol, exchange, from_date=chunk_start, to_date=chunk_end)
                 if actions:
                     rows = apply_corporate_actions(rows, actions, adj_mode)
@@ -1238,9 +1247,16 @@ class HistoricalDataManager:
                 instrument_type=instrument_type,
                 instrument_key=instrument_key,
             )
-            if adj_mode != "raw":
+            if adj_mode != "raw" and base_tf_chk == "1day":
                 actions = self.list_corporate_actions(symbol, exchange)
-                if not actions and not _is_fno_contract(symbol, exchange, instrument_type):
+                chk_key = (_normalize_symbol(symbol), (exchange or "NSE").strip().upper())
+                today_d = datetime.now(tz=IST_TZ).date()
+                if (
+                    not actions
+                    and not _is_fno_contract(symbol, exchange, instrument_type)
+                    and self._corp_actions_checked.get(chk_key) != today_d
+                ):
+                    self._corp_actions_checked[chk_key] = today_d
                     actions = self.sync_corporate_actions(symbol, exchange, from_date=chunk_start, to_date=chunk_end)
                 if actions:
                     rows = apply_corporate_actions(rows, actions, adj_mode)
@@ -1377,10 +1393,6 @@ class HistoricalDataManager:
         unit = tf_meta["upstox_unit"]
         interval = tf_meta["upstox_interval"]
         encoded_key = urllib.parse.quote(ikey, safe="")
-        url = (
-            f"{config.UPSTOX_BASE_URL}/v3/historical-candle/"
-            f"{encoded_key}/{unit}/{interval}/{chunk_end.isoformat()}/{chunk_start.isoformat()}"
-        )
         headers = {
             "Accept": "application/json",
             "Content-Type": "application/json",
@@ -1391,19 +1403,6 @@ class HistoricalDataManager:
         except RuntimeError:
             pass
 
-        req = urllib.request.Request(url, headers=headers, method="GET")
-        try:
-            with urllib.request.urlopen(req, timeout=12) as resp:
-                payload = json.loads(resp.read().decode("utf-8"))
-        except urllib.error.HTTPError as exc:
-            err_body = exc.read().decode("utf-8", errors="ignore")
-            if exc.code == 404:
-                raise ValueError(
-                    f"Upstox returned no historical candles for {exchange}:{symbol} ({timeframe}). Try Yahoo Finance or verify symbol."
-                ) from exc
-            raise RuntimeError(f"Upstox V3 historical API HTTP {exc.code}: {err_body[:180]}") from exc
-
-        candles = ((payload.get("data") or {}).get("candles")) or []
         by_ts: Dict[str, Dict[str, Any]] = {}
 
         def _ingest_candles(raw_list: List[Any]) -> None:
@@ -1426,11 +1425,34 @@ class HistoricalDataManager:
                     "oi": int(row[6] or 0) if len(row) > 6 else 0,
                 }
 
-        _ingest_candles(candles)
-
-        # Upstox V3 /v3/historical-candle covers settled sessions; merge
-        # /v3/historical-candle/intraday/{key}/{unit}/{interval} when window reaches today.
         today_ist = datetime.now(tz=IST_TZ).date()
+        # Optimization: When ONLY today's intraday 1-minute candles are requested,
+        # call /v3/historical-candle/intraday/{key}/minutes/1 ONLY (1 API call instead of 2!).
+        today_only_intraday = (base_tf == "1minute" and chunk_start == today_ist and chunk_end == today_ist)
+
+        if not today_only_intraday:
+            hist_end = min(chunk_end, today_ist - timedelta(days=1)) if (base_tf == "1minute" and chunk_end >= today_ist and chunk_start < today_ist) else chunk_end
+            url = (
+                f"{config.UPSTOX_BASE_URL}/v3/historical-candle/"
+                f"{encoded_key}/{unit}/{interval}/{hist_end.isoformat()}/{chunk_start.isoformat()}"
+            )
+            req = urllib.request.Request(url, headers=headers, method="GET")
+            try:
+                with urllib.request.urlopen(req, timeout=12) as resp:
+                    payload = json.loads(resp.read().decode("utf-8"))
+            except urllib.error.HTTPError as exc:
+                err_body = exc.read().decode("utf-8", errors="ignore")
+                if exc.code == 404:
+                    raise ValueError(
+                        f"Upstox returned no historical candles for {exchange}:{symbol} ({timeframe}). Try Yahoo Finance or verify symbol."
+                    ) from exc
+                raise RuntimeError(f"Upstox V3 historical API HTTP {exc.code}: {err_body[:180]}") from exc
+
+            candles = ((payload.get("data") or {}).get("candles")) or []
+            _ingest_candles(candles)
+
+        # Upstox V3 /v3/historical-candle covers settled sessions; query
+        # /v3/historical-candle/intraday/{key}/{unit}/{interval} when window reaches today.
         if chunk_end >= today_ist:
             intra_url = (
                 f"{config.UPSTOX_BASE_URL}/v3/historical-candle/intraday/"
@@ -1442,8 +1464,13 @@ class HistoricalDataManager:
                     intra_payload = json.loads(resp.read().decode("utf-8"))
                 intra_candles = ((intra_payload.get("data") or {}).get("candles")) or []
                 _ingest_candles(intra_candles)
+            except urllib.error.HTTPError as exc:
+                if today_only_intraday:
+                    err_body = exc.read().decode("utf-8", errors="ignore")
+                    raise RuntimeError(f"Upstox V3 intraday API HTTP {exc.code}: {err_body[:180]}") from exc
             except Exception:
-                pass
+                if today_only_intraday:
+                    raise
 
         return [by_ts[k] for k in sorted(by_ts.keys())]
 
@@ -1517,6 +1544,74 @@ class HistoricalDataManager:
                 ) from exc
             raise RuntimeError(f"Zerodha historical API HTTP {exc.code}: {err_body[:180]}") from exc
 
+        candles = ((payload.get("data") or {}).get("candles")) or []
+        out: List[Dict[str, Any]] = []
+        for row in candles:
+            if not row or len(row) < 6:
+                continue
+            dt_ist = datetime.fromisoformat(str(row[0]).replace("Z", "+00:00")).astimezone(IST_TZ)
+            out.append(
+                {
+                    "ts_ist": dt_ist.isoformat(timespec="seconds"),
+                    "trade_date": dt_ist.date().isoformat(),
+                    "open": float(row[1]),
+                    "high": float(row[2]),
+                    "low": float(row[3]),
+                    "close": float(row[4]),
+                    "volume": int(row[5] or 0),
+                    "oi": int(row[6] or 0) if len(row) > 6 else 0,
+                }
+            )
+        return out
+
+    def _fetch_zerodha_intraday_range(
+        self,
+        symbol: str,
+        exchange: str,
+        start_dt: datetime,
+        end_dt: datetime,
+        instrument_type: Optional[str] = None,
+        instrument_key: Optional[str] = None,
+    ) -> List[Dict[str, Any]]:
+        """Fetch an exact minute-precision intraday range from Zerodha Kite (1 API call)."""
+        api_key = zerodha_auth.api_key
+        if not api_key:
+            raise ValueError("Zerodha API credentials required for Kite historical download.")
+        token = zerodha_auth.get_valid_token()
+        inst_token = (
+            instrument_key.strip()
+            if instrument_key and instrument_key.strip().isdigit()
+            else instrument_index.resolve_key(
+                symbol,
+                broker_id="zerodha",
+                exchange=exchange,
+                instrument_type=instrument_type,
+            )
+        )
+        if not inst_token:
+            raise ValueError(f"Contract '{symbol}' ({exchange}) not found in Zerodha Kite instruments.")
+        s_ist = start_dt.astimezone(IST_TZ) if start_dt.tzinfo else start_dt.replace(tzinfo=IST_TZ)
+        e_ist = end_dt.astimezone(IST_TZ) if end_dt.tzinfo else end_dt.replace(tzinfo=IST_TZ)
+        params = urllib.parse.urlencode(
+            {
+                "from": s_ist.strftime("%Y-%m-%d %H:%M:%S"),
+                "to": (e_ist + timedelta(seconds=59)).strftime("%Y-%m-%d %H:%M:%S"),
+                "oi": "1",
+            }
+        )
+        url = f"{config.ZERODHA_BASE_URL}/instruments/historical/{inst_token}/minute?{params}"
+        headers = {
+            "X-Kite-Version": "3",
+            "Authorization": f"token {api_key}:{token}",
+            "Accept": "application/json",
+        }
+        req = urllib.request.Request(url, headers=headers, method="GET")
+        try:
+            with urllib.request.urlopen(req, timeout=12) as resp:
+                payload = json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as exc:
+            err_body = exc.read().decode("utf-8", errors="ignore")
+            raise RuntimeError(f"Zerodha intraday API HTTP {exc.code}: {err_body[:180]}") from exc
         candles = ((payload.get("data") or {}).get("candles")) or []
         out: List[Dict[str, Any]] = []
         for row in candles:
@@ -1834,12 +1929,38 @@ class HistoricalDataManager:
                 total_weekdays += 1
             cursor += timedelta(days=1)
 
+        # If the Nifty 500 WebSocket hub is actively maintaining live 1-minute bars for this
+        # symbol, flush any newly closed WS bars into storage and NEVER fire extra REST calls!
+        ws_live_covered = False
+        if (
+            fetcher is None
+            and base_tf == "1minute"
+            and end_d == today_ist
+            and today_ist.weekday() < 5
+        ):
+            try:
+                from core.intraday_ws_hub import intraday_ws_hub
+
+                if intraday_ws_hub.is_symbol_live_covered(clean_sym, clean_exch, eff_provider):
+                    ws_live_covered = True
+                    intraday_ws_hub.flush_dirty_bars([clean_sym])
+                    history_entry = self.get_asset_history(
+                        clean_sym,
+                        clean_exch,
+                        base_tf,
+                        provider=eff_provider,
+                        adjustment_mode=adj_mode,
+                    )
+            except Exception:
+                ws_live_covered = False
+
         # When `refresh_today_intraday=True` on an intraday series whose window reaches today,
-        # re-fetch ONLY today if the last download was before the latest completed bar (with a 30s
-        # guard so rapid back-to-back calls never double-fetch).
+        # re-fetch ONLY today if NOT covered by the live WS hub and the last download was
+        # before the latest completed bar (with a 30s guard so rapid back-to-back calls never double-fetch).
         force_refresh_today = False
         if (
             refresh_today_intraday
+            and (not ws_live_covered)
             and base_tf == "1minute"
             and end_d == today_ist
             and today_ist.weekday() < 5
@@ -1870,7 +1991,23 @@ class HistoricalDataManager:
                     if age_sec >= 30.0 and hist_updated_dt < target_close_dt:
                         force_refresh_today = True
 
-        if (not force_refresh_today) and self._check_history_catalog_covers_range(history_entry, start_d, end_d, clean_exch):
+        # If WS hub covers today and all earlier dates up to yesterday are covered, serve locally (0 API calls)
+        ws_covers_entire_window = False
+        if ws_live_covered:
+            if start_d == today_ist and end_d == today_ist:
+                ws_covers_entire_window = True
+            elif start_d < today_ist:
+                ws_covers_entire_window = self._check_history_catalog_covers_range(
+                    history_entry,
+                    start_d,
+                    today_ist - timedelta(days=1),
+                    clean_exch,
+                )
+
+        if ws_covers_entire_window or (
+            (not force_refresh_today)
+            and self._check_history_catalog_covers_range(history_entry, start_d, end_d, clean_exch)
+        ):
             snapshot = self.get_records(
                 symbol=clean_sym,
                 exchange=clean_exch,
@@ -1909,7 +2046,11 @@ class HistoricalDataManager:
 
         # ── Step 2: Compute exact uncovered trading-day gaps ─────────────────
         covered = self._get_covered_dates(clean_sym, clean_exch, base_tf, start_d, end_d)
-        if force_refresh_today:
+        if ws_live_covered:
+            # Today's 1-minute bars are maintained live by the Nifty 500 WebSocket hub;
+            # never trigger REST fetches for today when fetching older historical gaps!
+            covered.add(today_ist)
+        elif force_refresh_today:
             covered.discard(today_ist)
         skipped_existing_days = 0
         cursor = start_d
@@ -2237,6 +2378,191 @@ class HistoricalDataManager:
             ),
             "snapshot": snapshot,
         }
+
+    def upsert_live_1m_bars(
+        self,
+        *,
+        symbol: str,
+        exchange: str = "NSE",
+        bars: List[Dict[str, Any]],
+        provider: Optional[str] = None,
+        mark_date_covered: bool = True,
+    ) -> int:
+        """
+        Persist 1-minute OHLCV candles produced by the Nifty 500 login gap-backfill
+        or real-time Broker WebSocket tick aggregator directly into the canonical
+        monthly Parquet / SQLite store and update `dataset_catalog`, `download_coverage`,
+        and `asset_data_history` with ZERO outbound API calls.
+        """
+        clean_sym = _normalize_symbol(symbol)
+        if not clean_sym or not bars:
+            return 0
+        clean_exch = (exchange or "NSE").strip().upper()
+        base_tf = "1minute"
+        adj_mode = "raw"
+        eff_provider = (provider or config.ACTIVE_DATA_CONNECTION or "upstox").strip().lower()
+        now_ist_str = datetime.now(tz=IST_TZ).isoformat(timespec="seconds")
+
+        normalized: List[Dict[str, Any]] = []
+        dates_with_data: Set[str] = set()
+        for c in bars:
+            ts_str = str(c.get("ts_ist") or "").strip()
+            if not ts_str:
+                continue
+            td = str(c.get("trade_date") or ts_str[:10])[:10]
+            dates_with_data.add(td)
+            normalized.append(
+                {
+                    "ts_ist": ts_str,
+                    "trade_date": td,
+                    "open": float(c["open"]),
+                    "high": float(c["high"]),
+                    "low": float(c["low"]),
+                    "close": float(c["close"]),
+                    "volume": int(c.get("volume", 0) or 0),
+                    "oi": int(c.get("oi", 0) or 0),
+                    "source": eff_provider,
+                }
+            )
+        if not normalized:
+            return 0
+
+        use_parquet = self._parquet_available()
+        storage_backend = "parquet" if use_parquet else "sqlite"
+        parquet_meta: Optional[Tuple[int, str, str]] = None
+        touched_months: List[str] = []
+
+        with self._lock, self._connect() as conn:
+            if use_parquet:
+                by_month: Dict[str, List[Dict[str, Any]]] = {}
+                for rec in normalized:
+                    mk = rec["trade_date"][:7]
+                    by_month.setdefault(mk, []).append(rec)
+                for mk, m_rows in sorted(by_month.items()):
+                    p_file = self._parquet_file(
+                        clean_sym,
+                        clean_exch,
+                        base_tf,
+                        provider=eff_provider,
+                        adjustment_mode=adj_mode,
+                        month_key=mk,
+                    )
+                    existing_m = self._parquet_io.read_rows(p_file) if p_file.exists() else []
+                    merged_by_ts: Dict[str, Dict[str, Any]] = {str(r["ts_ist"]): r for r in existing_m}
+                    for r in m_rows:
+                        merged_by_ts[str(r["ts_ist"])] = r
+                    ordered_m = [merged_by_ts[k] for k in sorted(merged_by_ts.keys())]
+                    self._parquet_io.write_rows(p_file, ordered_m)
+
+                m_dir = self._parquet_monthly_dir(
+                    clean_sym,
+                    clean_exch,
+                    provider=eff_provider,
+                    adjustment_mode=adj_mode,
+                )
+                month_files = sorted(m_dir.glob("*.parquet")) if m_dir.exists() else []
+                touched_months = [mf.stem for mf in month_files]
+                total_cnt = 0
+                first_td: Optional[str] = None
+                last_td: Optional[str] = None
+                for mf in month_files:
+                    m_read = self._parquet_io.read_rows(mf)
+                    total_cnt += len(m_read)
+                    if m_read:
+                        d0 = str(m_read[0]["trade_date"])
+                        d1 = str(m_read[-1]["trade_date"])
+                        if first_td is None or d0 < first_td:
+                            first_td = d0
+                        if last_td is None or d1 > last_td:
+                            last_td = d1
+                if total_cnt > 0 and first_td and last_td:
+                    parquet_meta = (total_cnt, first_td, last_td)
+            else:
+                conn.executemany(
+                    """
+                    INSERT OR REPLACE INTO candles
+                    (symbol, exchange, timeframe, ts_ist, trade_date,
+                     open, high, low, close, volume, oi, source)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    [
+                        (
+                            clean_sym,
+                            clean_exch,
+                            base_tf,
+                            c["ts_ist"],
+                            c["trade_date"],
+                            c["open"],
+                            c["high"],
+                            c["low"],
+                            c["close"],
+                            c["volume"],
+                            c["oi"],
+                            eff_provider,
+                        )
+                        for c in normalized
+                    ],
+                )
+                agg_cat = conn.execute(
+                    "SELECT COUNT(*) AS cnt, MIN(trade_date) AS s_d, MAX(trade_date) AS e_d "
+                    "FROM candles WHERE symbol = ? AND exchange = ? AND timeframe = ?",
+                    (clean_sym, clean_exch, base_tf),
+                ).fetchone()
+                if agg_cat and int(agg_cat["cnt"] or 0) > 0:
+                    parquet_meta = (int(agg_cat["cnt"]), str(agg_cat["s_d"]), str(agg_cat["e_d"]))
+
+            if parquet_meta is not None:
+                conn.execute(
+                    """
+                    INSERT OR REPLACE INTO dataset_catalog
+                    (symbol, exchange, timeframe, row_count, start_date, end_date, provider, storage_backend, updated_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        clean_sym,
+                        clean_exch,
+                        base_tf,
+                        parquet_meta[0],
+                        parquet_meta[1],
+                        parquet_meta[2],
+                        eff_provider,
+                        storage_backend,
+                        now_ist_str,
+                    ),
+                )
+
+            if mark_date_covered and dates_with_data:
+                conn.executemany(
+                    """
+                    INSERT OR REPLACE INTO download_coverage
+                    (symbol, exchange, timeframe, covered_date, status, updated_at)
+                    VALUES (?, ?, ?, ?, ?, ?)
+                    """,
+                    [
+                        (clean_sym, clean_exch, base_tf, d_iso, "data", now_ist_str)
+                        for d_iso in sorted(dates_with_data)
+                    ],
+                )
+
+            min_d = date.fromisoformat(min(dates_with_data))
+            max_d = date.fromisoformat(max(dates_with_data))
+            self._upsert_asset_history(
+                conn,
+                symbol=clean_sym,
+                exchange=clean_exch,
+                base_tf=base_tf,
+                provider=eff_provider,
+                adjustment_mode=adj_mode,
+                storage_backend=storage_backend,
+                now_ist_str=now_ist_str,
+                observed_dates=dates_with_data,
+                checked_start=min_d,
+                checked_end=max_d,
+                parquet_months=touched_months,
+                row_count_override=parquet_meta[0] if parquet_meta is not None else None,
+            )
+            conn.commit()
+        return len(normalized)
 
     # ── Snapshot & Full Data Inspection (0 API calls) ─────────────────────
 

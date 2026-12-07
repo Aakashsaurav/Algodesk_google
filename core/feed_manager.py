@@ -1228,6 +1228,21 @@ class HotStandbyFeedManager:
         """Release Deployed Strategy symbols from the Broker WebSocket."""
         self._broker_ws.release_scope("deploy")
 
+    def ensure_nifty500_ws(self, broker_id: str, subs: List[Dict[str, str]]) -> bool:
+        """Subscribe the persistent Nifty 500 intraday universe onto the Broker WebSocket."""
+        bid = (broker_id or "").strip().lower()
+        if not self._can_use_broker_ws(bid) or not subs:
+            return False
+        for other in ("upstox", "zerodha"):
+            if other != bid:
+                self._broker_ws.release_scope("nifty500_core", broker_id=other)
+        self._broker_ws.set_scope_subscriptions(bid, "nifty500_core", subs)
+        return True
+
+    def release_nifty500_ws(self, broker_id: Optional[str] = None) -> None:
+        """Release the persistent Nifty 500 intraday WebSocket subscription scope."""
+        self._broker_ws.release_scope("nifty500_core", broker_id=broker_id)
+
     def _on_broker_ws_ticks(
         self,
         broker_id: str,
@@ -1237,6 +1252,13 @@ class HotStandbyFeedManager:
         """Ingest real-time push ticks arriving directly from the Broker WebSocket."""
         if not raw_quotes:
             return
+        # Feed EVERY incoming Broker WebSocket tick into the Nifty 500 1-minute bar builder
+        try:
+            from core.intraday_ws_hub import intraday_ws_hub
+
+            intraday_ws_hub.ingest_ticks(broker_id, raw_quotes)
+        except Exception as exc:
+            logger.debug("intraday_ws_hub.ingest_ticks error (%s): %s", broker_id, exc)
         now_ist = datetime.now(tz=IST_TZ).isoformat(timespec="seconds")
         now_mono = time.monotonic()
         matched_any_watchlist = False
@@ -1629,16 +1651,37 @@ class HotStandbyFeedManager:
         for fid in candidates:
             # 1) Prefer persistent Broker WebSocket push cache (ZERO REST API calls!)
             if self._can_use_broker_ws(fid):
-                self._broker_ws.set_scope_subscriptions(fid, ws_scope or "live_screen", subs)
+                hub_active = False
+                extra_subs = subs
+                try:
+                    from core.intraday_ws_hub import intraday_ws_hub
+
+                    hub_active = intraday_ws_hub.is_active(fid)
+                    if hub_active:
+                        extra_subs = [
+                            s
+                            for s in subs
+                            if not intraday_ws_hub.is_symbol_live_covered(
+                                s["symbol"], s.get("exchange") or "NSE", fid
+                            )
+                        ]
+                except Exception:
+                    hub_active = False
+                    extra_subs = subs
+
+                # Only push scope subscriptions for symbols not already covered by `nifty500_core`
+                if extra_subs:
+                    self._broker_ws.set_scope_subscriptions(fid, ws_scope or "live_screen", extra_subs)
                 if self._broker_ws.is_connected(fid):
                     ws_quotes, ws_lat = self._broker_ws.get_cached_quotes(
                         fid,
                         [s["symbol"] for s in subs],
-                        max_age_sec=120.0,
+                        max_age_sec=3600.0 if hub_active else 120.0,
                     )
                     ws_st = self._broker_ws.status(fid)
                     last_age = ws_st.get("last_tick_age_sec")
-                    if ws_quotes or (last_age is not None and float(last_age) < 90.0):
+                    # When Nifty 500 WS hub is active and connected, ALWAYS serve WS cache (0 REST calls!)
+                    if ws_quotes or (hub_active and not extra_subs) or (last_age is not None and float(last_age) < 90.0):
                         return {
                             "ok": True,
                             "active_feed": fid,
