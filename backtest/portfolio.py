@@ -39,7 +39,17 @@ from backtest.engine import (
     format_bar_timestamp,
     within_time_window,
 )
+from backtest.base import BacktestStrategy
 from backtest.registry import StrategyRegistry, strategy_registry
+from backtest.risk_rules import (
+    compute_step_trailing_stop,
+    format_step_stop_reason,
+    initial_stop_price,
+    is_at_or_after_squareoff,
+    is_intraday_timeframe,
+    parse_hhmm,
+    resolve_effective_entry_side,
+)
 from baskets.store import basket_store
 from charges.calculator import (
     ChargeBreakdown,
@@ -60,7 +70,7 @@ from indicators.toolkit import IndicatorToolkit, available_backends, compute_roc
 from screener.universes import universe_resolver
 
 
-VALID_ALLOCATION_MODES = ("shared_pool", "equal_split", "risk_based")
+VALID_ALLOCATION_MODES = ("shared_pool", "equal_split", "risk_based", "fixed_capital")
 VALID_SIGNAL_RANKINGS = ("momentum", "score", "alphabetical")
 _MAX_CACHED_EXPORTS = 15
 
@@ -682,12 +692,17 @@ class PortfolioBacktestEngine:
         side: Optional[str] = None,
         initial_capital: float = 500000.0,
         allocation_mode: str = "shared_pool",
+        capital_per_trade: Optional[float] = None,
         max_open_positions: int = 5,
         risk_per_trade_pct: float = 1.5,
         signal_ranking: str = "momentum",
         stop_loss_pct: float = 3.0,
         take_profit_pct: float = 7.0,
         trailing_sl_pct: float = 0.0,
+        trail_trigger_pct: float = 0.0,
+        trail_step_pct: float = 0.0,
+        intraday_square_off_time: Optional[str] = None,
+        short_intraday_only: bool = True,
         charges_profile: str = "zerodha",
         segment: Optional[str] = None,
         charges_overrides: Optional[Dict[str, Any]] = None,
@@ -724,7 +739,19 @@ class PortfolioBacktestEngine:
         start_str = (from_date or "").strip() or (today_ist - timedelta(days=365)).isoformat()
         eff_provider = (provider or config.ACTIVE_DATA_CONNECTION or "yfinance").strip().lower()
 
-        eff_side = (side or (rule_def.get("side") if isinstance(rule_def, dict) else None) or "BUY").strip().upper()
+        probe_strat, strat_mode = self._resolve_strategy(strategy, rule_def=rule_def)
+        strat_defaults = probe_strat.default_strategy_config() if hasattr(probe_strat, "default_strategy_config") else {}
+
+        eff_side = (
+            side
+            or (rule_def.get("side") if isinstance(rule_def, dict) else None)
+            or strat_defaults.get("side")
+            or "BUY"
+        ).strip().upper()
+        if eff_side == "LONG":
+            eff_side = "BUY"
+        elif eff_side == "SHORT":
+            eff_side = "SELL"
         eff_segment, eff_holding = infer_segment_and_holding(
             tf,
             segment=segment,
@@ -754,10 +781,18 @@ class PortfolioBacktestEngine:
 
         cap = max(5000.0, float(initial_capital or 500000.0))
         max_pos = max(1, min(len(resolved_syms), int(max_open_positions or 5)))
+        eff_cap_per_trade = (
+            max(1000.0, float(capital_per_trade))
+            if capital_per_trade not in (None, "")
+            else round(cap / float(max_pos), 2)
+        )
         risk_pct = max(0.1, min(25.0, float(risk_per_trade_pct or 1.5)))
         sl_pct = max(0.0, float(stop_loss_pct or 0.0))
         tp_pct = max(0.0, float(take_profit_pct or 0.0))
         tsl_pct = max(0.0, float(trailing_sl_pct or 0.0))
+        eff_trail_trigger = max(0.0, float(trail_trigger_pct or 0.0))
+        eff_trail_step = max(0.0, float(trail_step_pct or 0.0))
+        eff_sq_time = (intraday_square_off_time or "").strip() or None
 
         ov = dict(charges_overrides or {})
         if "slippage_bps" not in ov and slippage_bps is not None:
@@ -768,7 +803,6 @@ class PortfolioBacktestEngine:
             overrides=ov,
         )
 
-        probe_strat, strat_mode = self._resolve_strategy(strategy, rule_def=rule_def)
         if hasattr(probe_strat, "resolve_params_with_warnings"):
             resolved_params, param_warnings = probe_strat.resolve_params_with_warnings(params)
         else:
@@ -796,10 +830,14 @@ class PortfolioBacktestEngine:
                 end_time=end_time,
                 holding_type=eff_holding,
                 side=eff_side,
+                short_intraday_only=bool(short_intraday_only),
                 initial_capital=cap,
                 sl_pct=sl_pct,
                 tp_pct=tp_pct,
                 tsl_pct=tsl_pct,
+                trail_trigger_pct=eff_trail_trigger,
+                trail_step_pct=eff_trail_step,
+                intraday_square_off_time=eff_sq_time,
                 charges_profile=charges_cfg.profile,
                 segment=charges_cfg.segment,
                 charges_overrides=ov,
@@ -832,14 +870,19 @@ class PortfolioBacktestEngine:
             end_time=end_time,
             holding_type=eff_holding,
             side=eff_side,
+            short_intraday_only=bool(short_intraday_only),
             initial_capital=cap,
             allocation_mode=eff_alloc,
+            capital_per_trade=eff_cap_per_trade,
             max_open_positions=max_pos,
             risk_per_trade_pct=risk_pct,
             signal_ranking=eff_rank,
             sl_pct=sl_pct,
             tp_pct=tp_pct,
             tsl_pct=tsl_pct,
+            trail_trigger_pct=eff_trail_trigger,
+            trail_step_pct=eff_trail_step,
+            intraday_square_off_time=eff_sq_time,
             charges_cfg=charges_cfg,
             charges_overrides=ov,
             spread_bps=max(0.0, float(spread_bps or 0.0)),
@@ -877,14 +920,18 @@ class PortfolioBacktestEngine:
         end_time: Optional[str],
         holding_type: str,
         side: str,
-        initial_capital: float,
-        sl_pct: float,
-        tp_pct: float,
-        tsl_pct: float,
-        charges_profile: str,
-        segment: str,
-        charges_overrides: Dict[str, Any],
-        slippage_bps: float,
+        short_intraday_only: bool = True,
+        initial_capital: float = 500000.0,
+        sl_pct: float = 3.0,
+        tp_pct: float = 7.0,
+        tsl_pct: float = 0.0,
+        trail_trigger_pct: float = 0.0,
+        trail_step_pct: float = 0.0,
+        intraday_square_off_time: Optional[str] = None,
+        charges_profile: str = "zerodha",
+        segment: str = "equity_intraday",
+        charges_overrides: Optional[Dict[str, Any]] = None,
+        slippage_bps: float = 5.0,
         adjustment_mode: Optional[str] = None,
         param_warnings: Optional[List[str]] = None,
         provider: str = "yfinance",
@@ -927,12 +974,16 @@ class PortfolioBacktestEngine:
                     end_time=end_time,
                     holding_type=holding_type,
                     side=side,
+                    short_intraday_only=short_intraday_only,
                     initial_capital=initial_capital,
                     slippage_bps=slippage_bps,
                     fee_bps=0.0,
                     stop_loss_pct=sl_pct,
                     take_profit_pct=tp_pct,
                     trailing_sl_pct=tsl_pct,
+                    trail_trigger_pct=trail_trigger_pct,
+                    trail_step_pct=trail_step_pct,
+                    intraday_square_off_time=intraday_square_off_time,
                     charges_profile=charges_profile,
                     segment=segment,
                     charges_overrides=charges_overrides,
@@ -1052,10 +1103,14 @@ class PortfolioBacktestEngine:
             "run_id": run_id,
             "mode": "individual",
             "allocation_mode": "per_symbol_independent",
-            "side": "SHORT" if side == "SELL" else "LONG",
+            "side": "BOTH" if side == "BOTH" else ("SHORT" if side == "SELL" else "LONG"),
             "holding_type": holding_type,
             "start_time": start_time,
             "end_time": end_time,
+            "trail_trigger_pct": trail_trigger_pct,
+            "trail_step_pct": trail_step_pct,
+            "intraday_square_off_time": intraday_square_off_time,
+            "short_intraday_only": short_intraday_only,
             "symbol_source": symbol_source,
             "symbols": [r["symbol"] for r in per_symbol],
             "exchange": exchange,
@@ -1099,6 +1154,8 @@ class PortfolioBacktestEngine:
             "indicator_columns": export_ind_cols,
             "has_ohlcv_export": True,
             **metrics,
+            "long_trades": sum(1 for t in all_trades if str(t.get("side") or "LONG").upper() == "LONG"),
+            "short_trades": sum(1 for t in all_trades if str(t.get("side") or "").upper() == "SHORT"),
             "equity_curve": _downsample_curve(raw_curve),
             "per_symbol": per_symbol,
             "trades": all_trades[-400:],
@@ -1107,6 +1164,8 @@ class PortfolioBacktestEngine:
                 "backtest_run_id": run_id,
                 "mode": "individual",
                 "allocation_mode": "equal_split",
+                "side": side,
+                "short_intraday_only": short_intraday_only,
                 "strategy_id": strategy_id,
                 "strategy_name": strategy_label,
                 "strategy_mode": strategy_mode,
@@ -1116,13 +1175,19 @@ class PortfolioBacktestEngine:
                 "exchange": exchange,
                 "timeframe": timeframe,
                 "initial_capital": round(total_cap, 2),
+                "capital_per_trade": round(initial_capital, 2),
                 "max_open_positions": len(per_symbol),
                 "stop_loss_pct": sl_pct,
                 "take_profit_pct": tp_pct,
                 "trailing_sl_pct": tsl_pct,
+                "trail_trigger_pct": trail_trigger_pct,
+                "trail_step_pct": trail_step_pct,
+                "intraday_square_off_time": intraday_square_off_time,
                 "charges_profile": charges_profile,
                 "segment": segment,
-                "charges_overrides": charges_overrides,
+                "product": holding_type,
+                "evaluation_mode": "completed_bar",
+                "charges_overrides": charges_overrides or {},
             },
             "generated_at_ist": datetime.now(tz=IST_TZ).isoformat(timespec="seconds"),
         }
@@ -1150,16 +1215,21 @@ class PortfolioBacktestEngine:
         end_time: Optional[str],
         holding_type: str,
         side: str,
-        initial_capital: float,
-        allocation_mode: str,
-        max_open_positions: int,
-        risk_per_trade_pct: float,
-        signal_ranking: str,
-        sl_pct: float,
-        tp_pct: float,
-        tsl_pct: float,
-        charges_cfg: ChargesConfig,
-        charges_overrides: Dict[str, Any],
+        short_intraday_only: bool = True,
+        initial_capital: float = 500000.0,
+        allocation_mode: str = "shared_pool",
+        capital_per_trade: float = 100000.0,
+        max_open_positions: int = 5,
+        risk_per_trade_pct: float = 1.5,
+        signal_ranking: str = "momentum",
+        sl_pct: float = 3.0,
+        tp_pct: float = 7.0,
+        tsl_pct: float = 0.0,
+        trail_trigger_pct: float = 0.0,
+        trail_step_pct: float = 0.0,
+        intraday_square_off_time: Optional[str] = None,
+        charges_cfg: ChargesConfig = None,  # type: ignore[assignment]
+        charges_overrides: Dict[str, Any] = None,  # type: ignore[assignment]
         spread_bps: float = 0.0,
         max_volume_participation_pct: float = 0.0,
         universe_meta: Optional[Dict[str, Any]] = None,
@@ -1173,9 +1243,11 @@ class PortfolioBacktestEngine:
         progress_cb: Optional[Callable[[int, int, str], None]] = None,
         cancel_event: Optional[threading.Event] = None,
     ) -> Dict[str, Any]:
-        is_short = side == "SELL"
-        is_intraday_tf = timeframe not in {"1day", "1week", "1month"}
-        mis_eod_squareoff = is_intraday_tf and holding_type == "MIS"
+        is_intraday_tf = is_intraday_timeframe(timeframe)
+        sq_hhmm = parse_hhmm(intraday_square_off_time) if is_intraday_tf else None
+        sq_reason = f"INTRADAY_{sq_hhmm[0]:02d}{sq_hhmm[1]:02d}_OPEN" if sq_hhmm else ""
+        mis_eod_squareoff = is_intraday_tf and (holding_type == "MIS" or sq_hhmm is not None)
+        use_step_trail = trail_trigger_pct > 0.0
         half_spread_rate = max(0.0, float(spread_bps or 0.0)) / 20000.0
         vol_cap_pct = max(0.0, min(100.0, float(max_volume_participation_pct or 0.0)))
 
@@ -1257,13 +1329,24 @@ class PortfolioBacktestEngine:
                 # Compute ranking momentum directly without polluting tk.recorded_series
                 roc_10 = compute_roc_series(tk.closes, 10)
 
-                bar_by_ts: Dict[str, Tuple[int, Dict[str, Any], bool, bool, float]] = {}
+                bar_by_ts: Dict[str, Tuple[int, Dict[str, Any], Optional[str], bool, float]] = {}
                 export_rows: List[Dict[str, Any]] = []
+                has_custom_direction = type(strat_inst).signal_direction_at is not BacktestStrategy.signal_direction_at
                 for i, bar in enumerate(rows):
                     ts_key = str(bar.get("ts_ist") or bar.get("trade_date") or "")
-                    enter_sig, exit_sig = strat_inst.signal_at(i, bar)
+                    if has_custom_direction:
+                        raw_dir, exit_sig = strat_inst.signal_direction_at(i, bar)
+                        eff_entry_dir = resolve_effective_entry_side(
+                            raw_dir,
+                            side,
+                            timeframe,
+                            short_intraday_only=short_intraday_only,
+                        )
+                    else:
+                        enter_sig, exit_sig = strat_inst.signal_at(i, bar)
+                        eff_entry_dir = ("SELL" if side == "SELL" else "BUY") if enter_sig else None
                     mom_val = float(roc_10[i]) if (i < len(roc_10) and roc_10[i] is not None) else 0.0
-                    bar_by_ts[ts_key] = (i, bar, bool(enter_sig), bool(exit_sig), mom_val)
+                    bar_by_ts[ts_key] = (i, bar, eff_entry_dir, bool(exit_sig), mom_val)
                     all_timestamps.add(ts_key)
 
                     rec: Dict[str, Any] = {
@@ -1279,7 +1362,7 @@ class PortfolioBacktestEngine:
                     for ind_k, ind_vals in ind_map.items():
                         iv = ind_vals[i]
                         rec[ind_k] = round(float(iv), 4) if iv is not None else ""
-                    rec["entry_signal"] = 1 if enter_sig else 0
+                    rec["entry_signal"] = 1 if eff_entry_dir is not None else 0
                     rec["exit_signal"] = 1 if exit_sig else 0
                     rec["order_action"] = ""
                     rec["order_price"] = ""
@@ -1309,7 +1392,7 @@ class PortfolioBacktestEngine:
         # Phase 2: Chronological Portfolio Event Loop with NEXT-BAR OPEN execution & strict no-same-bar guard
         cash = float(initial_capital)
         positions: Dict[str, Dict[str, Any]] = {}
-        pending_entries: Dict[str, float] = {}  # sym -> ranking momentum from prior bar close
+        pending_entries: Dict[str, Tuple[str, float]] = {}  # sym -> (entry_side 'BUY'|'SELL', ranking momentum)
         pending_exits: set[str] = set()
         trades: List[Dict[str, Any]] = []
         raw_curve: List[Dict[str, Any]] = []
@@ -1326,7 +1409,7 @@ class PortfolioBacktestEngine:
             eq = cash
             for psym, pos in positions.items():
                 cur_c = sym_series[psym]["last_close"]
-                if is_short:
+                if pos["side"] == "SHORT":
                     eq += (pos["qty"] * pos["entry_price"]) + ((pos["entry_price"] - cur_c) * pos["qty"])
                 else:
                     eq += pos["qty"] * cur_c
@@ -1337,11 +1420,12 @@ class PortfolioBacktestEngine:
             pos = positions.pop(psym)
             qty = int(pos["qty"])
             entry_px = float(pos["entry_price"])
-            exit_px_eff = exit_px * (1.0 + half_spread_rate) if is_short else exit_px * (1.0 - half_spread_rate)
-            gross_pnl = (entry_px - exit_px_eff) * qty if is_short else (exit_px_eff - entry_px) * qty
+            pos_is_short = pos["side"] == "SHORT"
+            exit_px_eff = exit_px * (1.0 + half_spread_rate) if pos_is_short else exit_px * (1.0 - half_spread_rate)
+            gross_pnl = (entry_px - exit_px_eff) * qty if pos_is_short else (exit_px_eff - entry_px) * qty
             total_gross_pnl += gross_pnl
 
-            exit_side = "BUY" if is_short else "SELL"
+            exit_side = "BUY" if pos_is_short else "SELL"
             exit_leg = charges_engine.calculate_leg(
                 side=exit_side, price=exit_px_eff, quantity=qty, cfg=charges_cfg, include_slippage=True
             )
@@ -1351,7 +1435,7 @@ class PortfolioBacktestEngine:
             agg_charges.add(trade_chg)
 
             net_pnl = gross_pnl - trade_chg.total_charges
-            if is_short:
+            if pos_is_short:
                 cash += (qty * entry_px) + gross_pnl - exit_leg.total_charges
             else:
                 cash += (qty * exit_px_eff) - exit_leg.total_charges
@@ -1361,7 +1445,7 @@ class PortfolioBacktestEngine:
             trades.append(
                 {
                     "symbol": psym,
-                    "side": "SHORT" if is_short else "LONG",
+                    "side": pos["side"],
                     "entry_date": pos["entry_date"],
                     "exit_date": exit_ts,
                     "entry_bar_idx": pos["entry_bar_idx"],
@@ -1398,6 +1482,7 @@ class PortfolioBacktestEngine:
             cur_day = ts_key[:10]
             next_day = ordered_ts[step_idx + 1][:10] if step_idx + 1 < total_steps else ""
             is_session_last_bar = mis_eod_squareoff and (is_last_bar or next_day != cur_day)
+            at_or_after_sq = bool(sq_hhmm is not None and is_at_or_after_squareoff(ts_key, intraday_square_off_time, timeframe))
 
             # Determine formatted bar timestamp for this step
             step_ts_label = ts_key[:10] if not is_intraday_tf else ts_key[:16].replace("T", " ")
@@ -1414,11 +1499,21 @@ class PortfolioBacktestEngine:
                     _close_position(sym, b_open, bar_ts, step_idx, sym_i, "STRATEGY_EXIT")
                 pending_exits.discard(sym)
 
+            # 1b) Execute intraday configured open-bar square-off (e.g. 15:10 IST open bar)
+            if at_or_after_sq and positions:
+                for sym in list(positions.keys()):
+                    rec = sym_series[sym]["bar_by_ts"].get(ts_key)
+                    if rec is not None:
+                        sym_i, bar, _, _, _ = rec
+                        _close_position(sym, float(bar["open"]), format_bar_timestamp(bar, timeframe), step_idx, sym_i, sq_reason)
+                    else:
+                        _close_position(sym, sym_series[sym]["last_close"], step_ts_label, step_idx, None, sq_reason)
+
             # 2) Execute PENDING ENTRIES from previous bar at THIS bar's OPEN (ranked by signal_ranking)
             entered_this_step: set[str] = set()
-            if pending_entries and not is_last_bar and not is_session_last_bar and len(positions) < eff_max_slots:
-                ranked_candidates: List[Tuple[str, float, float, int, str]] = []
-                for sym, mom_val in list(pending_entries.items()):
+            if pending_entries and not is_last_bar and not is_session_last_bar and not at_or_after_sq and len(positions) < eff_max_slots:
+                ranked_candidates: List[Tuple[str, str, float, float, int, str]] = []
+                for sym, (entry_dir, mom_val) in list(pending_entries.items()):
                     if sym in positions:
                         pending_entries.pop(sym, None)
                         continue
@@ -1431,31 +1526,37 @@ class PortfolioBacktestEngine:
                         continue
                     b_open = float(bar["open"])
                     bar_ts = format_bar_timestamp(bar, timeframe)
-                    ranked_candidates.append((sym, b_open, mom_val, sym_i, bar_ts))
+                    ranked_candidates.append((sym, entry_dir, b_open, mom_val, sym_i, bar_ts))
                     pending_entries.pop(sym, None)
 
                 if signal_ranking == "alphabetical":
                     ranked_candidates.sort(key=lambda c: c[0])
                 elif signal_ranking == "score":
-                    ranked_candidates.sort(key=lambda c: (abs(c[2]), c[2], c[0]), reverse=True)
+                    ranked_candidates.sort(key=lambda c: (abs(c[3]), c[3], c[0]), reverse=True)
                 else:
-                    ranked_candidates.sort(key=lambda c: (c[2], c[0]), reverse=True)
+                    ranked_candidates.sort(key=lambda c: (c[3], c[0]), reverse=True)
 
-                entry_side = "SELL" if is_short else "BUY"
-                for sym, raw_entry_px, _, sym_i, bar_ts in ranked_candidates:
+                for sym, entry_dir, raw_entry_px, _, sym_i, bar_ts in ranked_candidates:
                     open_slots = eff_max_slots - len(positions)
                     if open_slots <= 0 or cash <= 0 or raw_entry_px <= 0:
                         break
+                    if sym in positions:
+                        continue
+                    pos_is_short = entry_dir == "SELL"
+                    entry_side = "SELL" if pos_is_short else "BUY"
                     c_spec = contract_specs.get(sym, {"lot_size": 1, "tick_size": 0.05, "expiry": None})
                     lot_sz = max(1, int(c_spec.get("lot_size") or 1))
                     c_expiry = c_spec.get("expiry")
                     # Never open a new position on or after contract expiry
                     if c_expiry and cur_day >= str(c_expiry)[:10]:
                         continue
-                    entry_px = raw_entry_px * (1.0 - half_spread_rate) if is_short else raw_entry_px * (1.0 + half_spread_rate)
+                    entry_px = raw_entry_px * (1.0 - half_spread_rate) if pos_is_short else raw_entry_px * (1.0 + half_spread_rate)
                     cur_equity = _mark_to_market_equity()
                     est_rate = (charges_cfg.slippage_bps / 10000.0) + charges_cfg.stt_buy_pct + charges_cfg.stamp_duty_buy_pct + 0.001
-                    if allocation_mode == "equal_split":
+                    if allocation_mode == "fixed_capital":
+                        target_budget = min(cash, float(capital_per_trade))
+                        qty = int(max(0.0, target_budget - charges_cfg.brokerage_flat_per_order * 1.2) // (entry_px * (1.0 + est_rate)))
+                    elif allocation_mode == "equal_split":
                         target_budget = min(cash, initial_capital / float(eff_max_slots))
                         qty = int(max(0.0, target_budget - charges_cfg.brokerage_flat_per_order * 1.2) // (entry_px * (1.0 + est_rate)))
                     elif allocation_mode == "risk_based":
@@ -1501,12 +1602,15 @@ class PortfolioBacktestEngine:
                     if qty >= lot_sz and total_outlay <= cash:
                         cash -= total_outlay
                         positions[sym] = {
+                            "side": "SHORT" if pos_is_short else "LONG",
                             "qty": qty,
                             "entry_price": entry_px,
                             "entry_date": bar_ts,
                             "entry_bar_idx": step_idx,
                             "entry_leg": entry_leg,
                             "extreme": entry_px,
+                            "active_stop": initial_stop_price(entry_px, pos_is_short, sl_pct),
+                            "trail_steps": -1,
                             "lot_size": lot_sz,
                             "expiry": c_expiry,
                         }
@@ -1517,12 +1621,12 @@ class PortfolioBacktestEngine:
             else:
                 pending_entries.clear()
 
-            # 3) Intrabar SL/TSL/TP/MIS-EOD checks (ONLY on bars strictly AFTER entry bar) + schedule NEXT-BAR signals
+            # 3) Intrabar SL / Step-Trailing SL / TSL / TP / MIS-EOD checks + schedule NEXT-BAR signals
             for sym in active_syms:
                 rec = sym_series[sym]["bar_by_ts"].get(ts_key)
                 if rec is None:
                     continue
-                sym_i, bar, enter_sig, exit_sig, mom_val = rec
+                sym_i, bar, entry_dir, exit_sig, mom_val = rec
                 b_open = float(bar["open"])
                 b_close = float(bar["close"])
                 b_high = float(bar["high"])
@@ -1530,54 +1634,106 @@ class PortfolioBacktestEngine:
                 bar_ts = format_bar_timestamp(bar, timeframe)
                 sym_series[sym]["last_close"] = b_close
 
-                # 3) Intrabar SL/TSL/TP/MIS-EOD checks (INCLUDING entry bar after open fill,
-                #    conservatively checking STOP_LOSS before TAKE_PROFIT).
-                #    STRATEGY_EXIT remains strictly next-bar (step 1 & below).
                 if sym in positions:
                     pos = positions[sym]
+                    pos_is_short = pos["side"] == "SHORT"
                     entered_here = sym in entered_this_step
                     reason = ""
                     exit_px = b_close
-                    if not is_short:
-                        if not entered_here and b_high > pos["extreme"]:
-                            pos["extreme"] = b_high
-                        stop_lvl = pos["entry_price"] * (1.0 - sl_pct / 100.0)
-                        tsl_lvl = pos["extreme"] * (1.0 - tsl_pct / 100.0)
+                    if not pos_is_short:
                         tp_lvl = pos["entry_price"] * (1.0 + tp_pct / 100.0)
-                        if sl_pct > 0 and b_low <= stop_lvl:
-                            exit_px = min(b_open, stop_lvl) if (not entered_here and b_open < stop_lvl) else stop_lvl
-                            reason = f"STOP_LOSS (-{sl_pct:.1f}%)"
-                        elif tsl_pct > 0 and (not entered_here) and pos["extreme"] > pos["entry_price"] and b_low <= tsl_lvl:
-                            exit_px = min(b_open, tsl_lvl) if b_open < tsl_lvl else tsl_lvl
-                            reason = f"TRAILING_SL (-{tsl_pct:.1f}%)"
-                        elif tp_pct > 0 and b_high >= tp_lvl:
-                            exit_px = max(b_open, tp_lvl) if (not entered_here and b_open > tp_lvl) else tp_lvl
-                            reason = f"TAKE_PROFIT (+{tp_pct:.1f}%)"
-                        elif is_session_last_bar:
-                            exit_px = b_close
-                            reason = "MIS_EOD_SQUAREOFF"
-                        elif entered_here and b_high > pos["extreme"]:
-                            pos["extreme"] = b_high
+                        if use_step_trail:
+                            cur_stop = pos.get("active_stop")
+                            if cur_stop is not None and b_low <= cur_stop:
+                                exit_px = min(b_open, cur_stop) if (not entered_here and b_open < cur_stop) else cur_stop
+                                reason = format_step_stop_reason(int(pos.get("trail_steps", -1)), sl_pct, trail_step_pct)
+                            elif tp_pct > 0 and b_high >= tp_lvl:
+                                exit_px = max(b_open, tp_lvl) if (not entered_here and b_open > tp_lvl) else tp_lvl
+                                reason = f"TAKE_PROFIT (+{tp_pct:.1f}%)"
+                            elif is_session_last_bar:
+                                exit_px = b_close
+                                reason = "MIS_EOD_SQUAREOFF"
+                            else:
+                                if b_high > pos["extreme"]:
+                                    pos["extreme"] = b_high
+                                trail_st = compute_step_trailing_stop(
+                                    entry_price=pos["entry_price"],
+                                    is_short=False,
+                                    extreme_price=pos["extreme"],
+                                    sl_pct=sl_pct,
+                                    trail_trigger_pct=trail_trigger_pct,
+                                    trail_step_pct=trail_step_pct,
+                                    prev_active_stop=pos.get("active_stop"),
+                                    prev_trail_steps=int(pos.get("trail_steps", -1)),
+                                )
+                                pos["active_stop"] = trail_st.active_stop
+                                pos["trail_steps"] = trail_st.trail_steps
+                        else:
+                            if not entered_here and b_high > pos["extreme"]:
+                                pos["extreme"] = b_high
+                            stop_lvl = pos["entry_price"] * (1.0 - sl_pct / 100.0)
+                            tsl_lvl = pos["extreme"] * (1.0 - tsl_pct / 100.0)
+                            if sl_pct > 0 and b_low <= stop_lvl:
+                                exit_px = min(b_open, stop_lvl) if (not entered_here and b_open < stop_lvl) else stop_lvl
+                                reason = f"STOP_LOSS (-{sl_pct:.1f}%)"
+                            elif tsl_pct > 0 and (not entered_here) and pos["extreme"] > pos["entry_price"] and b_low <= tsl_lvl:
+                                exit_px = min(b_open, tsl_lvl) if b_open < tsl_lvl else tsl_lvl
+                                reason = f"TRAILING_SL (-{tsl_pct:.1f}%)"
+                            elif tp_pct > 0 and b_high >= tp_lvl:
+                                exit_px = max(b_open, tp_lvl) if (not entered_here and b_open > tp_lvl) else tp_lvl
+                                reason = f"TAKE_PROFIT (+{tp_pct:.1f}%)"
+                            elif is_session_last_bar:
+                                exit_px = b_close
+                                reason = "MIS_EOD_SQUAREOFF"
+                            elif entered_here and b_high > pos["extreme"]:
+                                pos["extreme"] = b_high
                     else:
-                        if not entered_here and b_low < pos["extreme"]:
-                            pos["extreme"] = b_low
-                        stop_lvl = pos["entry_price"] * (1.0 + sl_pct / 100.0)
-                        tsl_lvl = pos["extreme"] * (1.0 + tsl_pct / 100.0)
                         tp_lvl = pos["entry_price"] * (1.0 - tp_pct / 100.0)
-                        if sl_pct > 0 and b_high >= stop_lvl:
-                            exit_px = max(b_open, stop_lvl) if (not entered_here and b_open > stop_lvl) else stop_lvl
-                            reason = f"STOP_LOSS (-{sl_pct:.1f}%)"
-                        elif tsl_pct > 0 and (not entered_here) and pos["extreme"] < pos["entry_price"] and b_high >= tsl_lvl:
-                            exit_px = max(b_open, tsl_lvl) if b_open > tsl_lvl else tsl_lvl
-                            reason = f"TRAILING_SL (-{tsl_pct:.1f}%)"
-                        elif tp_pct > 0 and b_low <= tp_lvl:
-                            exit_px = min(b_open, tp_lvl) if (not entered_here and b_open < tp_lvl) else tp_lvl
-                            reason = f"TAKE_PROFIT (+{tp_pct:.1f}%)"
-                        elif is_session_last_bar:
-                            exit_px = b_close
-                            reason = "MIS_EOD_SQUAREOFF"
-                        elif entered_here and b_low < pos["extreme"]:
-                            pos["extreme"] = b_low
+                        if use_step_trail:
+                            cur_stop = pos.get("active_stop")
+                            if cur_stop is not None and b_high >= cur_stop:
+                                exit_px = max(b_open, cur_stop) if (not entered_here and b_open > cur_stop) else cur_stop
+                                reason = format_step_stop_reason(int(pos.get("trail_steps", -1)), sl_pct, trail_step_pct)
+                            elif tp_pct > 0 and b_low <= tp_lvl:
+                                exit_px = min(b_open, tp_lvl) if (not entered_here and b_open < tp_lvl) else tp_lvl
+                                reason = f"TAKE_PROFIT (+{tp_pct:.1f}%)"
+                            elif is_session_last_bar:
+                                exit_px = b_close
+                                reason = "MIS_EOD_SQUAREOFF"
+                            else:
+                                if b_low < pos["extreme"]:
+                                    pos["extreme"] = b_low
+                                trail_st = compute_step_trailing_stop(
+                                    entry_price=pos["entry_price"],
+                                    is_short=True,
+                                    extreme_price=pos["extreme"],
+                                    sl_pct=sl_pct,
+                                    trail_trigger_pct=trail_trigger_pct,
+                                    trail_step_pct=trail_step_pct,
+                                    prev_active_stop=pos.get("active_stop"),
+                                    prev_trail_steps=int(pos.get("trail_steps", -1)),
+                                )
+                                pos["active_stop"] = trail_st.active_stop
+                                pos["trail_steps"] = trail_st.trail_steps
+                        else:
+                            if not entered_here and b_low < pos["extreme"]:
+                                pos["extreme"] = b_low
+                            stop_lvl = pos["entry_price"] * (1.0 + sl_pct / 100.0)
+                            tsl_lvl = pos["extreme"] * (1.0 + tsl_pct / 100.0)
+                            if sl_pct > 0 and b_high >= stop_lvl:
+                                exit_px = max(b_open, stop_lvl) if (not entered_here and b_open > stop_lvl) else stop_lvl
+                                reason = f"STOP_LOSS (-{sl_pct:.1f}%)"
+                            elif tsl_pct > 0 and (not entered_here) and pos["extreme"] < pos["entry_price"] and b_high >= tsl_lvl:
+                                exit_px = max(b_open, tsl_lvl) if b_open > tsl_lvl else tsl_lvl
+                                reason = f"TRAILING_SL (-{tsl_pct:.1f}%)"
+                            elif tp_pct > 0 and b_low <= tp_lvl:
+                                exit_px = min(b_open, tp_lvl) if (not entered_here and b_open < tp_lvl) else tp_lvl
+                                reason = f"TAKE_PROFIT (+{tp_pct:.1f}%)"
+                            elif is_session_last_bar:
+                                exit_px = b_close
+                                reason = "MIS_EOD_SQUAREOFF"
+                            elif entered_here and b_low < pos["extreme"]:
+                                pos["extreme"] = b_low
 
                     if not reason and pos.get("expiry") and cur_day >= str(pos["expiry"])[:10]:
                         exit_px = b_close
@@ -1587,13 +1743,13 @@ class PortfolioBacktestEngine:
                         _close_position(sym, exit_px, bar_ts, step_idx, sym_i, reason)
                         continue
 
-                # Schedule NEXT-BAR signals evaluated at bar close
+                # Schedule NEXT-BAR signals evaluated at bar close (strictly 1 open position per stock)
                 if not is_last_bar:
                     if sym in positions and exit_sig:
                         pending_exits.add(sym)
-                    elif sym not in positions and enter_sig and not is_session_last_bar:
+                    elif sym not in positions and entry_dir is not None and not is_session_last_bar and not at_or_after_sq:
                         if within_time_window(bar, start_time, end_time, timeframe):
-                            pending_entries[sym] = mom_val
+                            pending_entries[sym] = (entry_dir, mom_val)
 
             # 4) Mark-to-market portfolio curve point
             eq = _mark_to_market_equity()
@@ -1746,10 +1902,15 @@ class PortfolioBacktestEngine:
             "run_id": run_id,
             "mode": "portfolio",
             "allocation_mode": allocation_mode,
-            "side": "SHORT" if is_short else "LONG",
+            "capital_per_trade": round(float(capital_per_trade), 2),
+            "side": "BOTH" if side == "BOTH" else ("SHORT" if side == "SELL" else "LONG"),
+            "short_intraday_only": short_intraday_only,
             "holding_type": holding_type,
             "start_time": start_time,
             "end_time": end_time,
+            "trail_trigger_pct": trail_trigger_pct,
+            "trail_step_pct": trail_step_pct,
+            "intraday_square_off_time": intraday_square_off_time,
             "max_open_positions": eff_max_slots,
             "risk_per_trade_pct": risk_per_trade_pct,
             "signal_ranking": signal_ranking,
@@ -1801,6 +1962,8 @@ class PortfolioBacktestEngine:
             "indicator_columns": export_ind_cols,
             "has_ohlcv_export": True,
             **metrics,
+            "long_trades": sum(1 for t in trades if str(t.get("side") or "LONG").upper() == "LONG"),
+            "short_trades": sum(1 for t in trades if str(t.get("side") or "").upper() == "SHORT"),
             "equity_curve": _downsample_curve(raw_curve),
             "per_symbol": per_symbol_rows,
             "trades": trades[-400:],
@@ -1809,6 +1972,9 @@ class PortfolioBacktestEngine:
                 "backtest_run_id": run_id,
                 "mode": "portfolio",
                 "allocation_mode": allocation_mode,
+                "capital_per_trade": round(float(capital_per_trade), 2),
+                "side": side,
+                "short_intraday_only": short_intraday_only,
                 "strategy_id": strategy_id,
                 "strategy_name": strategy_label,
                 "strategy_mode": strategy_mode,
@@ -1823,9 +1989,14 @@ class PortfolioBacktestEngine:
                 "stop_loss_pct": sl_pct,
                 "take_profit_pct": tp_pct,
                 "trailing_sl_pct": tsl_pct,
+                "trail_trigger_pct": trail_trigger_pct,
+                "trail_step_pct": trail_step_pct,
+                "intraday_square_off_time": intraday_square_off_time,
                 "charges_profile": charges_cfg.profile,
                 "segment": charges_cfg.segment,
-                "charges_overrides": charges_overrides,
+                "product": holding_type,
+                "evaluation_mode": "completed_bar",
+                "charges_overrides": charges_overrides or {},
             },
             "generated_at_ist": generated_at,
         }

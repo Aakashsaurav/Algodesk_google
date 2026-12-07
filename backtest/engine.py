@@ -23,7 +23,17 @@ import threading
 from datetime import date, datetime, timedelta
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
+from backtest.base import BacktestStrategy
 from backtest.registry import StrategyRegistry, strategy_registry
+from backtest.risk_rules import (
+    compute_step_trailing_stop,
+    format_step_stop_reason,
+    initial_stop_price,
+    is_at_or_after_squareoff,
+    is_intraday_timeframe,
+    parse_hhmm,
+    resolve_effective_entry_side,
+)
 from charges.calculator import (
     ChargeBreakdown,
     SEGMENT_LABELS,
@@ -420,6 +430,10 @@ class BacktestEngine:
         stop_loss_pct: float = 5.0,
         take_profit_pct: float = 12.0,
         trailing_sl_pct: float = 0.0,
+        trail_trigger_pct: float = 0.0,
+        trail_step_pct: float = 0.0,
+        intraday_square_off_time: Optional[str] = None,
+        short_intraday_only: bool = True,
         charges_profile: Optional[str] = "zerodha",
         segment: Optional[str] = None,
         charges_overrides: Optional[Dict[str, Any]] = None,
@@ -439,7 +453,7 @@ class BacktestEngine:
         clean_exch = (exchange or "NSE").strip().upper()
         tf = normalize_timeframe(timeframe)
         base_tf = resolve_base_timeframe(tf)
-        is_intraday_tf = tf not in {"1day", "1week", "1month"}
+        is_intraday_tf = is_intraday_timeframe(tf)
 
         strat_inst, strat_mode = self._resolve_strategy(strategy, rule_def=rule_def)
         if hasattr(strat_inst, "resolve_params_with_warnings"):
@@ -448,14 +462,26 @@ class BacktestEngine:
             resolved_params = strat_inst.resolve_params(params)
             param_warnings = []
 
-        eff_side = (side or (rule_def.get("side") if isinstance(rule_def, dict) else None) or "BUY").strip().upper()
-        is_short = eff_side in {"SELL", "SHORT"}
+        strat_defaults = strat_inst.default_strategy_config() if hasattr(strat_inst, "default_strategy_config") else {}
+        eff_side = (
+            side
+            or (rule_def.get("side") if isinstance(rule_def, dict) else None)
+            or strat_defaults.get("side")
+            or "BUY"
+        ).strip().upper()
+        if eff_side == "LONG":
+            eff_side = "BUY"
+        elif eff_side == "SHORT":
+            eff_side = "SELL"
+        has_custom_direction = type(strat_inst).signal_direction_at is not BacktestStrategy.signal_direction_at
         eff_segment, eff_holding = infer_segment_and_holding(
             tf,
             segment=segment,
             holding_type=holding_type,
         )
-        mis_eod_squareoff = is_intraday_tf and eff_holding == "MIS"
+        sq_hhmm = parse_hhmm(intraday_square_off_time) if is_intraday_tf else None
+        sq_reason = f"INTRADAY_{sq_hhmm[0]:02d}{sq_hhmm[1]:02d}_OPEN" if sq_hhmm else ""
+        mis_eod_squareoff = is_intraday_tf and (eff_holding == "MIS" or sq_hhmm is not None)
 
         cap = max(1000.0, float(initial_capital or 500000.0))
         eff_spread_bps = max(0.0, float(spread_bps or 0.0))
@@ -465,6 +491,9 @@ class BacktestEngine:
         sl_pct = max(0.0, float(stop_loss_pct or 0.0))
         tp_pct = max(0.0, float(take_profit_pct or 0.0))
         tsl_pct = max(0.0, float(trailing_sl_pct or 0.0))
+        eff_trail_trigger = max(0.0, float(trail_trigger_pct or 0.0))
+        eff_trail_step = max(0.0, float(trail_step_pct or 0.0))
+        use_step_trail = eff_trail_trigger > 0.0
 
         eff_profile = (charges_profile if charges_profile is not None else "zerodha")
         use_real_charges = True
@@ -528,13 +557,16 @@ class BacktestEngine:
 
         cash = cap
         shares = 0
+        pos_is_short = False
         entry_price = 0.0
         entry_date = ""
         entry_bar_idx = -1
         entry_cost = 0.0
         entry_leg_charges = None
         extreme_since_entry = 0.0  # highest for LONG, lowest for SHORT
-        pending_entry = False
+        active_stop_lvl: Optional[float] = None
+        trail_steps_armed: int = -1
+        pending_entry_side: Optional[str] = None
         pending_exit = False
         trades: List[Dict[str, Any]] = []
         raw_curve: List[Dict[str, Any]] = []
@@ -555,17 +587,19 @@ class BacktestEngine:
         def _mark_equity(close_px: float) -> float:
             if shares <= 0:
                 return cash
-            if is_short:
+            if pos_is_short:
                 return cash + (shares * entry_price) + ((entry_price - close_px) * shares)
             return cash + (shares * close_px)
 
-        def _open_trade(fill_px_raw: float, bar_ts: str, bar_i: int, bar_vol: int = 0) -> bool:
-            nonlocal cash, shares, entry_price, entry_date, entry_bar_idx, entry_cost, entry_leg_charges, extreme_since_entry
+        def _open_trade(fill_px_raw: float, bar_ts: str, bar_i: int, open_side: str, bar_vol: int = 0) -> bool:
+            nonlocal cash, shares, pos_is_short, entry_price, entry_date, entry_bar_idx, entry_cost
+            nonlocal entry_leg_charges, extreme_since_entry, active_stop_lvl, trail_steps_armed
             if fill_px_raw <= 0 or cash <= 0:
                 return False
+            short_trade = open_side == "SELL"
             # Apply half-spread adversely (higher buy fill for LONG, lower sell fill for SHORT)
-            fill_px = fill_px_raw * (1.0 - half_spread_rate) if is_short else fill_px_raw * (1.0 + half_spread_rate)
-            entry_side = "SELL" if is_short else "BUY"
+            fill_px = fill_px_raw * (1.0 - half_spread_rate) if short_trade else fill_px_raw * (1.0 + half_spread_rate)
+            entry_side = "SELL" if short_trade else "BUY"
             max_vol_qty = (
                 max(1, int(bar_vol * (vol_cap_pct / 100.0)))
                 if (vol_cap_pct > 0 and bar_vol > 0)
@@ -573,7 +607,6 @@ class BacktestEngine:
             )
             # Resolve F&O contract lot size & tick size if registered in local instrument master
             _lot_size = 1
-            _contract_expiry: Optional[str] = None
             try:
                 from core.instruments import instrument_index
 
@@ -584,12 +617,10 @@ class BacktestEngine:
                 )
                 if _c is not None:
                     _lot_size = _c.effective_lot_size
-                    _contract_expiry = _c.expiry
             except Exception:
                 pass
-            if _lot_size > 1:
-                if max_vol_qty > 0:
-                    max_vol_qty = (max_vol_qty // _lot_size) * _lot_size
+            if _lot_size > 1 and max_vol_qty > 0:
+                max_vol_qty = (max_vol_qty // _lot_size) * _lot_size
 
             if use_real_charges and charges_cfg is not None:
                 from charges.calculator import charges_engine
@@ -621,12 +652,15 @@ class BacktestEngine:
                 if qty < _lot_size or total_outlay > cash:
                     return False
                 shares = qty
+                pos_is_short = short_trade
                 entry_price = fill_px
                 entry_date = bar_ts
                 entry_bar_idx = bar_i
                 entry_cost = leg.total_charges
                 entry_leg_charges = leg
                 extreme_since_entry = fill_px
+                active_stop_lvl = initial_stop_price(fill_px, short_trade, sl_pct)
+                trail_steps_armed = -1
                 cash -= total_outlay
             else:
                 buy_eff = fill_px * (1.0 + cost_rate)
@@ -638,26 +672,30 @@ class BacktestEngine:
                 if qty < _lot_size:
                     return False
                 shares = qty
+                pos_is_short = short_trade
                 entry_price = fill_px
                 entry_date = bar_ts
                 entry_bar_idx = bar_i
                 gross = shares * fill_px
                 entry_cost = gross * cost_rate
                 extreme_since_entry = fill_px
+                active_stop_lvl = initial_stop_price(fill_px, short_trade, sl_pct)
+                trail_steps_armed = -1
                 cash -= gross + entry_cost
             bar_order_action[bar_i] = entry_side
             bar_order_price[bar_i] = round(fill_px, 4)
             return True
 
         def _close_trade(exit_px_raw: float, exit_date_str: str, exit_bar_i: int, reason: str) -> None:
-            nonlocal cash, shares, entry_price, entry_date, entry_bar_idx, entry_cost, entry_leg_charges, extreme_since_entry, gross_pnl_total
+            nonlocal cash, shares, pos_is_short, entry_price, entry_date, entry_bar_idx, entry_cost
+            nonlocal entry_leg_charges, extreme_since_entry, active_stop_lvl, trail_steps_armed, gross_pnl_total
             # Apply half-spread adversely on exit (higher buy-cover for SHORT, lower sell for LONG)
-            exit_px_eff = exit_px_raw * (1.0 + half_spread_rate) if is_short else exit_px_raw * (1.0 - half_spread_rate)
+            exit_px_eff = exit_px_raw * (1.0 + half_spread_rate) if pos_is_short else exit_px_raw * (1.0 - half_spread_rate)
             gross_trade_pnl = (
-                (entry_price - exit_px_eff) * shares if is_short else (exit_px_eff - entry_price) * shares
+                (entry_price - exit_px_eff) * shares if pos_is_short else (exit_px_eff - entry_price) * shares
             )
             gross_pnl_total += gross_trade_pnl
-            exit_side = "BUY" if is_short else "SELL"
+            exit_side = "BUY" if pos_is_short else "SELL"
             exit_px_raw = exit_px_eff
             if use_real_charges and charges_cfg is not None:
                 from charges.calculator import ChargeBreakdown, charges_engine
@@ -672,7 +710,7 @@ class BacktestEngine:
                 if total_charges_acc is not None:
                     total_charges_acc.add(trade_chg)
                 net_trade_pnl = gross_trade_pnl - trade_chg.total_charges
-                if is_short:
+                if pos_is_short:
                     proceeds = (shares * entry_price) + gross_trade_pnl - exit_leg.total_charges
                 else:
                     proceeds = (shares * exit_px_raw) - exit_leg.total_charges
@@ -681,7 +719,7 @@ class BacktestEngine:
                 trades.append(
                     {
                         "symbol": dl_meta["symbol"],
-                        "side": "SHORT" if is_short else "LONG",
+                        "side": "SHORT" if pos_is_short else "LONG",
                         "entry_date": entry_date,
                         "exit_date": exit_date_str,
                         "entry_bar_idx": entry_bar_idx,
@@ -704,7 +742,7 @@ class BacktestEngine:
                 trades.append(
                     {
                         "symbol": dl_meta["symbol"],
-                        "side": "SHORT" if is_short else "LONG",
+                        "side": "SHORT" if pos_is_short else "LONG",
                         "entry_date": entry_date,
                         "exit_date": exit_date_str,
                         "entry_bar_idx": entry_bar_idx,
@@ -723,12 +761,15 @@ class BacktestEngine:
             bar_order_price[exit_bar_i] = round(exit_px_raw, 4)
             bar_exit_reason[exit_bar_i] = reason
             shares = 0
+            pos_is_short = False
             entry_price = 0.0
             entry_date = ""
             entry_bar_idx = -1
             entry_cost = 0.0
             entry_leg_charges = None
             extreme_since_entry = 0.0
+            active_stop_lvl = None
+            trail_steps_armed = -1
 
         n_rows = len(rows)
         for i, bar in enumerate(rows):
@@ -742,6 +783,7 @@ class BacktestEngine:
             cur_day = str(bar.get("trade_date") or bar_ts)[:10]
             next_day = str(rows[i + 1].get("trade_date") or format_bar_timestamp(rows[i + 1], tf))[:10] if i + 1 < n_rows else ""
             is_session_last_bar = mis_eod_squareoff and (i == n_rows - 1 or next_day != cur_day)
+            at_or_after_sq = bool(sq_hhmm is not None and is_at_or_after_squareoff(bar, intraday_square_off_time, tf))
             in_window = within_time_window(bar, start_time, end_time, tf)
 
             # 1) Execute pending STRATEGY_EXIT from previous bar at THIS bar's open (strictly i > entry_bar_idx)
@@ -751,73 +793,156 @@ class BacktestEngine:
             else:
                 pending_exit = False
 
-            # 2) Execute pending ENTRY from previous bar at THIS bar's open (never on last bar or EOD MIS bar)
-            entered_this_bar = False
-            if shares == 0 and pending_entry and i < n_rows - 1 and in_window and not is_session_last_bar:
-                bar_vol = int(float(bar.get("volume") or 0))
-                entered_this_bar = _open_trade(bar_open, bar_ts, i, bar_vol=bar_vol)
-            pending_entry = False
+            # 1b) Intraday configured open-bar square-off (e.g. 15:10 IST open bar)
+            if shares > 0 and at_or_after_sq:
+                _close_trade(bar_open, bar_ts, i, sq_reason)
 
-            # 3) Intrabar SL / TSL / TP / MIS EOD square-off (INCLUDING the entry bar after open fill,
-            #    conservatively checking STOP_LOSS strictly before TAKE_PROFIT, with gap-through-stop fills).
-            #    Note: STRATEGY_EXIT remains strictly next-bar (step 1 & step 4).
+            # 2) Execute pending ENTRY from previous bar at THIS bar's open (never on last bar or EOD/square-off bar)
+            entered_this_bar = False
+            if (
+                shares == 0
+                and pending_entry_side is not None
+                and i < n_rows - 1
+                and in_window
+                and not is_session_last_bar
+                and not at_or_after_sq
+            ):
+                bar_vol = int(float(bar.get("volume") or 0))
+                entered_this_bar = _open_trade(bar_open, bar_ts, i, pending_entry_side, bar_vol=bar_vol)
+            pending_entry_side = None
+
+            # 3) Intrabar SL / Step-Trailing SL / TSL / TP / MIS EOD square-off
             if shares > 0:
                 exit_reason = ""
                 exit_px = bar_close
-                if not is_short:
-                    if not entered_this_bar and bar_high > extreme_since_entry:
-                        extreme_since_entry = bar_high
-                    stop_lvl = entry_price * (1.0 - sl_pct / 100.0)
-                    tsl_lvl = extreme_since_entry * (1.0 - tsl_pct / 100.0)
+                if not pos_is_short:
                     tp_lvl = entry_price * (1.0 + tp_pct / 100.0)
-                    if sl_pct > 0 and bar_low <= stop_lvl:
-                        exit_px = min(bar_open, stop_lvl) if (not entered_this_bar and bar_open < stop_lvl) else stop_lvl
-                        exit_reason = f"STOP_LOSS (-{sl_pct:.1f}%)"
-                    elif tsl_pct > 0 and (not entered_this_bar) and extreme_since_entry > entry_price and bar_low <= tsl_lvl:
-                        exit_px = min(bar_open, tsl_lvl) if bar_open < tsl_lvl else tsl_lvl
-                        exit_reason = f"TRAILING_SL (-{tsl_pct:.1f}%)"
-                    elif tp_pct > 0 and bar_high >= tp_lvl:
-                        exit_px = max(bar_open, tp_lvl) if (not entered_this_bar and bar_open > tp_lvl) else tp_lvl
-                        exit_reason = f"TAKE_PROFIT (+{tp_pct:.1f}%)"
-                    elif is_session_last_bar:
-                        exit_px = bar_close
-                        exit_reason = "MIS_EOD_SQUAREOFF"
-                    elif entered_this_bar and bar_high > extreme_since_entry:
-                        extreme_since_entry = bar_high
+                    if use_step_trail:
+                        cur_stop = active_stop_lvl
+                        if cur_stop is not None and bar_low <= cur_stop:
+                            exit_px = min(bar_open, cur_stop) if (not entered_this_bar and bar_open < cur_stop) else cur_stop
+                            exit_reason = format_step_stop_reason(trail_steps_armed, sl_pct, eff_trail_step)
+                        elif tp_pct > 0 and bar_high >= tp_lvl:
+                            exit_px = max(bar_open, tp_lvl) if (not entered_this_bar and bar_open > tp_lvl) else tp_lvl
+                            exit_reason = f"TAKE_PROFIT (+{tp_pct:.1f}%)"
+                        elif is_session_last_bar:
+                            exit_px = bar_close
+                            exit_reason = "MIS_EOD_SQUAREOFF"
+                        else:
+                            if bar_high > extreme_since_entry:
+                                extreme_since_entry = bar_high
+                            trail_st = compute_step_trailing_stop(
+                                entry_price=entry_price,
+                                is_short=False,
+                                extreme_price=extreme_since_entry,
+                                sl_pct=sl_pct,
+                                trail_trigger_pct=eff_trail_trigger,
+                                trail_step_pct=eff_trail_step,
+                                prev_active_stop=active_stop_lvl,
+                                prev_trail_steps=trail_steps_armed,
+                            )
+                            active_stop_lvl = trail_st.active_stop
+                            trail_steps_armed = trail_st.trail_steps
+                    else:
+                        if not entered_this_bar and bar_high > extreme_since_entry:
+                            extreme_since_entry = bar_high
+                        stop_lvl = entry_price * (1.0 - sl_pct / 100.0)
+                        tsl_lvl = extreme_since_entry * (1.0 - tsl_pct / 100.0)
+                        if sl_pct > 0 and bar_low <= stop_lvl:
+                            exit_px = min(bar_open, stop_lvl) if (not entered_this_bar and bar_open < stop_lvl) else stop_lvl
+                            exit_reason = f"STOP_LOSS (-{sl_pct:.1f}%)"
+                        elif tsl_pct > 0 and (not entered_this_bar) and extreme_since_entry > entry_price and bar_low <= tsl_lvl:
+                            exit_px = min(bar_open, tsl_lvl) if bar_open < tsl_lvl else tsl_lvl
+                            exit_reason = f"TRAILING_SL (-{tsl_pct:.1f}%)"
+                        elif tp_pct > 0 and bar_high >= tp_lvl:
+                            exit_px = max(bar_open, tp_lvl) if (not entered_this_bar and bar_open > tp_lvl) else tp_lvl
+                            exit_reason = f"TAKE_PROFIT (+{tp_pct:.1f}%)"
+                        elif is_session_last_bar:
+                            exit_px = bar_close
+                            exit_reason = "MIS_EOD_SQUAREOFF"
+                        elif entered_this_bar and bar_high > extreme_since_entry:
+                            extreme_since_entry = bar_high
                 else:
-                    if not entered_this_bar and bar_low < extreme_since_entry:
-                        extreme_since_entry = bar_low
-                    stop_lvl = entry_price * (1.0 + sl_pct / 100.0)
-                    tsl_lvl = extreme_since_entry * (1.0 + tsl_pct / 100.0)
                     tp_lvl = entry_price * (1.0 - tp_pct / 100.0)
-                    if sl_pct > 0 and bar_high >= stop_lvl:
-                        exit_px = max(bar_open, stop_lvl) if (not entered_this_bar and bar_open > stop_lvl) else stop_lvl
-                        exit_reason = f"STOP_LOSS (-{sl_pct:.1f}%)"
-                    elif tsl_pct > 0 and (not entered_this_bar) and extreme_since_entry < entry_price and bar_high >= tsl_lvl:
-                        exit_px = max(bar_open, tsl_lvl) if bar_open > tsl_lvl else tsl_lvl
-                        exit_reason = f"TRAILING_SL (-{tsl_pct:.1f}%)"
-                    elif tp_pct > 0 and bar_low <= tp_lvl:
-                        exit_px = min(bar_open, tp_lvl) if (not entered_this_bar and bar_open < tp_lvl) else tp_lvl
-                        exit_reason = f"TAKE_PROFIT (+{tp_pct:.1f}%)"
-                    elif is_session_last_bar:
-                        exit_px = bar_close
-                        exit_reason = "MIS_EOD_SQUAREOFF"
-                    elif entered_this_bar and bar_low < extreme_since_entry:
-                        extreme_since_entry = bar_low
+                    if use_step_trail:
+                        cur_stop = active_stop_lvl
+                        if cur_stop is not None and bar_high >= cur_stop:
+                            exit_px = max(bar_open, cur_stop) if (not entered_this_bar and bar_open > cur_stop) else cur_stop
+                            exit_reason = format_step_stop_reason(trail_steps_armed, sl_pct, eff_trail_step)
+                        elif tp_pct > 0 and bar_low <= tp_lvl:
+                            exit_px = min(bar_open, tp_lvl) if (not entered_this_bar and bar_open < tp_lvl) else tp_lvl
+                            exit_reason = f"TAKE_PROFIT (+{tp_pct:.1f}%)"
+                        elif is_session_last_bar:
+                            exit_px = bar_close
+                            exit_reason = "MIS_EOD_SQUAREOFF"
+                        else:
+                            if bar_low < extreme_since_entry:
+                                extreme_since_entry = bar_low
+                            trail_st = compute_step_trailing_stop(
+                                entry_price=entry_price,
+                                is_short=True,
+                                extreme_price=extreme_since_entry,
+                                sl_pct=sl_pct,
+                                trail_trigger_pct=eff_trail_trigger,
+                                trail_step_pct=eff_trail_step,
+                                prev_active_stop=active_stop_lvl,
+                                prev_trail_steps=trail_steps_armed,
+                            )
+                            active_stop_lvl = trail_st.active_stop
+                            trail_steps_armed = trail_st.trail_steps
+                    else:
+                        if not entered_this_bar and bar_low < extreme_since_entry:
+                            extreme_since_entry = bar_low
+                        stop_lvl = entry_price * (1.0 + sl_pct / 100.0)
+                        tsl_lvl = extreme_since_entry * (1.0 + tsl_pct / 100.0)
+                        if sl_pct > 0 and bar_high >= stop_lvl:
+                            exit_px = max(bar_open, stop_lvl) if (not entered_this_bar and bar_open > stop_lvl) else stop_lvl
+                            exit_reason = f"STOP_LOSS (-{sl_pct:.1f}%)"
+                        elif tsl_pct > 0 and (not entered_this_bar) and extreme_since_entry < entry_price and bar_high >= tsl_lvl:
+                            exit_px = max(bar_open, tsl_lvl) if bar_open > tsl_lvl else tsl_lvl
+                            exit_reason = f"TRAILING_SL (-{tsl_pct:.1f}%)"
+                        elif tp_pct > 0 and bar_low <= tp_lvl:
+                            exit_px = min(bar_open, tp_lvl) if (not entered_this_bar and bar_open < tp_lvl) else tp_lvl
+                            exit_reason = f"TAKE_PROFIT (+{tp_pct:.1f}%)"
+                        elif is_session_last_bar:
+                            exit_px = bar_close
+                            exit_reason = "MIS_EOD_SQUAREOFF"
+                        elif entered_this_bar and bar_low < extreme_since_entry:
+                            extreme_since_entry = bar_low
 
                 if exit_reason:
                     _close_trade(exit_px, bar_ts, i, exit_reason)
 
             # 4) Evaluate strategy signals at bar `i` close -> schedule for NEXT bar `i + 1` open!
-            enter_sig, exit_sig = strat_inst.signal_at(i, bar)
-            bar_entry_sigs[i] = 1 if enter_sig else 0
+            if has_custom_direction:
+                raw_dir, exit_sig = strat_inst.signal_direction_at(i, bar)
+                eff_entry_dir = resolve_effective_entry_side(
+                    raw_dir,
+                    eff_side,
+                    tf,
+                    short_intraday_only=short_intraday_only,
+                )
+            else:
+                enter_flag, exit_sig = strat_inst.signal_at(i, bar)
+                if enter_flag:
+                    eff_entry_dir = "SELL" if eff_side == "SELL" else "BUY"
+                else:
+                    eff_entry_dir = None
+
+            bar_entry_sigs[i] = 1 if eff_entry_dir is not None else 0
             bar_exit_sigs[i] = 1 if exit_sig else 0
 
             if i < n_rows - 1:
                 if shares > 0 and exit_sig:
                     pending_exit = True
-                elif shares == 0 and enter_sig and in_window and not is_session_last_bar:
-                    pending_entry = True
+                elif (
+                    shares == 0
+                    and eff_entry_dir is not None
+                    and in_window
+                    and not is_session_last_bar
+                    and not at_or_after_sq
+                ):
+                    pending_entry_side = eff_entry_dir
 
             equity = _mark_equity(bar_close)
             if equity > peak_equity:
@@ -927,7 +1052,7 @@ class BacktestEngine:
             "strategy": strat_inst.id,
             "strategy_label": strat_inst.name,
             "strategy_mode": strat_mode,
-            "side": "SHORT" if is_short else "LONG",
+            "side": "BOTH" if eff_side == "BOTH" else ("SHORT" if eff_side == "SELL" else "LONG"),
             "holding_type": eff_holding,
             "params": resolved_params,
             "timeframe": tf,

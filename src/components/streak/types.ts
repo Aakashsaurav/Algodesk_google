@@ -74,11 +74,14 @@ export interface VisualRuleDef {
   default_symbols?: string[];
   timeframe?: string;
   chart_type?: 'candlestick' | 'heikin_ashi';
-  side?: 'BUY' | 'SELL';
+  side?: 'BUY' | 'SELL' | 'BOTH';
   segment?: string;
   stop_loss_pct?: number;
   take_profit_pct?: number;
   trailing_sl_pct?: number;
+  trail_trigger_pct?: number;
+  trail_step_pct?: number;
+  intraday_square_off_time?: string | null;
   exit_unit?: 'pct' | 'points' | 'pnl';
   entry: VisualConditionGroup;
   exit?: VisualConditionGroup;
@@ -162,6 +165,7 @@ export interface StrategySpecMeta {
   description: string;
   source_file?: string;
   params: ParamSpecMeta[];
+  default_config?: Record<string, unknown>;
   contract_status?: PluginContractStatus;
 }
 
@@ -296,6 +300,7 @@ export interface DeploySpec {
   backtest_run_id?: string;
   mode?: string;
   allocation_mode?: string;
+  capital_per_trade?: number | null;
   strategy_id: string;
   strategy_name?: string;
   strategy_mode: 'visual' | 'python';
@@ -304,12 +309,17 @@ export interface DeploySpec {
   symbols: string[];
   exchange: string;
   timeframe: string;
+  side?: 'BUY' | 'SELL' | 'BOTH';
+  short_intraday_only?: boolean;
   initial_capital: number;
   max_open_positions?: number;
   risk_per_trade_pct?: number;
   stop_loss_pct: number;
   take_profit_pct: number;
   trailing_sl_pct: number;
+  trail_trigger_pct?: number;
+  trail_step_pct?: number;
+  intraday_square_off_time?: string | null;
   charges_profile: string;
   segment: string;
   product?: string;
@@ -398,7 +408,14 @@ export interface BackendMonthlyReturn {
 
 export interface BacktestFullResult extends BacktestRunSummary {
   ok: boolean;
-  side?: 'LONG' | 'SHORT';
+  side?: 'LONG' | 'SHORT' | 'BOTH';
+  short_intraday_only?: boolean;
+  capital_per_trade?: number | null;
+  trail_trigger_pct?: number;
+  trail_step_pct?: number;
+  intraday_square_off_time?: string | null;
+  long_trades?: number;
+  short_trades?: number;
   holding_type?: string;
   start_time?: string | null;
   end_time?: string | null;
@@ -522,12 +539,19 @@ export interface DeploymentRecord {
   symbols: string[];
   exchange: string;
   timeframe: string;
+  side?: string;
+  short_intraday_only?: boolean;
   allocation_mode: string;
+  capital_per_trade?: number | null;
+  max_open_positions?: number;
   charges_profile: string;
   segment: string;
   stop_loss_pct: number;
   take_profit_pct: number;
   trailing_sl_pct: number;
+  trail_trigger_pct?: number;
+  trail_step_pct?: number;
+  intraday_square_off_time?: string | null;
   initial_capital: number;
   cash: number;
   equity: number;
@@ -546,6 +570,9 @@ export interface DeploymentRecord {
     highest_price: number;
     entry_charges: number;
     entry_at_ist: string;
+    active_stop?: number | null;
+    trail_steps?: number;
+    trail_armed?: boolean;
   }>;
   trades_count: number;
   trades: Array<{

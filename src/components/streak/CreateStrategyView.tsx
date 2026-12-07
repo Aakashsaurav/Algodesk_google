@@ -60,11 +60,15 @@ const DEFAULT_EXIT: VisualConditionGroup = {
 
 const TIMEFRAME_OPTIONS = [
   { id: '1minute', label: '1 Minute' },
+  { id: '3minute', label: '3 Minutes' },
   { id: '5minute', label: '5 Minutes' },
   { id: '15minute', label: '15 Minutes' },
-  { id: '60minute', label: '1 Hour' },
+  { id: '30minute', label: '30 Minutes' },
+  { id: '1hour', label: '1 Hour' },
   { id: '1day', label: '1 Day' },
 ];
+
+const NON_INTRADAY_TFS = new Set(['1day', '1week', '1month']);
 
 export function CreateStrategyView({
   meta,
@@ -77,7 +81,8 @@ export function CreateStrategyView({
   const [ruleId, setRuleId] = useState<string | undefined>(undefined);
   const [name, setName] = useState('Untitled Strategy');
   const [description, setDescription] = useState('');
-  const [side, setSide] = useState<'BUY' | 'SELL'>('BUY');
+  const [side, setSide] = useState<'BUY' | 'SELL' | 'BOTH'>('BUY');
+  const [shortIntradayOnly, setShortIntradayOnly] = useState(true);
   const [mode, setMode] = useState<BuilderEngineMode>('basic');
 
   // Instruments
@@ -99,17 +104,22 @@ export function CreateStrategyView({
   const [selectedPythonId, setSelectedPythonId] = useState(meta.strategy_specs?.[0]?.id || 'ema_crossover');
   const [pythonParams, setPythonParams] = useState<Record<string, unknown>>({});
 
-  // Exit risk parameters (Streak Exit card)
+  // Exit risk parameters (Streak Exit card + Step-Trailing SL + Intraday Square-Off)
   const [stopLoss, setStopLoss] = useState(2.0);
   const [takeProfit, setTakeProfit] = useState(4.0);
   const [trailingSl, setTrailingSl] = useState(0);
+  const [trailTriggerPct, setTrailTriggerPct] = useState(0);
+  const [trailStepPct, setTrailStepPct] = useState(0);
+  const [intradaySquareOffTime, setIntradaySquareOffTime] = useState('');
   const [exitUnit, setExitUnit] = useState<'pct' | 'points' | 'pnl'>('pct');
 
   // Backtest & Real Charges settings (also edited in Step 2: Execute Backtest modal)
   const [showAdvancedBt, setShowAdvancedBt] = useState(false);
   const [btMode, setBtMode] = useState<'portfolio' | 'individual'>('portfolio');
   const [allocationMode, setAllocationMode] = useState('shared_pool');
-  const [initialCapital, setInitialCapital] = useState(100000);
+  const [initialCapital, setInitialCapital] = useState(500000);
+  const [capitalPerTrade, setCapitalPerTrade] = useState(100000);
+  const [maxOpenPositions, setMaxOpenPositions] = useState(5);
   const [chargesProfile, setChargesProfile] = useState('zerodha');
   const [segment, setSegment] = useState('equity_delivery');
   const [holdingType, setHoldingType] = useState<'MIS' | 'CNC'>('CNC');
@@ -189,14 +199,35 @@ export function CreateStrategyView({
     }
   }, [draft]);
 
-  // Populate default params when Python strategy changes
+  // Populate default params & strategy default_config when Python strategy changes
   useEffect(() => {
     const spec = (meta.strategy_specs || []).find((s) => s.id === selectedPythonId);
-    if (!spec?.params) return;
-    const defaults: Record<string, unknown> = {};
-    for (const p of spec.params) defaults[p.name] = p.default;
-    setPythonParams(defaults);
-  }, [selectedPythonId, meta.strategy_specs]);
+    if (!spec) return;
+    if (spec.params) {
+      const defaults: Record<string, unknown> = {};
+      for (const p of spec.params) defaults[p.name] = p.default;
+      setPythonParams(defaults);
+    }
+    if (mode === 'python' && spec.default_config && Object.keys(spec.default_config).length > 0) {
+      const cfg = spec.default_config;
+      if (typeof cfg.timeframe === 'string' && cfg.timeframe) setTimeframe(cfg.timeframe);
+      if (cfg.side === 'BUY' || cfg.side === 'SELL' || cfg.side === 'BOTH') setSide(cfg.side);
+      if (cfg.short_intraday_only !== undefined) setShortIntradayOnly(Boolean(cfg.short_intraday_only));
+      if (typeof cfg.stop_loss_pct === 'number') setStopLoss(cfg.stop_loss_pct);
+      if (typeof cfg.take_profit_pct === 'number') setTakeProfit(cfg.take_profit_pct);
+      if (typeof cfg.trailing_sl_pct === 'number') setTrailingSl(cfg.trailing_sl_pct);
+      if (typeof cfg.trail_trigger_pct === 'number') setTrailTriggerPct(cfg.trail_trigger_pct);
+      if (typeof cfg.trail_step_pct === 'number') setTrailStepPct(cfg.trail_step_pct);
+      if (typeof cfg.intraday_square_off_time === 'string') setIntradaySquareOffTime(cfg.intraday_square_off_time);
+      if (typeof cfg.allocation_mode === 'string' && cfg.allocation_mode) setAllocationMode(cfg.allocation_mode);
+      if (typeof cfg.capital_per_trade === 'number' && cfg.capital_per_trade > 0) setCapitalPerTrade(cfg.capital_per_trade);
+      if (typeof cfg.max_open_positions === 'number' && cfg.max_open_positions > 0) setMaxOpenPositions(cfg.max_open_positions);
+      if (typeof cfg.initial_capital === 'number' && cfg.initial_capital > 0) setInitialCapital(cfg.initial_capital);
+      if (typeof cfg.segment === 'string' && cfg.segment) setSegment(cfg.segment);
+      if (cfg.holding_type === 'MIS' || cfg.holding_type === 'CNC') setHoldingType(cfg.holding_type);
+      if (!name || name === 'Untitled Strategy') setName(spec.name);
+    }
+  }, [selectedPythonId, mode, meta.strategy_specs]);
 
   const addSymbolFromInput = () => {
     const added = instrumentInput
@@ -246,6 +277,9 @@ export function CreateStrategyView({
     stop_loss_pct: stopLoss,
     take_profit_pct: takeProfit,
     trailing_sl_pct: trailingSl,
+    trail_trigger_pct: trailTriggerPct,
+    trail_step_pct: trailStepPct,
+    intraday_square_off_time: intradaySquareOffTime.trim() || null,
     exit_unit: exitUnit,
     entry: entryGroup,
     exit: useExitConditions ? exitGroup : undefined,
@@ -378,6 +412,8 @@ export function CreateStrategyView({
       const payload: Record<string, unknown> = {
         mode: btMode,
         allocation_mode: allocationMode,
+        capital_per_trade: allocationMode === 'fixed_capital' ? capitalPerTrade : undefined,
+        max_open_positions: maxOpenPositions,
         strategy_mode: mode === 'python' ? 'python' : 'visual',
         strategy: mode === 'python' ? selectedPythonId : effRuleId ? `visual:${effRuleId}` : 'visual:inline',
         rule_def: mode !== 'python' ? { ...buildRuleDef(), segment: effSegment } : undefined,
@@ -393,10 +429,14 @@ export function CreateStrategyView({
         holding_type: holdingType,
         strategy_cycle: strategyCycle ? Number(strategyCycle) : undefined,
         side,
+        short_intraday_only: shortIntradayOnly,
         initial_capital: initialCapital,
         stop_loss_pct: stopLoss,
         take_profit_pct: takeProfit,
-        trailing_sl_pct: trailingSl,
+        trailing_sl_pct: trailTriggerPct > 0 ? 0 : trailingSl,
+        trail_trigger_pct: trailTriggerPct,
+        trail_step_pct: trailStepPct,
+        intraday_square_off_time: intradaySquareOffTime.trim() || undefined,
         charges_profile: chargesProfile,
         segment: effSegment,
       };
@@ -511,7 +551,7 @@ export function CreateStrategyView({
           {/* ENTRY CARD */}
           <div className="overflow-hidden rounded-xl border border-slate-800 bg-[#111827]">
             <div className="flex items-center justify-between border-b border-slate-800 px-5 py-3">
-              <div className="flex items-center gap-3">
+              <div className="flex flex-wrap items-center gap-3">
                 <h3 className="text-sm font-semibold text-slate-100">Entry</h3>
                 <div className="inline-flex rounded-md border border-slate-800 bg-[#0b1120] p-0.5">
                   <button
@@ -532,7 +572,23 @@ export function CreateStrategyView({
                   >
                     Sell
                   </button>
+                  <button
+                    type="button"
+                    onClick={() => setSide('BOTH')}
+                    className={`min-h-[26px] rounded px-3 text-xs font-semibold ${
+                      side === 'BOTH' ? 'bg-emerald-500 text-slate-950' : 'text-slate-400 hover:text-slate-100'
+                    }`}
+                  >
+                    Both
+                  </button>
                 </div>
+                {side === 'BOTH' && (
+                  <span className="font-mono text-[11px] text-slate-400">
+                    {NON_INTRADAY_TFS.has(timeframe) && shortIntradayOnly
+                      ? 'Long only on Daily+ TF'
+                      : 'Long all TF · Short intraday (<1D)'}
+                  </span>
+                )}
               </div>
               <span className="font-mono text-[11px] text-slate-500">
                 {symbols.length} instruments
@@ -702,7 +758,7 @@ export function CreateStrategyView({
                   </label>
                   <input
                     type="number"
-                    step="0.25"
+                    step="0.1"
                     min={0}
                     value={stopLoss}
                     onChange={(e) => setStopLoss(Math.max(0, Number(e.target.value)))}
@@ -724,20 +780,75 @@ export function CreateStrategyView({
                 </div>
                 <div>
                   <label className="mb-1.5 block text-xs font-medium text-slate-300">
-                    Trailing SL ({exitUnit === 'pct' ? '%' : exitUnit})
+                    Peak Trailing SL (%)
                   </label>
                   <input
                     type="number"
-                    step="0.25"
+                    step="0.1"
                     min={0}
-                    value={trailingSl}
+                    disabled={trailTriggerPct > 0}
+                    value={trailTriggerPct > 0 ? 0 : trailingSl}
                     onChange={(e) => setTrailingSl(Math.max(0, Number(e.target.value)))}
-                    className="min-h-[38px] w-full rounded-lg border border-slate-700 bg-[#0b1120] px-3 font-mono text-sm text-amber-300 tabular-nums focus:border-sky-400 focus:outline-none"
+                    className="min-h-[38px] w-full rounded-lg border border-slate-700 bg-[#0b1120] px-3 font-mono text-sm text-amber-300 tabular-nums focus:border-sky-400 focus:outline-none disabled:opacity-40"
                   />
                 </div>
               </div>
-              <p className="text-[11px] text-slate-500">
-                Leave any field at <span className="font-mono text-slate-400">0</span> to disable it and exit only on your indicator Exit Conditions.
+
+              {/* Breakeven + Step-Trailing SL & Intraday Square-Off */}
+              <div className="grid grid-cols-1 gap-3 border-t border-slate-800/80 pt-3 sm:grid-cols-3">
+                <div>
+                  <label className="mb-1.5 block text-xs font-medium text-slate-300">
+                    Breakeven Trigger (%)
+                  </label>
+                  <input
+                    type="number"
+                    step="0.1"
+                    min={0}
+                    value={trailTriggerPct}
+                    onChange={(e) => {
+                      const val = Math.max(0, Number(e.target.value));
+                      setTrailTriggerPct(val);
+                      if (val > 0) setTrailingSl(0);
+                    }}
+                    className="min-h-[38px] w-full rounded-lg border border-slate-700 bg-[#0b1120] px-3 font-mono text-sm text-amber-300 tabular-nums focus:border-sky-400 focus:outline-none"
+                  />
+                </div>
+                <div>
+                  <label className="mb-1.5 block text-xs font-medium text-slate-300">
+                    Trail Step Size (%)
+                  </label>
+                  <input
+                    type="number"
+                    step="0.05"
+                    min={0}
+                    value={trailStepPct}
+                    onChange={(e) => setTrailStepPct(Math.max(0, Number(e.target.value)))}
+                    className="min-h-[38px] w-full rounded-lg border border-slate-700 bg-[#0b1120] px-3 font-mono text-sm text-amber-300 tabular-nums focus:border-sky-400 focus:outline-none"
+                  />
+                </div>
+                <div>
+                  <label className="mb-1.5 block text-xs font-medium text-slate-300">
+                    Intraday Sq-Off (IST Open)
+                  </label>
+                  <input
+                    type="text"
+                    placeholder="15:10"
+                    value={intradaySquareOffTime}
+                    onChange={(e) => setIntradaySquareOffTime(e.target.value)}
+                    className="min-h-[38px] w-full rounded-lg border border-slate-700 bg-[#0b1120] px-3 font-mono text-sm text-sky-300 tabular-nums focus:border-sky-400 focus:outline-none"
+                  />
+                </div>
+              </div>
+
+              <p className="font-mono text-[11px] text-slate-400">
+                {trailTriggerPct > 0
+                  ? `SL -${stopLoss}% · At +${trailTriggerPct}% move SL to Entry (0.0%) · Step-trail every +${trailStepPct || 0.1}% · TP +${takeProfit}%`
+                  : `Leave any field at 0 to disable it and exit only on indicator Exit Conditions.`}
+                {intradaySquareOffTime.trim()
+                  ? NON_INTRADAY_TFS.has(timeframe)
+                    ? ' · Daily+ TF holds across sessions (square-off disabled)'
+                    : ` · Intraday auto-exit at ${intradaySquareOffTime.trim()} IST open bar`
+                  : ''}
               </p>
 
               {mode !== 'python' && (
@@ -813,6 +924,7 @@ export function CreateStrategyView({
                     className="min-h-[36px] w-full rounded-lg border border-slate-700 bg-[#0b1120] px-2.5 text-slate-100"
                   >
                     {(meta.allocation_modes || [
+                      { id: 'fixed_capital', label: 'Fixed Capital / Trade (Max Positions Cap)' },
                       { id: 'shared_pool', label: 'Shared Capital Pool' },
                       { id: 'equal_split', label: 'Equal Split Per Symbol' },
                       { id: 'risk_based', label: 'Risk-Based Sizing' },
@@ -831,6 +943,30 @@ export function CreateStrategyView({
                     step={25000}
                     value={initialCapital}
                     onChange={(e) => setInitialCapital(Math.max(10000, Number(e.target.value)))}
+                    className="min-h-[36px] w-full rounded-lg border border-slate-700 bg-[#0b1120] px-2.5 font-mono text-slate-100"
+                  />
+                </div>
+                {allocationMode === 'fixed_capital' && (
+                  <div>
+                    <label className="mb-1 block text-slate-400">Capital / Trade (₹)</label>
+                    <input
+                      type="number"
+                      min={5000}
+                      step={10000}
+                      value={capitalPerTrade}
+                      onChange={(e) => setCapitalPerTrade(Math.max(5000, Number(e.target.value)))}
+                      className="min-h-[36px] w-full rounded-lg border border-slate-700 bg-[#0b1120] px-2.5 font-mono text-slate-100"
+                    />
+                  </div>
+                )}
+                <div>
+                  <label className="mb-1 block text-slate-400">Max Concurrent Positions</label>
+                  <input
+                    type="number"
+                    min={1}
+                    max={50}
+                    value={maxOpenPositions}
+                    onChange={(e) => setMaxOpenPositions(Math.max(1, Math.min(50, Number(e.target.value) || 1)))}
                     className="min-h-[36px] w-full rounded-lg border border-slate-700 bg-[#0b1120] px-2.5 font-mono text-slate-100"
                   />
                 </div>
@@ -1266,6 +1402,7 @@ export function CreateStrategyView({
                       className="min-h-[34px] w-full rounded-lg border border-slate-700 bg-[#0b1120] px-2.5 text-slate-100"
                     >
                       {(meta.allocation_modes || [
+                        { id: 'fixed_capital', label: 'Fixed Capital / Trade (Max Positions Cap)' },
                         { id: 'shared_pool', label: 'Shared Capital Pool' },
                         { id: 'equal_split', label: 'Equal Split Per Symbol' },
                         { id: 'risk_based', label: 'Risk-Based Sizing' },
@@ -1287,6 +1424,30 @@ export function CreateStrategyView({
                       <option value="upstox">Upstox (Real Indian Charges)</option>
                       <option value="zero">Zero Charges (Gross Only)</option>
                     </select>
+                  </div>
+                  {allocationMode === 'fixed_capital' && (
+                    <div>
+                      <label className="mb-1 block text-[11px] text-slate-400">Capital / Trade (₹)</label>
+                      <input
+                        type="number"
+                        min={5000}
+                        step={10000}
+                        value={capitalPerTrade}
+                        onChange={(e) => setCapitalPerTrade(Math.max(5000, Number(e.target.value) || 5000))}
+                        className="min-h-[34px] w-full rounded-lg border border-slate-700 bg-[#0b1120] px-2.5 font-mono text-slate-100 tabular-nums"
+                      />
+                    </div>
+                  )}
+                  <div>
+                    <label className="mb-1 block text-[11px] text-slate-400">Max Concurrent Positions</label>
+                    <input
+                      type="number"
+                      min={1}
+                      max={50}
+                      value={maxOpenPositions}
+                      onChange={(e) => setMaxOpenPositions(Math.max(1, Math.min(50, Number(e.target.value) || 1)))}
+                      className="min-h-[34px] w-full rounded-lg border border-slate-700 bg-[#0b1120] px-2.5 font-mono text-slate-100 tabular-nums"
+                    />
                   </div>
                 </div>
               </div>

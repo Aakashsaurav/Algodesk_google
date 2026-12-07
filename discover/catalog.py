@@ -15,6 +15,28 @@ from typing import Any, Dict, List, Optional
 
 _DISCOVER_ITEMS: List[Dict[str, Any]] = [
     {
+        "id": "disc_py_range_breakout_volume_surge",
+        "category": "strategy",
+        "mode": "python",
+        "name": "Range Breakout (Volume Surge)",
+        "tagline": "Volume > 3x SMA(15) breakout above 15-bar High or below 15-bar Low. 0.5% SL, 5% TP, +0.3% breakeven + 0.1% step-trail, 15:10 intraday open square-off.",
+        "timeframe": "5minute",
+        "segment": "equity_intraday",
+        "tags": ["Volume Breakout", "Step-Trail SL", "Intraday & Swing"],
+        "target_id": "range_breakout_volume_surge",
+        "default_symbols": ["RELIANCE", "TCS", "HDFCBANK", "INFY", "ICICIBANK", "SBIN", "LT", "BHARTIARTL"],
+        "stop_loss_pct": 0.5,
+        "take_profit_pct": 5.0,
+        "trail_trigger_pct": 0.3,
+        "trail_step_pct": 0.1,
+        "intraday_square_off_time": "15:10",
+        "allocation_mode": "fixed_capital",
+        "capital_per_trade": 100000.0,
+        "max_open_positions": 5,
+        "side": "BOTH",
+        "short_intraday_only": True,
+    },
+    {
         "id": "disc_ema_rsi_momentum",
         "category": "strategy",
         "mode": "visual",

@@ -50,13 +50,21 @@ class BacktestStrategy(ABC):
         """Minimum number of bars required before signals can be generated."""
         return 0
 
+    def default_strategy_config(self) -> Dict[str, Any]:
+        """Optional strategy-specific default execution/risk configuration for UI presets."""
+        return {}
+
     def metadata(self) -> Dict[str, Any]:
-        return {
+        meta: Dict[str, Any] = {
             "id": self.id,
             "name": self.name,
             "description": self.description,
             "params": [p.to_dict() for p in self.params],
         }
+        defaults = self.default_strategy_config()
+        if defaults:
+            meta["default_config"] = defaults
+        return meta
 
     @abstractmethod
     def prepare(
@@ -70,6 +78,15 @@ class BacktestStrategy(ABC):
     @abstractmethod
     def signal_at(self, index: int, bar: Dict[str, Any]) -> Tuple[bool, bool]:
         """Return `(enter_long, exit_long)` booleans at bar `index`."""
+
+    def signal_direction_at(self, index: int, bar: Dict[str, Any]) -> Tuple[Optional[str], bool]:
+        """
+        Return `(entry_direction, exit_signal)` at bar `index`, where
+        `entry_direction` is `"BUY"`, `"SELL"`, or `None`.
+        Default delegates to `signal_at` for backwards compatibility.
+        """
+        enter, exit_sig = self.signal_at(index, bar)
+        return ("BUY" if enter else None, bool(exit_sig))
 
     def get_indicator_series(self) -> Dict[str, List[Optional[float]]]:
         """Optional map of indicator name -> per-bar series used by the strategy."""

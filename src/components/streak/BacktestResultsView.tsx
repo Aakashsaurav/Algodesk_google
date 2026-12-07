@@ -196,12 +196,23 @@ export function BacktestResultsView({
   // Deploy modal state
   const [deployOpen, setDeployOpen] = useState(false);
   const [deployExecMode, setDeployExecMode] = useState<'live_alert' | 'paper' | 'live_auto'>('paper');
-  const [deployEvalMode, setDeployEvalMode] = useState<'completed_bar' | 'intrabar'>('completed_bar');
+  const [deployEvalMode, setDeployEvalMode] = useState<'completed_bar' | 'intrabar'>(
+    result.deploy_spec?.evaluation_mode || 'completed_bar'
+  );
   const [deployExchange, setDeployExchange] = useState<string>(result.deploy_spec?.exchange || 'NSE');
   const [deployProduct, setDeployProduct] = useState<string>(
     result.deploy_spec?.product || (result.holding_type === 'CNC' ? 'CNC' : 'MIS')
   );
-  const [deployName, setDeployName] = useState(`${result.strategy_label} — Live`);
+  const [deployCapital, setDeployCapital] = useState<number>(
+    result.deploy_spec?.initial_capital || result.initial_capital || 500000
+  );
+  const [deployCapPerTrade, setDeployCapPerTrade] = useState<number>(
+    result.deploy_spec?.capital_per_trade || result.capital_per_trade || 100000
+  );
+  const [deployMaxPositions, setDeployMaxPositions] = useState<number>(
+    result.deploy_spec?.max_open_positions || 5
+  );
+  const [deployName, setDeployName] = useState(`${result.strategy_label} — Paper`);
   const [deployBusy, setDeployBusy] = useState(false);
   const [deployMsg, setDeployMsg] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
   const [securityStatus, setSecurityStatus] = useState<SecurityStatus | null>(null);
@@ -210,10 +221,13 @@ export function BacktestResultsView({
 
   useEffect(() => {
     if (!deployOpen) return;
+    setDeployCapital(result.deploy_spec?.initial_capital || result.initial_capital || 500000);
+    setDeployCapPerTrade(result.deploy_spec?.capital_per_trade || result.capital_per_trade || 100000);
+    setDeployMaxPositions(result.deploy_spec?.max_open_positions || 5);
     void fetchSecurityStatus().then((st) => {
       if (st) setSecurityStatus(st);
     });
-  }, [deployOpen]);
+  }, [deployOpen, result]);
 
   const combinedTradeFallback = useMemo(
     () => computeTradeAnalytics(result.trades || [], includeCharges),
@@ -312,6 +326,7 @@ export function BacktestResultsView({
     if (!activeTrades.length) return;
     const headers = [
       'Symbol',
+      'Side',
       'Entry Date',
       'Exit Date',
       'Qty',
@@ -328,6 +343,7 @@ export function BacktestResultsView({
       lines.push(
         [
           t.symbol || chartSymbol,
+          t.side || 'LONG',
           t.entry_date,
           t.exit_date,
           t.qty,
@@ -354,16 +370,20 @@ export function BacktestResultsView({
     setDeployBusy(true);
     setDeployMsg(null);
     try {
+      const allocMode = result.deploy_spec?.allocation_mode || result.allocation_mode || 'shared_pool';
       const res = await apiFetch('/api/streak/deployments/start', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           ...(result.deploy_spec || {}),
-          name: deployName.trim() || `${result.strategy_label} Live`,
+          name: deployName.trim() || `${result.strategy_label} Paper`,
           exec_mode: deployExecMode,
           evaluation_mode: deployEvalMode,
           exchange: deployExchange,
           product: deployProduct,
+          initial_capital: deployCapital,
+          capital_per_trade: allocMode === 'fixed_capital' ? deployCapPerTrade : result.deploy_spec?.capital_per_trade,
+          max_open_positions: deployMaxPositions,
         }),
       });
       const body = await res.json().catch(() => ({}));
@@ -545,7 +565,7 @@ export function BacktestResultsView({
             className="inline-flex min-h-[36px] items-center gap-1.5 rounded-lg bg-sky-500 px-4 text-xs font-semibold text-slate-950 hover:bg-sky-400"
           >
             <Bell className="h-3.5 w-3.5" />
-            <span>Notification Based Trading</span>
+            <span>Deploy / Paper Trade</span>
           </button>
         </div>
       </div>
@@ -807,9 +827,21 @@ export function BacktestResultsView({
                 <span>
                   Profit Factor: <strong className="text-slate-200">{Number(result.profit_factor ?? 0).toFixed(2)}</strong>
                 </span>
+                {((result.long_trades ?? 0) > 0 || (result.short_trades ?? 0) > 0) && (
+                  <span>
+                    Long / Short:{' '}
+                    <strong className="text-emerald-400">{result.long_trades ?? 0}</strong>
+                    <span className="mx-1 text-slate-600">/</span>
+                    <strong className="text-red-400">{result.short_trades ?? 0}</strong>
+                  </span>
+                )}
               </div>
               <span className="text-[10px] text-slate-500">
-                Next-bar open fills · Entry-bar protective stops · Stop before target · No same-bar strategy exit
+                Next-bar open fills · Entry-bar protective stops · Stop before target
+                {(result.trail_trigger_pct ?? 0) > 0
+                  ? ` · BE +${result.trail_trigger_pct}% / Step ${result.trail_step_pct ?? 0.1}%`
+                  : ''}
+                {result.intraday_square_off_time ? ` · Intraday ${result.intraday_square_off_time} Open Sq-Off` : ''}
               </span>
             </div>
           </div>
@@ -997,9 +1029,10 @@ export function BacktestResultsView({
                 <thead className="border-b border-slate-800 bg-[#0b1120] text-[11px] font-semibold uppercase tracking-wide text-slate-400">
                   <tr>
                     <th className="px-3 py-2.5">Symbol</th>
+                    <th className="px-3 py-2.5">Side</th>
                     <th className="px-3 py-2.5">Entry Date</th>
                     <th className="px-3 py-2.5">Exit Date</th>
-                    <th className="px-3 py-2.5">Signal</th>
+                    <th className="px-3 py-2.5">Exit Reason</th>
                     <th className="px-3 py-2.5 text-right">Qty</th>
                     <th className="px-3 py-2.5 text-right">Entry</th>
                     <th className="px-3 py-2.5 text-right">Exit</th>
@@ -1010,22 +1043,33 @@ export function BacktestResultsView({
                 <tbody className="divide-y divide-slate-800/70 font-mono tabular-nums">
                   {displayedTrades.length === 0 ? (
                     <tr>
-                      <td colSpan={9} className="px-4 py-6 text-center font-sans text-slate-500">
+                      <td colSpan={10} className="px-4 py-6 text-center font-sans text-slate-500">
                         No trades executed for this selection.
                       </td>
                     </tr>
                   ) : (
                     displayedTrades.map((tr, i) => {
                       const pnl = includeCharges ? tr.pnl : tr.gross_pnl;
+                      const sideLabel = (tr.side || 'LONG').toUpperCase();
                       const reason = (tr.exit_reason || 'EXIT').toUpperCase();
-                      const tagColor = reason.includes('TP') || reason.includes('TARGET')
-                        ? 'text-emerald-400'
-                        : reason.includes('SL') || reason.includes('STOP')
-                          ? 'text-red-400'
-                          : 'text-sky-300';
+                      const tagColor =
+                        reason.includes('TAKE_PROFIT') || reason.includes('TP') || reason.includes('TARGET') || reason.includes('STEP_TRAILING')
+                          ? 'text-emerald-400'
+                          : reason.includes('BREAKEVEN') || reason.includes('INTRADAY_')
+                            ? 'text-amber-300'
+                            : reason.includes('SL') || reason.includes('STOP')
+                              ? 'text-red-400'
+                              : 'text-sky-300';
                       return (
                         <tr key={`${tr.symbol}-${tr.entry_date}-${i}`} className="hover:bg-slate-800/40">
                           <td className="px-3 py-2 font-semibold text-slate-100">{tr.symbol || chartSymbol}</td>
+                          <td
+                            className={`px-3 py-2 font-semibold ${
+                              sideLabel === 'SHORT' ? 'text-red-400' : 'text-emerald-400'
+                            }`}
+                          >
+                            {sideLabel}
+                          </td>
                           <td className="px-3 py-2 text-slate-400">{tr.entry_date.slice(0, 16).replace('T', ' ')}</td>
                           <td className="px-3 py-2 text-slate-400">{tr.exit_date.slice(0, 16).replace('T', ' ')}</td>
                           <td className={`px-3 py-2 font-semibold ${tagColor}`}>{reason}</td>
@@ -1152,6 +1196,62 @@ export function BacktestResultsView({
                     </button>
                   ))}
                 </div>
+              </div>
+
+              {/* Position Sizing & Inherited Risk Rules */}
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+                <div>
+                  <label className="mb-1.5 block font-semibold text-slate-300">Total Capital (₹)</label>
+                  <input
+                    type="number"
+                    min={5000}
+                    step={25000}
+                    value={deployCapital}
+                    onChange={(e) => setDeployCapital(Math.max(5000, Number(e.target.value) || 5000))}
+                    className="min-h-[36px] w-full rounded-lg border border-slate-700 bg-[#0b1120] px-2.5 font-mono text-xs text-slate-100 tabular-nums focus:border-sky-400 focus:outline-none"
+                  />
+                </div>
+                {(result.deploy_spec?.allocation_mode || result.allocation_mode) === 'fixed_capital' && (
+                  <div>
+                    <label className="mb-1.5 block font-semibold text-slate-300">Capital / Trade (₹)</label>
+                    <input
+                      type="number"
+                      min={1000}
+                      step={10000}
+                      value={deployCapPerTrade}
+                      onChange={(e) => setDeployCapPerTrade(Math.max(1000, Number(e.target.value) || 1000))}
+                      className="min-h-[36px] w-full rounded-lg border border-slate-700 bg-[#0b1120] px-2.5 font-mono text-xs text-slate-100 tabular-nums focus:border-sky-400 focus:outline-none"
+                    />
+                  </div>
+                )}
+                <div>
+                  <label className="mb-1.5 block font-semibold text-slate-300">Max Positions</label>
+                  <input
+                    type="number"
+                    min={1}
+                    max={50}
+                    value={deployMaxPositions}
+                    onChange={(e) => setDeployMaxPositions(Math.max(1, Math.min(50, Number(e.target.value) || 1)))}
+                    className="min-h-[36px] w-full rounded-lg border border-slate-700 bg-[#0b1120] px-2.5 font-mono text-xs text-slate-100 tabular-nums focus:border-sky-400 focus:outline-none"
+                  />
+                </div>
+              </div>
+
+              <div className="rounded-lg border border-slate-800 bg-[#0b1120] px-3 py-2 font-mono text-[11px] text-slate-400">
+                <div>
+                  {result.timeframe} · Side {result.deploy_spec?.side || result.side || 'BUY'} · SL{' '}
+                  {result.deploy_spec?.stop_loss_pct ?? 0}% · TP {result.deploy_spec?.take_profit_pct ?? 0}%
+                </div>
+                {((result.deploy_spec?.trail_trigger_pct ?? 0) > 0 || result.deploy_spec?.intraday_square_off_time) && (
+                  <div className="mt-0.5 text-amber-300/90">
+                    {(result.deploy_spec?.trail_trigger_pct ?? 0) > 0
+                      ? `Breakeven +${result.deploy_spec?.trail_trigger_pct}% · Step-Trail ${result.deploy_spec?.trail_step_pct ?? 0.1}%`
+                      : ''}
+                    {result.deploy_spec?.intraday_square_off_time
+                      ? `${(result.deploy_spec?.trail_trigger_pct ?? 0) > 0 ? ' · ' : ''}Intraday Sq-Off ${result.deploy_spec.intraday_square_off_time} Open`
+                      : ''}
+                  </div>
+                )}
               </div>
 
               {/* Evaluation Mode, Exchange & Product */}

@@ -100,26 +100,48 @@ export function DiscoverStrategiesView({
         };
       });
 
-    const pythons: UnifiedStrategyItem[] = (meta.strategy_specs || []).map((s) => ({
-      key: `python:${s.id}`,
-      id: s.id,
-      name: s.name,
-      description: s.description || 'Python (.py) algorithmic strategy plugin',
-      engine: 'python',
-      category: 'python',
-      timeframe: '1day',
-      symbols: ['RELIANCE', 'TCS', 'HDFCBANK', 'INFY', 'ICICIBANK', 'SBIN'],
-      segment: 'equity_delivery',
-      pySpec: s,
-    }));
+    const pythons: UnifiedStrategyItem[] = (meta.strategy_specs || []).map((s) => {
+      const cfg = (s.default_config || {}) as Record<string, unknown>;
+      const tf = typeof cfg.timeframe === 'string' && cfg.timeframe ? cfg.timeframe : '1day';
+      const seg =
+        typeof cfg.segment === 'string' && cfg.segment
+          ? cfg.segment
+          : tf.includes('minute')
+            ? 'equity_intraday'
+            : 'equity_delivery';
+      return {
+        key: `python:${s.id}`,
+        id: s.id,
+        name: s.name,
+        description: s.description || 'Python (.py) algorithmic strategy plugin',
+        engine: 'python',
+        category: 'python',
+        timeframe: tf,
+        symbols: ['RELIANCE', 'TCS', 'HDFCBANK', 'INFY', 'ICICIBANK', 'SBIN'],
+        segment: seg,
+        pySpec: s,
+      };
+    });
 
-    return [...visuals, ...pythons];
+    // Surface strategies with rich built-in risk configs (e.g. Range Breakout Volume Surge) prominently
+    pythons.sort((a, b) => {
+      const aFeatured = a.id === 'range_breakout_volume_surge' ? 0 : 1;
+      const bFeatured = b.id === 'range_breakout_volume_surge' ? 0 : 1;
+      return aFeatured - bFeatured;
+    });
+
+    return [...pythons.filter((p) => p.id === 'range_breakout_volume_surge'), ...visuals, ...pythons.filter((p) => p.id !== 'range_breakout_volume_surge')];
   }, [meta.visual_rules, meta.strategy_specs]);
 
   const filtered = useMemo(() => {
     const q = search.trim().toLowerCase();
     return allStrategies.filter((s) => {
-      if (activeTab !== 'all' && s.category !== activeTab) return false;
+      if (activeTab !== 'all') {
+        const isIntradayItem = s.timeframe.includes('minute') || s.segment === 'equity_intraday';
+        if (activeTab === 'equity_intraday' && !isIntradayItem && s.category !== 'equity_intraday') return false;
+        if (activeTab === 'equity_swing' && s.category !== 'equity_swing') return false;
+        if (activeTab === 'python' && s.engine !== 'python') return false;
+      }
       if (q && !s.name.toLowerCase().includes(q) && !s.description.toLowerCase().includes(q)) {
         return false;
       }
@@ -141,6 +163,7 @@ export function DiscoverStrategiesView({
     setError('');
     setPreviewSymbol('COMBINED');
     try {
+      const cfg = (item.pySpec?.default_config || {}) as Record<string, unknown>;
       const toIso = new Date().toISOString().slice(0, 10);
       const isIntraday = item.timeframe.includes('minute');
       const fromIso = new Date(Date.now() - (isIntraday ? 35 : 180) * 86400_000)
@@ -149,7 +172,9 @@ export function DiscoverStrategiesView({
 
       const payload: Record<string, unknown> = {
         mode: 'portfolio',
-        allocation_mode: 'shared_pool',
+        allocation_mode: typeof cfg.allocation_mode === 'string' ? cfg.allocation_mode : 'shared_pool',
+        capital_per_trade: typeof cfg.capital_per_trade === 'number' ? cfg.capital_per_trade : undefined,
+        max_open_positions: typeof cfg.max_open_positions === 'number' ? cfg.max_open_positions : 5,
         strategy_mode: item.engine === 'python' ? 'python' : 'visual',
         strategy: item.engine === 'python' ? item.id : `visual:${item.id}`,
         rule_def: item.engine !== 'python' ? item.rule : undefined,
@@ -158,12 +183,25 @@ export function DiscoverStrategiesView({
         timeframe: item.timeframe,
         from_date: fromIso,
         to_date: toIso,
-        side: item.rule?.side || 'BUY',
-        holding_type: item.segment === 'equity_intraday' ? 'MIS' : 'CNC',
-        initial_capital: 500000,
-        stop_loss_pct: item.rule?.stop_loss_pct ?? 2.0,
-        take_profit_pct: item.rule?.take_profit_pct ?? 4.0,
-        trailing_sl_pct: item.rule?.trailing_sl_pct ?? 0,
+        side: typeof cfg.side === 'string' ? cfg.side : item.rule?.side || 'BUY',
+        short_intraday_only: cfg.short_intraday_only !== undefined ? Boolean(cfg.short_intraday_only) : true,
+        holding_type:
+          typeof cfg.holding_type === 'string'
+            ? cfg.holding_type
+            : item.segment === 'equity_intraday'
+              ? 'MIS'
+              : 'CNC',
+        initial_capital: typeof cfg.initial_capital === 'number' ? cfg.initial_capital : 500000,
+        stop_loss_pct:
+          typeof cfg.stop_loss_pct === 'number' ? cfg.stop_loss_pct : (item.rule?.stop_loss_pct ?? 2.0),
+        take_profit_pct:
+          typeof cfg.take_profit_pct === 'number' ? cfg.take_profit_pct : (item.rule?.take_profit_pct ?? 4.0),
+        trailing_sl_pct:
+          typeof cfg.trailing_sl_pct === 'number' ? cfg.trailing_sl_pct : (item.rule?.trailing_sl_pct ?? 0),
+        trail_trigger_pct: typeof cfg.trail_trigger_pct === 'number' ? cfg.trail_trigger_pct : 0,
+        trail_step_pct: typeof cfg.trail_step_pct === 'number' ? cfg.trail_step_pct : 0,
+        intraday_square_off_time:
+          typeof cfg.intraday_square_off_time === 'string' ? cfg.intraday_square_off_time : undefined,
         charges_profile: 'zerodha',
         segment: item.segment,
       };

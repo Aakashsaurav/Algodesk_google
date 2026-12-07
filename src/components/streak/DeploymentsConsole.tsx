@@ -611,32 +611,76 @@ export function DeploymentsConsole({ onGoToStrategies, onGoToRisk }: Props) {
                   filtered.map((d: DeploymentRecord) => {
                     const primaryPos = d.positions?.[0];
                     const isLogOpen = expandedLogId === d.id;
+                    const primaryStop = primaryPos?.active_stop;
+                    const primarySteps = primaryPos?.trail_steps ?? -1;
+                    const stepTrailLabel =
+                      (d.trail_trigger_pct ?? 0) > 0
+                        ? `Trail +${d.trail_trigger_pct}% / ${d.trail_step_pct ?? 0.1}%`
+                        : '';
+                    const isIntradayTf = !['1day', '1week', '1month'].includes((d.timeframe || '').toLowerCase());
                     return (
                       <tr key={d.id} className="align-top hover:bg-slate-800/35">
                         <td className="px-4 py-3">
-                          <div className="font-semibold text-slate-100">{d.name}</div>
+                          <div className="flex flex-wrap items-center gap-2">
+                            <span className="font-semibold text-slate-100">{d.name}</span>
+                            {d.side && (
+                              <span className="font-mono text-[10px] font-semibold uppercase text-slate-400">
+                                {d.side === 'BOTH'
+                                  ? d.short_intraday_only && !isIntradayTf
+                                    ? 'LONG ONLY (1D+)'
+                                    : 'LONG / SHORT'
+                                  : d.side}
+                              </span>
+                            )}
+                          </div>
                           <div className="mt-0.5 font-mono text-[11px] text-slate-400">
                             {d.symbols.slice(0, 4).join(', ')}
                             {d.symbols.length > 4 ? ` +${d.symbols.length - 4}` : ''} · {d.timeframe} ·{' '}
-                            {d.strategy_mode}
+                            {d.allocation_mode === 'fixed_capital' && d.capital_per_trade
+                              ? `Fixed ${fmtInr(d.capital_per_trade)} (Max ${d.max_open_positions ?? 5})`
+                              : d.strategy_mode}
+                            {isIntradayTf && d.intraday_square_off_time
+                              ? ` · Sq-Off ${d.intraday_square_off_time} Open`
+                              : ''}
                           </div>
                           {isLogOpen && (
                             <div className="mt-2.5 space-y-1 rounded-lg border border-slate-800 bg-[#0b1120] p-2.5 font-mono text-[11px] text-slate-300">
                               <div>
                                 Capital: {fmtInr(d.initial_capital)} · Equity: {fmtInr(d.equity)} · Charges:{' '}
                                 {fmtInr(d.total_charges)}
+                                {stepTrailLabel ? ` · ${stepTrailLabel}` : ''}
                               </div>
                               {d.last_note && <div className="text-slate-400">Note: {d.last_note}</div>}
                               {d.positions.length > 0 && (
-                                <div className="pt-1">
-                                  {d.positions.map((p) => (
-                                    <div key={p.symbol} className="text-sky-300">
-                                      OPEN {p.symbol} × {p.qty} @ ₹{p.entry_price} (LTP ₹{p.last_price})
-                                    </div>
-                                  ))}
+                                <div className="space-y-0.5 pt-1">
+                                  {d.positions.map((p) => {
+                                    const pSide = p.side || (p.qty < 0 ? 'SHORT' : 'LONG');
+                                    const pSteps = p.trail_steps ?? -1;
+                                    const stopTag =
+                                      pSteps === 0
+                                        ? 'BE'
+                                        : pSteps > 0
+                                          ? `TRAIL +${(pSteps * (d.trail_step_pct || 0.1)).toFixed(1)}%`
+                                          : 'INIT SL';
+                                    return (
+                                      <div key={p.symbol} className="text-sky-300">
+                                        <span className={pSide === 'SHORT' ? 'text-red-400' : 'text-emerald-400'}>
+                                          {pSide}
+                                        </span>{' '}
+                                        {p.symbol} × {Math.abs(p.qty)} @ ₹{p.entry_price.toFixed(2)} (LTP ₹
+                                        {p.last_price.toFixed(2)})
+                                        {p.active_stop != null && (
+                                          <span className={pSteps >= 0 ? ' text-amber-300' : ' text-slate-400'}>
+                                            {' '}
+                                            · Active SL ₹{p.active_stop.toFixed(2)} ({stopTag})
+                                          </span>
+                                        )}
+                                      </div>
+                                    );
+                                  })}
                                 </div>
                               )}
-                              {d.trades.slice(-3).map((t) => (
+                              {d.trades.slice(-5).map((t) => (
                                 <div key={t.id} className="text-slate-400">
                                   {t.executed_at_ist.slice(11, 19)} {t.side} {t.symbol} × {t.qty} · {t.reason} ·{' '}
                                   {fmtInr(t.net_pnl)}
@@ -646,7 +690,20 @@ export function DeploymentsConsole({ onGoToStrategies, onGoToRisk }: Props) {
                           )}
                         </td>
                         <td className="px-3 py-3 text-right font-mono text-slate-300 tabular-nums">
-                          {primaryPos ? `₹${primaryPos.entry_price.toFixed(2)}` : '—'}
+                          {primaryPos ? (
+                            <div>
+                              <div>₹{primaryPos.entry_price.toFixed(2)}</div>
+                              <div
+                                className={`text-[10px] font-semibold ${
+                                  primaryPos.qty < 0 ? 'text-red-400' : 'text-emerald-400'
+                                }`}
+                              >
+                                {primaryPos.side || (primaryPos.qty < 0 ? 'SHORT' : 'LONG')} × {Math.abs(primaryPos.qty)}
+                              </div>
+                            </div>
+                          ) : (
+                            '—'
+                          )}
                         </td>
                         <td className="px-3 py-3 text-right font-mono text-slate-100 tabular-nums">
                           {primaryPos ? `₹${primaryPos.last_price.toFixed(2)}` : '—'}
@@ -654,8 +711,30 @@ export function DeploymentsConsole({ onGoToStrategies, onGoToRisk }: Props) {
                         <td className="px-3 py-3 text-right font-mono text-emerald-400 tabular-nums">
                           {d.take_profit_pct}%
                         </td>
-                        <td className="px-3 py-3 text-right font-mono text-red-400 tabular-nums">
-                          {d.stop_loss_pct}%
+                        <td className="px-3 py-3 text-right font-mono tabular-nums">
+                          {primaryPos && primaryStop != null ? (
+                            <div>
+                              <div className={primarySteps >= 0 ? 'text-amber-300' : 'text-red-400'}>
+                                ₹{primaryStop.toFixed(2)}
+                              </div>
+                              <div className="text-[10px] text-slate-400">
+                                {primarySteps === 0
+                                  ? 'BE (0.0%)'
+                                  : primarySteps > 0
+                                    ? `TRAIL +${(primarySteps * (d.trail_step_pct || 0.1)).toFixed(1)}%`
+                                    : `INIT -${d.stop_loss_pct}%`}
+                              </div>
+                            </div>
+                          ) : (
+                            <div>
+                              <div className="text-red-400">{d.stop_loss_pct}%</div>
+                              {stepTrailLabel && (
+                                <div className="text-[10px] text-amber-300/90">
+                                  BE +{d.trail_trigger_pct}% · {d.trail_step_pct}%
+                                </div>
+                              )}
+                            </div>
+                          )}
                         </td>
                         <td
                           className={`px-3 py-3 text-right font-mono font-semibold tabular-nums ${

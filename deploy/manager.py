@@ -40,7 +40,17 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
+from backtest.base import BacktestStrategy
 from backtest.registry import StrategyRegistry, strategy_registry
+from backtest.risk_rules import (
+    compute_step_trailing_stop,
+    extract_bar_hhmm_ist,
+    format_step_stop_reason,
+    initial_stop_price,
+    is_intraday_timeframe,
+    parse_hhmm,
+    resolve_effective_entry_side,
+)
 from broker.base import (
     BrokerBase,
     InstrumentContract,
@@ -307,6 +317,8 @@ class DeploymentManager:
                     highest_price REAL NOT NULL,
                     entry_charges REAL NOT NULL DEFAULT 0,
                     entry_at_ist TEXT NOT NULL,
+                    active_stop REAL,
+                    trail_steps INTEGER NOT NULL DEFAULT -1,
                     PRIMARY KEY (deployment_id, symbol)
                 );
                 CREATE TABLE IF NOT EXISTS deployment_trades (
@@ -344,6 +356,15 @@ class DeploymentManager:
                 );
                 """
             )
+            # Non-destructive column migration for pre-existing deployments.db files
+            pos_cols = {
+                str(row["name"]).lower()
+                for row in conn.execute("PRAGMA table_info(deployment_positions)").fetchall()
+            }
+            if "active_stop" not in pos_cols:
+                conn.execute("ALTER TABLE deployment_positions ADD COLUMN active_stop REAL")
+            if "trail_steps" not in pos_cols:
+                conn.execute("ALTER TABLE deployment_positions ADD COLUMN trail_steps INTEGER NOT NULL DEFAULT -1")
 
     def _load_persisted_into_memory(self) -> None:
         """Load saved deployments as PAUSED on cold boot (never auto-fire live orders on reboot)."""
@@ -361,6 +382,9 @@ class DeploymentManager:
                 ).fetchall()
                 positions: Dict[str, Dict[str, Any]] = {}
                 for pr in pos_rows:
+                    pr_keys = set(pr.keys())
+                    raw_stop = pr["active_stop"] if "active_stop" in pr_keys else None
+                    raw_steps = pr["trail_steps"] if "trail_steps" in pr_keys else -1
                     positions[str(pr["symbol"])] = {
                         "symbol": str(pr["symbol"]),
                         "qty": int(pr["qty"]),
@@ -369,6 +393,8 @@ class DeploymentManager:
                         "highest_price": float(pr["highest_price"]),
                         "entry_charges": float(pr["entry_charges"]),
                         "entry_at_ist": str(pr["entry_at_ist"]),
+                        "active_stop": float(raw_stop) if raw_stop is not None else None,
+                        "trail_steps": int(raw_steps) if raw_steps is not None else -1,
                     }
                 spec = json.loads(str(r["spec_json"]))
                 self._runtime[did] = {
@@ -443,8 +469,8 @@ class DeploymentManager:
                     """
                     INSERT INTO deployment_positions (
                         deployment_id, symbol, qty, entry_price, last_price,
-                        highest_price, entry_charges, entry_at_ist
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                        highest_price, entry_charges, entry_at_ist, active_stop, trail_steps
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         rt["id"],
@@ -455,6 +481,8 @@ class DeploymentManager:
                         float(pos["highest_price"]),
                         float(pos.get("entry_charges", 0.0)),
                         str(pos.get("entry_at_ist") or now),
+                        float(pos["active_stop"]) if pos.get("active_stop") is not None else None,
+                        int(pos.get("trail_steps", -1)),
                     ),
                 )
 
@@ -654,11 +682,16 @@ class DeploymentManager:
         timeframe: str = "1day",
         initial_capital: float = 500000.0,
         allocation_mode: str = "shared_pool",
+        capital_per_trade: Optional[float] = None,
         max_open_positions: int = 5,
         risk_per_trade_pct: float = 1.5,
         stop_loss_pct: float = 3.0,
         take_profit_pct: float = 7.0,
         trailing_sl_pct: float = 0.0,
+        trail_trigger_pct: float = 0.0,
+        trail_step_pct: float = 0.0,
+        intraday_square_off_time: Optional[str] = None,
+        short_intraday_only: bool = True,
         charges_profile: str = "zerodha",
         segment: str = "equity_intraday",
         charges_overrides: Optional[Dict[str, Any]] = None,
@@ -699,21 +732,35 @@ class DeploymentManager:
         clean_exch = (exchange or "NSE").strip().upper()
         tf = normalize_timeframe(timeframe)
         cap = max(5000.0, float(initial_capital or 500000.0))
+        eff_max_slots = max(1, min(len(clean_syms), int(max_open_positions or 5)))
+        eff_cpt = (
+            max(1000.0, float(capital_per_trade))
+            if capital_per_trade is not None and float(capital_per_trade) > 0
+            else None
+        )
+        clean_sq_time = str(intraday_square_off_time or "").strip()
+        if clean_sq_time and parse_hhmm(clean_sq_time) is None:
+            clean_sq_time = ""
 
         spec = {
             "backtest_run_id": backtest_run_id or "",
             "strategy_id": strategy_id,
             "rule_def": rule_def,
             "params": dict(params or {}),
-            "symbols": clean_syms[:30],
+            "symbols": clean_syms[:100],
             "exchange": clean_exch,
             "timeframe": tf,
             "allocation_mode": allocation_mode or "shared_pool",
-            "max_open_positions": max(1, min(len(clean_syms), int(max_open_positions or 5))),
+            "capital_per_trade": eff_cpt,
+            "max_open_positions": eff_max_slots,
             "risk_per_trade_pct": max(0.1, float(risk_per_trade_pct or 1.5)),
             "stop_loss_pct": max(0.0, float(stop_loss_pct or 0.0)),
             "take_profit_pct": max(0.0, float(take_profit_pct or 0.0)),
             "trailing_sl_pct": max(0.0, float(trailing_sl_pct or 0.0)),
+            "trail_trigger_pct": max(0.0, float(trail_trigger_pct or 0.0)),
+            "trail_step_pct": max(0.0, float(trail_step_pct or 0.0)),
+            "intraday_square_off_time": clean_sq_time or None,
+            "short_intraday_only": bool(short_intraday_only),
             "charges_profile": charges_profile or "zerodha",
             "segment": segment or "equity_intraday",
             "charges_overrides": dict(charges_overrides or {}),
@@ -931,6 +978,8 @@ class DeploymentManager:
                     quotes = res.get("quotes") or {} if res.get("ok") else {}
                 if quotes:
                     self.process_ticks(did, quotes)
+                else:
+                    self._check_intraday_squareoff(did)
             except Exception as exc:
                 logger.error("Deployment %s tick loop error: %s", did, exc)
                 with self._lock:
@@ -997,7 +1046,13 @@ class DeploymentManager:
         cash = float(rt["cash"])
         equity = cash + sum(abs(int(p["qty"])) * float(p["last_price"]) for p in rt["positions"].values())
 
-        if alloc == "equal_split":
+        if alloc == "fixed_capital":
+            cpt = float(spec.get("capital_per_trade") or 0.0)
+            if cpt <= 0.0:
+                cpt = float(rt["initial_capital"]) / float(max_slots)
+            budget = min(cash, cpt)
+            raw_qty = int(budget // (price * 1.005))
+        elif alloc == "equal_split":
             budget = min(cash, float(rt["initial_capital"]) / float(max_slots))
             raw_qty = int(budget // (price * 1.005))
         elif alloc == "risk_based":
@@ -1019,7 +1074,90 @@ class DeploymentManager:
             return eff_contract.normalize_quantity(raw_qty)
         return max(0, raw_qty)
 
-    def process_ticks(self, deployment_id: str, quotes: Dict[str, Dict[str, Any]]) -> Dict[str, Any]:
+    def _resolve_quote_hhmm_ist(self, quote: Optional[Dict[str, Any]], now_ist: datetime) -> Tuple[int, int]:
+        if isinstance(quote, dict):
+            for key in ("source_timestamp_ist", "exchange_timestamp", "ts_ist", "timestamp"):
+                raw = quote.get(key)
+                if raw:
+                    hhmm = extract_bar_hhmm_ist(raw)
+                    if hhmm is not None:
+                        return hhmm
+        return (now_ist.hour, now_ist.minute)
+
+    def _check_intraday_squareoff(
+        self,
+        deployment_id: str,
+        *,
+        now_ist: Optional[datetime] = None,
+    ) -> List[Dict[str, Any]]:
+        """Close all open positions once IST clock reaches configured intraday square-off time."""
+        actions: List[Dict[str, Any]] = []
+        ref_now = now_ist or datetime.now(tz=IST_TZ)
+        cur_hhmm = (ref_now.hour, ref_now.minute)
+        today_key = ref_now.strftime("%Y-%m-%d")
+
+        with self._lock:
+            rt = self._runtime.get(deployment_id)
+            if not rt or rt["status"] != "RUNNING":
+                return actions
+            spec = rt["spec"]
+            tf = rt["timeframe"]
+            sq_time = spec.get("intraday_square_off_time")
+            sq_hhmm = parse_hhmm(sq_time)
+            if not sq_hhmm or not is_intraday_timeframe(tf) or cur_hhmm < sq_hhmm:
+                return actions
+            if not rt["positions"]:
+                return actions
+
+            reason_txt = f"INTRADAY_{sq_hhmm[0]:02d}{sq_hhmm[1]:02d}_OPEN"
+            dirty = False
+            for psym in list(rt["positions"].keys()):
+                pos = rt["positions"].get(psym)
+                if not pos:
+                    continue
+                signed_q = int(pos["qty"])
+                abs_q = abs(signed_q)
+                if abs_q <= 0:
+                    continue
+                if self._oms.has_active_order(rt["id"], psym):
+                    continue
+                exit_side = "COVER" if signed_q < 0 else "SELL"
+                px = float(pos.get("last_price") or pos.get("entry_price") or 0.0)
+                if px <= 0:
+                    continue
+                sq_coid = _deterministic_client_order_id(
+                    rt["id"],
+                    psym,
+                    exit_side,
+                    "INTRADAY_SQOFF",
+                    f"{today_key}:{pos.get('entry_at_ist', '')}",
+                )
+                ev = self._handle_signal_locked(
+                    rt, psym, exit_side, abs_q, px, reason_txt, client_order_id=sq_coid
+                )
+                if ev:
+                    actions.append(ev)
+                    dirty = True
+
+            if dirty:
+                unreal = sum(
+                    (float(p["last_price"]) - float(p["entry_price"])) * int(p["qty"])
+                    for p in rt["positions"].values()
+                )
+                rt["unrealized_pnl"] = round(unreal, 2)
+                self._persist_deployment_locked(rt)
+
+        if actions:
+            self._broadcast("deployments:tick", {"actions": actions})
+        return actions
+
+    def process_ticks(
+        self,
+        deployment_id: str,
+        quotes: Dict[str, Dict[str, Any]],
+        *,
+        now_ist: Optional[datetime] = None,
+    ) -> Dict[str, Any]:
         """Evaluate live quotes for a deployment (default: completed_bar close parity with backtest)."""
         actions_taken: List[Dict[str, Any]] = []
         with self._lock:
@@ -1030,10 +1168,17 @@ class DeploymentManager:
             tf = rt["timeframe"]
             exec_mode = str(rt.get("exec_mode") or "paper")
             eval_mode = str(spec.get("evaluation_mode") or "completed_bar").strip().lower()
-            is_short_strat = str(spec.get("side") or "BUY").strip().upper() in {"SELL", "SHORT"}
+            spec_side = str(spec.get("side") or "BUY").strip().upper()
+            is_short_strat = spec_side in {"SELL", "SHORT"}
+            short_intraday_only = bool(spec.get("short_intraday_only", True))
             sl_pct = float(spec.get("stop_loss_pct") or 0.0)
             tp_pct = float(spec.get("take_profit_pct") or 0.0)
             tsl_pct = float(spec.get("trailing_sl_pct") or 0.0)
+            trail_trigger_pct = max(0.0, float(spec.get("trail_trigger_pct") or 0.0))
+            trail_step_pct = max(0.0, float(spec.get("trail_step_pct") or 0.0))
+            use_step_trail = trail_trigger_pct > 0.0
+            sq_time = spec.get("intraday_square_off_time")
+            sq_hhmm = parse_hhmm(sq_time) if is_intraday_timeframe(tf) else None
             max_slots = max(1, int(spec.get("max_open_positions") or 5))
             max_quote_age_sec = (
                 max(1.0, float(spec["max_quote_age_sec"]))
@@ -1042,7 +1187,9 @@ class DeploymentManager:
             )
 
         strat_inst, _ = self._build_strategy(spec)
-        now_ist = datetime.now(tz=IST_TZ)
+        uses_directional = type(strat_inst).signal_direction_at is not BacktestStrategy.signal_direction_at
+        ref_now = now_ist or datetime.now(tz=IST_TZ)
+        today_key = ref_now.strftime("%Y-%m-%d")
 
         for sym, q in quotes.items():
             sym_u = str(q.get("symbol") or sym).strip().upper()
@@ -1050,12 +1197,15 @@ class DeploymentManager:
             if raw_ltp is None or float(raw_ltp) <= 0:
                 continue
             ltp = float(raw_ltp)
+            tick_hhmm = self._resolve_quote_hhmm_ist(q, ref_now)
+            is_sq_time_now = sq_hhmm is not None and tick_hhmm >= sq_hhmm
+
             freshness = _evaluate_quote_freshness(
                 q,
                 timeframe=tf,
                 exec_mode=exec_mode,
                 max_quote_age_sec=max_quote_age_sec,
-                now_ist=now_ist,
+                now_ist=ref_now,
             )
             quote_age = freshness["age_sec"]
             is_stale_quote = not bool(freshness["fresh"])
@@ -1088,7 +1238,7 @@ class DeploymentManager:
                 last_eval_bar_ts = str(st.get("last_eval_bar_ts") or "")
 
             new_base, new_forming, combined = merge_live_tick_into_candles(base_bars, forming_bar, q, tf)
-            enter_sig = False
+            raw_entry_dir: Optional[str] = None
             exit_sig = False
             eval_bar_ts = ""
             eval_error: Optional[str] = None
@@ -1102,25 +1252,45 @@ class DeploymentManager:
                         try:
                             tk = IndicatorToolkit(new_base, backend="auto")
                             strat_inst.prepare(new_base, spec["params"], tk)
-                            enter_sig, exit_sig = strat_inst.signal_at(len(new_base) - 1, new_base[-1])
+                            if uses_directional:
+                                raw_entry_dir, exit_sig = strat_inst.signal_direction_at(len(new_base) - 1, new_base[-1])
+                            else:
+                                ent, exit_sig = strat_inst.signal_at(len(new_base) - 1, new_base[-1])
+                                raw_entry_dir = ("SELL" if is_short_strat else "BUY") if ent else None
                             eval_bar_ts = latest_closed_ts
                             st["indicator_eval_count"] = int(st.get("indicator_eval_count") or 0) + 1
                         except Exception as exc:
                             eval_error = f"{sym_u}: {exc.__class__.__name__}: {exc}"
                             logger.error("Deployment %s strategy eval error (%s): %s", deployment_id, sym_u, exc)
-                            enter_sig, exit_sig = False, False
+                            raw_entry_dir, exit_sig = None, False
             else:
                 if len(combined) >= 5:
                     try:
                         tk = IndicatorToolkit(combined, backend="auto")
                         strat_inst.prepare(combined, spec["params"], tk)
-                        enter_sig, exit_sig = strat_inst.signal_at(len(combined) - 1, combined[-1])
+                        if uses_directional:
+                            raw_entry_dir, exit_sig = strat_inst.signal_direction_at(len(combined) - 1, combined[-1])
+                        else:
+                            ent, exit_sig = strat_inst.signal_at(len(combined) - 1, combined[-1])
+                            raw_entry_dir = ("SELL" if is_short_strat else "BUY") if ent else None
                         eval_bar_ts = str(combined[-1].get("ts_ist") or "")
                         st["indicator_eval_count"] = int(st.get("indicator_eval_count") or 0) + 1
                     except Exception as exc:
                         eval_error = f"{sym_u}: {exc.__class__.__name__}: {exc}"
                         logger.error("Deployment %s strategy eval error (%s): %s", deployment_id, sym_u, exc)
-                        enter_sig, exit_sig = False, False
+                        raw_entry_dir, exit_sig = None, False
+
+            eff_entry_dir: Optional[str] = None
+            if raw_entry_dir:
+                if uses_directional:
+                    eff_entry_dir = resolve_effective_entry_side(
+                        raw_entry_dir,
+                        spec_side,
+                        tf,
+                        short_intraday_only=short_intraday_only,
+                    )
+                else:
+                    eff_entry_dir = raw_entry_dir
 
             stale_alert_msg: Optional[str] = None
             eval_alert_msg: Optional[str] = None
@@ -1168,24 +1338,63 @@ class DeploymentManager:
                             pos["highest_price"] = ltp
 
                     exit_reason = ""
-                    if not is_short_pos:
-                        if sl_pct > 0 and ltp <= pos["entry_price"] * (1.0 - sl_pct / 100.0):
-                            exit_reason = f"STOP_LOSS (-{sl_pct:.1f}%)"
-                        elif tsl_pct > 0 and pos["highest_price"] > pos["entry_price"] and ltp <= pos["highest_price"] * (1.0 - tsl_pct / 100.0):
-                            exit_reason = f"TRAILING_SL (-{tsl_pct:.1f}%)"
-                        elif tp_pct > 0 and ltp >= pos["entry_price"] * (1.0 + tp_pct / 100.0):
-                            exit_reason = f"TAKE_PROFIT (+{tp_pct:.1f}%)"
-                        elif exit_sig:
-                            exit_reason = "STRATEGY_EXIT"
+                    if is_sq_time_now and sq_hhmm is not None:
+                        exit_reason = f"INTRADAY_{sq_hhmm[0]:02d}{sq_hhmm[1]:02d}_OPEN"
+                    elif use_step_trail:
+                        prev_stop = pos.get("active_stop")
+                        prev_steps = int(pos.get("trail_steps", -1))
+                        # Ratchet active stop from favorable tick extreme before checking hit
+                        trail_state = compute_step_trailing_stop(
+                            entry_price=float(pos["entry_price"]),
+                            is_short=is_short_pos,
+                            extreme_price=float(pos["highest_price"]),
+                            sl_pct=sl_pct,
+                            trail_trigger_pct=trail_trigger_pct,
+                            trail_step_pct=trail_step_pct,
+                            prev_active_stop=float(prev_stop) if prev_stop is not None else None,
+                            prev_trail_steps=prev_steps,
+                        )
+                        if (
+                            trail_state.active_stop != prev_stop
+                            or trail_state.trail_steps != prev_steps
+                        ):
+                            pos["active_stop"] = trail_state.active_stop
+                            pos["trail_steps"] = trail_state.trail_steps
+                            dirty = True
+
+                        if not is_short_pos:
+                            if trail_state.active_stop is not None and ltp <= trail_state.active_stop:
+                                exit_reason = format_step_stop_reason(trail_state.trail_steps, sl_pct, trail_step_pct)
+                            elif tp_pct > 0 and ltp >= pos["entry_price"] * (1.0 + tp_pct / 100.0):
+                                exit_reason = f"TAKE_PROFIT (+{tp_pct:.1f}%)"
+                            elif exit_sig:
+                                exit_reason = "STRATEGY_EXIT"
+                        else:
+                            if trail_state.active_stop is not None and ltp >= trail_state.active_stop:
+                                exit_reason = format_step_stop_reason(trail_state.trail_steps, sl_pct, trail_step_pct)
+                            elif tp_pct > 0 and ltp <= pos["entry_price"] * (1.0 - tp_pct / 100.0):
+                                exit_reason = f"TAKE_PROFIT (+{tp_pct:.1f}%)"
+                            elif exit_sig:
+                                exit_reason = "STRATEGY_EXIT"
                     else:
-                        if sl_pct > 0 and ltp >= pos["entry_price"] * (1.0 + sl_pct / 100.0):
-                            exit_reason = f"STOP_LOSS (-{sl_pct:.1f}%)"
-                        elif tsl_pct > 0 and pos["highest_price"] < pos["entry_price"] and ltp >= pos["highest_price"] * (1.0 + tsl_pct / 100.0):
-                            exit_reason = f"TRAILING_SL (-{tsl_pct:.1f}%)"
-                        elif tp_pct > 0 and ltp <= pos["entry_price"] * (1.0 - tp_pct / 100.0):
-                            exit_reason = f"TAKE_PROFIT (+{tp_pct:.1f}%)"
-                        elif exit_sig:
-                            exit_reason = "STRATEGY_EXIT"
+                        if not is_short_pos:
+                            if sl_pct > 0 and ltp <= pos["entry_price"] * (1.0 - sl_pct / 100.0):
+                                exit_reason = f"STOP_LOSS (-{sl_pct:.1f}%)"
+                            elif tsl_pct > 0 and pos["highest_price"] > pos["entry_price"] and ltp <= pos["highest_price"] * (1.0 - tsl_pct / 100.0):
+                                exit_reason = f"TRAILING_SL (-{tsl_pct:.1f}%)"
+                            elif tp_pct > 0 and ltp >= pos["entry_price"] * (1.0 + tp_pct / 100.0):
+                                exit_reason = f"TAKE_PROFIT (+{tp_pct:.1f}%)"
+                            elif exit_sig:
+                                exit_reason = "STRATEGY_EXIT"
+                        else:
+                            if sl_pct > 0 and ltp >= pos["entry_price"] * (1.0 + sl_pct / 100.0):
+                                exit_reason = f"STOP_LOSS (-{sl_pct:.1f}%)"
+                            elif tsl_pct > 0 and pos["highest_price"] < pos["entry_price"] and ltp >= pos["highest_price"] * (1.0 + tsl_pct / 100.0):
+                                exit_reason = f"TRAILING_SL (-{tsl_pct:.1f}%)"
+                            elif tp_pct > 0 and ltp <= pos["entry_price"] * (1.0 - tp_pct / 100.0):
+                                exit_reason = f"TAKE_PROFIT (+{tp_pct:.1f}%)"
+                            elif exit_sig:
+                                exit_reason = "STRATEGY_EXIT"
 
                     if exit_reason and abs_qty > 0:
                         exit_side = "COVER" if is_short_pos else "SELL"
@@ -1194,7 +1403,11 @@ class DeploymentManager:
                             rt["last_note"] = f"Working order already active for {sym_u}; suppressing duplicate {exit_side}."
                         else:
                             exit_purpose = exit_reason.split()[0]
-                            intent_key = str(pos.get("entry_at_ist") or bar_key)
+                            intent_key = (
+                                f"{today_key}:{pos.get('entry_at_ist') or bar_key}"
+                                if exit_purpose.startswith("INTRADAY_")
+                                else str(pos.get("entry_at_ist") or bar_key)
+                            )
                             exit_coid = _deterministic_client_order_id(
                                 rt["id"], sym_u, exit_side, exit_purpose, intent_key
                             )
@@ -1210,13 +1423,14 @@ class DeploymentManager:
                             if ev:
                                 actions_taken.append(ev)
                                 dirty = True
-                elif enter_sig and len(rt["positions"]) < max_slots:
+                elif eff_entry_dir and (not is_sq_time_now) and len(rt["positions"]) < max_slots:
+                    entry_side = "SHORT" if eff_entry_dir == "SELL" else "BUY"
                     if is_stale_quote:
                         actions_taken.append(
                             {
                                 "kind": "blocked",
                                 "symbol": sym_u,
-                                "side": "SHORT" if is_short_strat else "BUY",
+                                "side": entry_side,
                                 "reasons": [
                                     freshness_reason
                                     or f"Stale/unverified quote ({freshness.get('status', 'stale')}); new entries blocked."
@@ -1226,7 +1440,6 @@ class DeploymentManager:
                     elif self._oms.has_active_order(rt["id"], sym_u):
                         rt["last_note"] = f"Working order already active for {sym_u}; suppressing duplicate entry."
                     else:
-                        entry_side = "SHORT" if is_short_strat else "BUY"
                         sig_marker = f"{entry_side}:{bar_key}"
                         if st.get("last_sig_key") != sig_marker:
                             contract = self._resolve_contract_locked(rt, sym_u)
@@ -1620,6 +1833,7 @@ class DeploymentManager:
         rt["total_charges"] = round(rt["total_charges"] + leg.total_charges, 2)
 
         pos = rt["positions"].get(symbol)
+        sl_pct = float((rt.get("spec") or {}).get("stop_loss_pct") or 0.0)
         if clean_side == "BUY":
             outlay = (qty * price) + leg.total_charges
             rt["cash"] = round(rt["cash"] - outlay, 2)
@@ -1632,6 +1846,8 @@ class DeploymentManager:
                 pos["last_price"] = price
                 pos["highest_price"] = max(float(pos["highest_price"]), price)
                 pos["entry_charges"] = float(pos.get("entry_charges", 0.0)) + leg.total_charges
+                if int(pos.get("trail_steps", -1)) < 0:
+                    pos["active_stop"] = initial_stop_price(pos["entry_price"], False, sl_pct)
             else:
                 rt["positions"][symbol] = {
                     "symbol": symbol,
@@ -1641,6 +1857,8 @@ class DeploymentManager:
                     "highest_price": price,
                     "entry_charges": leg.total_charges,
                     "entry_at_ist": _now_ist(),
+                    "active_stop": initial_stop_price(price, False, sl_pct),
+                    "trail_steps": -1,
                 }
             rt["last_note"] = f"BUY {qty} {symbol} @ ₹{price:.2f} (Charges ₹{leg.total_charges:.2f})."
             return {"kind": "fill", "side": "BUY", "symbol": symbol, "qty": qty, "price": price, "charges": round(leg.total_charges, 2), "broker_order_id": broker_order_id}
@@ -1657,6 +1875,8 @@ class DeploymentManager:
                 pos["last_price"] = price
                 pos["highest_price"] = min(float(pos["highest_price"]), price)
                 pos["entry_charges"] = float(pos.get("entry_charges", 0.0)) + leg.total_charges
+                if int(pos.get("trail_steps", -1)) < 0:
+                    pos["active_stop"] = initial_stop_price(pos["entry_price"], True, sl_pct)
             else:
                 rt["positions"][symbol] = {
                     "symbol": symbol,
@@ -1666,6 +1886,8 @@ class DeploymentManager:
                     "highest_price": price,
                     "entry_charges": leg.total_charges,
                     "entry_at_ist": _now_ist(),
+                    "active_stop": initial_stop_price(price, True, sl_pct),
+                    "trail_steps": -1,
                 }
             rt["last_note"] = f"SHORT {qty} {symbol} @ ₹{price:.2f} (Charges ₹{leg.total_charges:.2f})."
             return {"kind": "fill", "side": "SHORT", "symbol": symbol, "qty": qty, "price": price, "charges": round(leg.total_charges, 2), "broker_order_id": broker_order_id}
@@ -2398,11 +2620,25 @@ class DeploymentManager:
         trades: List[Dict[str, Any]],
         orders: Optional[List[Dict[str, Any]]] = None,
     ) -> Dict[str, Any]:
-        positions = list(rt["positions"].values())
+        raw_positions = list(rt["positions"].values())
+        positions: List[Dict[str, Any]] = []
+        for p in raw_positions:
+            q_val = int(p["qty"])
+            t_steps = int(p.get("trail_steps", -1))
+            a_stop = p.get("active_stop")
+            positions.append(
+                {
+                    **p,
+                    "side": "SHORT" if q_val < 0 else "LONG",
+                    "active_stop": round(float(a_stop), 2) if a_stop is not None else None,
+                    "trail_steps": t_steps,
+                    "trail_armed": t_steps >= 0,
+                }
+            )
         equity = float(rt["cash"]) + sum(
             (abs(int(p["qty"])) * float(p["entry_price"]))
             + ((float(p["last_price"]) - float(p["entry_price"])) * int(p["qty"]))
-            for p in positions
+            for p in raw_positions
         )
         net_pnl = float(rt["realized_pnl"]) + float(rt["unrealized_pnl"])
         ret_pct = (net_pnl / max(1.0, float(rt["initial_capital"]))) * 100.0
@@ -2420,12 +2656,19 @@ class DeploymentManager:
             "product": rt["spec"].get("product", "MIS"),
             "evaluation_mode": rt["spec"].get("evaluation_mode", "completed_bar"),
             "timeframe": rt["timeframe"],
+            "side": rt["spec"].get("side", "BUY"),
+            "short_intraday_only": bool(rt["spec"].get("short_intraday_only", True)),
             "allocation_mode": rt["spec"].get("allocation_mode", "shared_pool"),
+            "capital_per_trade": rt["spec"].get("capital_per_trade"),
+            "max_open_positions": int(rt["spec"].get("max_open_positions") or 5),
             "charges_profile": rt["spec"].get("charges_profile", "zerodha"),
             "segment": rt["spec"].get("segment", "equity_intraday"),
             "stop_loss_pct": rt["spec"].get("stop_loss_pct", 0.0),
             "take_profit_pct": rt["spec"].get("take_profit_pct", 0.0),
             "trailing_sl_pct": rt["spec"].get("trailing_sl_pct", 0.0),
+            "trail_trigger_pct": rt["spec"].get("trail_trigger_pct", 0.0),
+            "trail_step_pct": rt["spec"].get("trail_step_pct", 0.0),
+            "intraday_square_off_time": rt["spec"].get("intraday_square_off_time"),
             "initial_capital": round(float(rt["initial_capital"]), 2),
             "cash": round(float(rt["cash"]), 2),
             "equity": round(equity, 2),
