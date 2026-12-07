@@ -475,18 +475,10 @@ class _StdlibBrokerHandler(BaseHTTPRequestHandler):
             return
 
         if path == "/ws/deployments":
-            ws_key = self.headers.get("Sec-WebSocket-Key")
-            if not ws_key or (self.headers.get("Upgrade") or "").lower() != "websocket":
+            if not perform_handshake(self):
                 self._send_json(400, {"detail": "Expected WebSocket upgrade request."})
                 return
-            accept_val = make_ws_accept_key(ws_key)
-            handshake = (
-                "HTTP/1.1 101 Switching Protocols\r\n"
-                "Upgrade: websocket\r\n"
-                "Connection: Upgrade\r\n"
-                f"Sec-WebSocket-Accept: {accept_val}\r\n\r\n"
-            ).encode("ascii")
-            self.connection.sendall(handshake)
+            self.close_connection = True
             listener_q = hub_service.register_deployments_listener()
             send_lock = threading.Lock()
             stop_event = threading.Event()

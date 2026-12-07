@@ -1,7 +1,8 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { apiFetch, createAuthenticatedWebSocket } from '../../utils/authClient';
 import {
   Bell,
+  BookOpen,
   CheckCircle2,
   Compass,
   ListChecks,
@@ -14,7 +15,13 @@ import {
   Trash2,
   XCircle,
 } from 'lucide-react';
-import type { ActionableAlert, DeploymentRecord, DeploymentsPayload, OmsOrderRecord } from './types';
+import type {
+  ActionableAlert,
+  DeploymentRecord,
+  DeploymentsPayload,
+  DeploymentTradeRow,
+  OmsOrderRecord,
+} from './types';
 
 interface Props {
   onGoToStrategies: () => void;
@@ -22,20 +29,39 @@ interface Props {
 }
 
 const fmtInr = (v: number) => `₹${v.toLocaleString('en-IN', { maximumFractionDigits: 2 })}`;
+const fmtIstTime = (iso?: string | null) => {
+  if (!iso) return '—';
+  const s = String(iso);
+  if (s.length >= 19 && s.includes('T')) return `${s.slice(5, 10)} ${s.slice(11, 19)}`;
+  return s.slice(0, 19);
+};
 
 export function DeploymentsConsole({ onGoToStrategies, onGoToRisk }: Props) {
   const [data, setData] = useState<DeploymentsPayload | null>(null);
   const [omsOrders, setOmsOrders] = useState<OmsOrderRecord[]>([]);
-  const [tab, setTab] = useState<'live_alert' | 'paper' | 'live_auto' | 'all' | 'alerts' | 'oms'>('all');
+  const [tab, setTab] = useState<'live_alert' | 'paper' | 'live_auto' | 'all' | 'trades' | 'alerts' | 'oms'>('all');
+  const [bookSubTab, setBookSubTab] = useState<'orders' | 'positions' | 'trades'>('orders');
+  const [modeFilter, setModeFilter] = useState<'all' | 'paper' | 'live'>('all');
   const [busyId, setBusyId] = useState<string | null>(null);
   const [reconciling, setReconciling] = useState(false);
   const [expandedLogId, setExpandedLogId] = useState<string | null>(null);
   const [feedback, setFeedback] = useState<{ ok: boolean; text: string } | null>(null);
   const wsRef = useRef<WebSocket | null>(null);
 
+  const syncOrdersFromPayload = useCallback((payload: DeploymentsPayload) => {
+    const incoming = Array.isArray(payload.orders)
+      ? payload.orders
+      : Array.isArray(payload.oms_orders)
+        ? payload.oms_orders
+        : null;
+    if (incoming) {
+      setOmsOrders(incoming);
+    }
+  }, []);
+
   const fetchOmsOrders = useCallback(async () => {
     try {
-      const res = await apiFetch('/api/streak/oms/orders?limit=100');
+      const res = await apiFetch('/api/streak/oms/orders?limit=200');
       if (res.ok) {
         const body = await res.json();
         setOmsOrders(Array.isArray(body.orders) ? (body.orders as OmsOrderRecord[]) : []);
@@ -49,13 +75,19 @@ export function DeploymentsConsole({ onGoToStrategies, onGoToRisk }: Props) {
     try {
       const res = await apiFetch('/api/streak/deployments');
       if (res.ok) {
-        setData((await res.json()) as DeploymentsPayload);
+        const body = (await res.json()) as DeploymentsPayload;
+        setData(body);
+        syncOrdersFromPayload(body);
+        if (!Array.isArray(body.orders) && !Array.isArray(body.oms_orders)) {
+          void fetchOmsOrders();
+        }
+        return;
       }
     } catch {
       // ignore transient network glitches
     }
     void fetchOmsOrders();
-  }, [fetchOmsOrders]);
+  }, [fetchOmsOrders, syncOrdersFromPayload]);
 
   const handleReconcileBroker = async () => {
     setReconciling(true);
@@ -88,22 +120,29 @@ export function DeploymentsConsole({ onGoToStrategies, onGoToRisk }: Props) {
     wsRef.current = ws;
     ws.onmessage = (ev) => {
       try {
-        const msg = JSON.parse(ev.data);
+        const msg = JSON.parse(ev.data) as DeploymentsPayload;
         if (msg && Array.isArray(msg.deployments)) {
-          setData(msg as DeploymentsPayload);
+          setData(msg);
+          syncOrdersFromPayload(msg);
         }
       } catch {
         // ignore
       }
     };
+    const pollTimer = window.setInterval(() => {
+      if (!wsRef.current || wsRef.current.readyState !== WebSocket.OPEN) {
+        void fetchDeployments();
+      }
+    }, 5000);
     return () => {
+      window.clearInterval(pollTimer);
       try {
         ws.close();
       } catch {
         // ignore
       }
     };
-  }, [fetchDeployments]);
+  }, [fetchDeployments, syncOrdersFromPayload]);
 
   const handleControl = async (id: string, action: 'pause' | 'resume' | 'square_off' | 'stop' | 'delete') => {
     setBusyId(id);
@@ -200,9 +239,126 @@ export function DeploymentsConsole({ onGoToStrategies, onGoToRisk }: Props) {
   const pendingAlerts = data?.pending_alerts || [];
   const allAlerts = data?.alerts || [];
 
+  const depNameById = useMemo(() => {
+    const map = new Map<string, { name: string; exec_mode: string }>();
+    for (const d of deployments) {
+      map.set(d.id, { name: d.name, exec_mode: d.exec_mode });
+    }
+    return map;
+  }, [deployments]);
+
+  const allTrades: DeploymentTradeRow[] = useMemo(() => {
+    if (Array.isArray(data?.trades) && data.trades.length > 0) {
+      return data.trades;
+    }
+    const merged: DeploymentTradeRow[] = [];
+    for (const d of deployments) {
+      for (const t of d.trades || []) {
+        merged.push({
+          ...t,
+          deployment_id: t.deployment_id || d.id,
+          deployment_name: t.deployment_name || d.name,
+          exec_mode: t.exec_mode || d.exec_mode,
+        });
+      }
+    }
+    merged.sort((a, b) => String(b.executed_at_ist || '').localeCompare(String(a.executed_at_ist || '')));
+    return merged;
+  }, [data?.trades, deployments]);
+
+  const scopedOrders = useMemo(() => {
+    const depIds = new Set(filtered.map((d) => d.id));
+    if (tab === 'all') return omsOrders;
+    return omsOrders.filter((o) => {
+      const m = (o.exec_mode || o.mode || depNameById.get(o.deployment_id)?.exec_mode || '').toLowerCase();
+      if (tab === 'paper') return m === 'paper' || depIds.has(o.deployment_id);
+      if (tab === 'live_alert') return m === 'live_alert' || depIds.has(o.deployment_id);
+      if (tab === 'live_auto') return m === 'live_auto' || depIds.has(o.deployment_id);
+      return true;
+    });
+  }, [filtered, omsOrders, tab, depNameById]);
+
+  const scopedTrades = useMemo(() => {
+    if (tab === 'all') return allTrades;
+    const depIds = new Set(filtered.map((d) => d.id));
+    return allTrades.filter((t) => {
+      const m = (t.exec_mode || '').toLowerCase();
+      if (tab === 'paper') return m === 'paper' || (t.deployment_id ? depIds.has(t.deployment_id) : false);
+      if (tab === 'live_alert') return m === 'live_alert' || (t.deployment_id ? depIds.has(t.deployment_id) : false);
+      if (tab === 'live_auto') return m === 'live_auto' || (t.deployment_id ? depIds.has(t.deployment_id) : false);
+      return true;
+    });
+  }, [allTrades, filtered, tab]);
+
+  const scopedPositions = useMemo(() => {
+    const rows: Array<{
+      deploymentId: string;
+      deploymentName: string;
+      execMode: string;
+      stopLossPct: number;
+      trailStepPct: number;
+      symbol: string;
+      qty: number;
+      side: string;
+      entryPrice: number;
+      lastPrice: number;
+      activeStop: number | null;
+      trailSteps: number;
+      unrealizedPnl: number;
+      entryAtIst: string;
+    }> = [];
+    for (const d of filtered) {
+      for (const p of d.positions || []) {
+        const side = p.side || (p.qty < 0 ? 'SHORT' : 'LONG');
+        const unreal = (p.last_price - p.entry_price) * p.qty;
+        rows.push({
+          deploymentId: d.id,
+          deploymentName: d.name,
+          execMode: d.exec_mode,
+          stopLossPct: d.stop_loss_pct,
+          trailStepPct: d.trail_step_pct || 0.1,
+          symbol: p.symbol,
+          qty: Math.abs(p.qty),
+          side,
+          entryPrice: p.entry_price,
+          lastPrice: p.last_price,
+          activeStop: p.active_stop ?? null,
+          trailSteps: p.trail_steps ?? -1,
+          unrealizedPnl: unreal,
+          entryAtIst: p.entry_at_ist,
+        });
+      }
+    }
+    return rows;
+  }, [filtered]);
+
+  const filteredOmsTabOrders = useMemo(() => {
+    if (modeFilter === 'all') return omsOrders;
+    return omsOrders.filter((o) => {
+      const m = (o.exec_mode || o.mode || depNameById.get(o.deployment_id)?.exec_mode || '').toLowerCase();
+      return modeFilter === 'paper' ? m === 'paper' : m !== 'paper';
+    });
+  }, [omsOrders, modeFilter, depNameById]);
+
+  const filteredTradesTabRows = useMemo(() => {
+    if (modeFilter === 'all') return allTrades;
+    return allTrades.filter((t) => {
+      const m = (t.exec_mode || '').toLowerCase();
+      return modeFilter === 'paper' ? m === 'paper' : m !== 'paper';
+    });
+  }, [allTrades, modeFilter]);
+
   const nbtCount = deployments.filter((d) => d.exec_mode === 'live_alert').length;
   const paperCount = deployments.filter((d) => d.exec_mode === 'paper').length;
   const autoCount = deployments.filter((d) => d.exec_mode === 'live_auto').length;
+  const bookScopeLabel =
+    tab === 'paper'
+      ? 'Paper Trading'
+      : tab === 'live_alert'
+        ? 'Notification Based Trading'
+        : tab === 'live_auto'
+          ? 'Gated Auto-Execute'
+          : 'All Deployments';
 
   return (
     <div className="space-y-5">
@@ -380,11 +536,12 @@ export function DeploymentsConsole({ onGoToStrategies, onGoToRisk }: Props) {
         {(
           [
             ['all', `All (${deployments.length})`],
-            ['live_alert', `Notification Based Trading (${nbtCount})`],
             ['paper', `Paper Trading (${paperCount})`],
+            ['live_alert', `Notification Based Trading (${nbtCount})`],
             ['live_auto', `Gated Auto-Execute (${autoCount})`],
+            ['oms', `Order Book / OMS (${omsOrders.length})`],
+            ['trades', `Trade List (${allTrades.length})`],
             ['alerts', `Alert Log (${allAlerts.length})`],
-            ['oms', `OMS Order Lifecycle (${omsOrders.length})`],
           ] as const
         ).map(([id, label]) => (
           <button
@@ -402,7 +559,26 @@ export function DeploymentsConsole({ onGoToStrategies, onGoToRisk }: Props) {
 
       {tab === 'oms' ? (
         <div className="space-y-3">
-          {omsOrders.some((o) => {
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <p className="text-xs text-slate-400">
+              Complete order book across Paper Trading, Quick Orders, and Live Deployments (both entry &amp; exit legs).
+            </p>
+            <div className="flex items-center gap-1 rounded-lg border border-slate-800 bg-[#0b1120] p-1 text-[11px]">
+              {(['all', 'paper', 'live'] as const).map((m) => (
+                <button
+                  key={m}
+                  type="button"
+                  onClick={() => setModeFilter(m)}
+                  className={`rounded px-2.5 py-1 font-semibold capitalize ${
+                    modeFilter === m ? 'bg-sky-500/20 text-sky-300' : 'text-slate-400 hover:text-slate-200'
+                  }`}
+                >
+                  {m}
+                </button>
+              ))}
+            </div>
+          </div>
+          {filteredOmsTabOrders.some((o) => {
             const st = (o.status || '').toUpperCase();
             return st === 'MANUAL_INTERVENTION' || st === 'UNCERTAIN';
           }) && (
@@ -417,25 +593,26 @@ export function DeploymentsConsole({ onGoToStrategies, onGoToRisk }: Props) {
             </div>
           )}
           <div className="overflow-x-auto rounded-xl border border-slate-800 bg-[#111827] p-4">
-            {omsOrders.length === 0 ? (
+            {filteredOmsTabOrders.length === 0 ? (
               <p className="py-8 text-center text-xs text-slate-500">
-                No OMS orders recorded yet. Paper, quick, and live orders appear here with full broker fill reconciliation.
+                No {modeFilter === 'all' ? '' : `${modeFilter} `}orders recorded yet. Paper, quick, and live orders appear here in real time as strategies trigger signals.
               </p>
             ) : (
               <table className="w-full text-xs">
                 <thead className="border-b border-slate-800 text-[11px] uppercase text-slate-500">
                   <tr>
-                    <th className="py-2 text-left">Client / Broker ID</th>
+                    <th className="py-2 text-left">Time (IST)</th>
+                    <th className="py-2 text-left">Strategy / Order ID</th>
                     <th className="py-2 text-left">Instrument</th>
                     <th className="py-2 text-left">Side / Product</th>
                     <th className="py-2 text-right">Filled / Qty</th>
                     <th className="py-2 text-right">Avg ₹</th>
                     <th className="py-2 pl-3 text-left">Lifecycle State</th>
-                    <th className="py-2 text-left">Note / Operator Action</th>
+                    <th className="py-2 text-left">Reason / Action</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-800/60 font-mono tabular-nums">
-                  {omsOrders.map((o) => {
+                  {filteredOmsTabOrders.map((o) => {
                     const st = (o.status || '').toUpperCase();
                     const statusBadge =
                       st === 'FILLED'
@@ -458,32 +635,36 @@ export function DeploymentsConsole({ onGoToStrategies, onGoToRisk }: Props) {
                     const totalQty = Number(o.quantity ?? o.qty ?? 0);
                     const filledQty = Number(o.filled_quantity ?? o.filled_qty ?? 0);
                     const avgPx = Number(o.average_fill_price ?? o.avg_price ?? o.limit_price ?? 0);
-                    const modeLabel = o.exec_mode || o.mode || '';
+                    const modeLabel = o.exec_mode || o.mode || depNameById.get(o.deployment_id)?.exec_mode || '';
+                    const stratLabel = o.deployment_name || depNameById.get(o.deployment_id)?.name || o.deployment_id || '—';
                     const needsManualResolve = st === 'MANUAL_INTERVENTION' || st === 'UNCERTAIN';
                     return (
                       <tr key={o.client_order_id} className="hover:bg-slate-800/30">
-                        <td className="py-2 text-[11px] text-slate-300">
-                          <div>{o.client_order_id}</div>
+                        <td className="py-2 pr-3 text-[11px] text-slate-400 whitespace-nowrap">
+                          {fmtIstTime(o.updated_at_ist || o.created_at_ist)}
+                        </td>
+                        <td className="py-2 pr-3 text-[11px] text-slate-300">
+                          <div className="font-sans font-semibold text-slate-100">{stratLabel}</div>
                           <div className="text-[10px] text-slate-500">
-                            {o.broker_order_id || '—'} · {modeLabel}
+                            {o.broker_order_id || o.client_order_id} · {modeLabel || 'paper'}
                           </div>
                         </td>
-                        <td className="py-2 text-slate-100">
+                        <td className="py-2 pr-3 text-slate-100">
                           {o.symbol} <span className="text-slate-500">({o.exchange})</span>
                         </td>
-                        <td className="py-2">
+                        <td className="py-2 pr-3">
                           <span className={o.side === 'BUY' || o.side === 'COVER' ? 'text-emerald-400' : 'text-red-400'}>
                             {o.side}
                           </span>{' '}
                           <span className="text-slate-400">{o.product}</span>
                         </td>
-                        <td className="py-2 text-right text-slate-200">
+                        <td className="py-2 pr-3 text-right text-slate-200">
                           {filledQty} / {totalQty}
                         </td>
-                        <td className="py-2 text-right text-slate-200">
+                        <td className="py-2 pr-3 text-right text-slate-200">
                           {avgPx > 0 ? `₹${avgPx.toFixed(2)}` : '—'}
                         </td>
-                        <td className="py-2 pl-3 font-sans">
+                        <td className="py-2 pl-3 pr-3 font-sans">
                           <span
                             className={`inline-block rounded border px-2 py-0.5 text-[11px] font-semibold ${statusBadge.cls}`}
                           >
@@ -491,7 +672,7 @@ export function DeploymentsConsole({ onGoToStrategies, onGoToRisk }: Props) {
                           </span>
                         </td>
                         <td className="py-2 font-sans text-slate-400">
-                          <div>{o.rejection_reason || o.updated_at_ist.slice(11, 19)}</div>
+                          <div>{o.rejection_reason || o.reason || '—'}</div>
                           {needsManualResolve && (
                             <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
                               <button
@@ -530,6 +711,91 @@ export function DeploymentsConsole({ onGoToStrategies, onGoToRisk }: Props) {
                       </tr>
                     );
                   })}
+                </tbody>
+              </table>
+            )}
+          </div>
+        </div>
+      ) : tab === 'trades' ? (
+        <div className="space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <p className="text-xs text-slate-400">
+              Completed round-trip trades with entry/exit fill prices, 2026 Indian brokerage/STT/GST charges, and net P&amp;L.
+            </p>
+            <div className="flex items-center gap-1 rounded-lg border border-slate-800 bg-[#0b1120] p-1 text-[11px]">
+              {(['all', 'paper', 'live'] as const).map((m) => (
+                <button
+                  key={m}
+                  type="button"
+                  onClick={() => setModeFilter(m)}
+                  className={`rounded px-2.5 py-1 font-semibold capitalize ${
+                    modeFilter === m ? 'bg-sky-500/20 text-sky-300' : 'text-slate-400 hover:text-slate-200'
+                  }`}
+                >
+                  {m}
+                </button>
+              ))}
+            </div>
+          </div>
+          <div className="overflow-x-auto rounded-xl border border-slate-800 bg-[#111827] p-4">
+            {filteredTradesTabRows.length === 0 ? (
+              <p className="py-8 text-center text-xs text-slate-500">
+                No closed {modeFilter === 'all' ? '' : `${modeFilter} `}trades yet. Open entries appear immediately in the Order Book / Open Positions panel.
+              </p>
+            ) : (
+              <table className="w-full text-xs">
+                <thead className="border-b border-slate-800 text-[11px] uppercase text-slate-500">
+                  <tr>
+                    <th className="py-2 text-left">Closed (IST)</th>
+                    <th className="py-2 text-left">Strategy</th>
+                    <th className="py-2 text-left">Symbol</th>
+                    <th className="py-2 text-left">Leg</th>
+                    <th className="py-2 text-right">Qty</th>
+                    <th className="py-2 text-right">Entry ₹</th>
+                    <th className="py-2 text-right">Exit ₹</th>
+                    <th className="py-2 text-right">Gross P&amp;L</th>
+                    <th className="py-2 text-right">Charges</th>
+                    <th className="py-2 text-right">Net P&amp;L</th>
+                    <th className="py-2 pl-3 text-left">Exit Reason</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-800/60 font-mono tabular-nums">
+                  {filteredTradesTabRows.map((t) => (
+                    <tr key={t.id} className="hover:bg-slate-800/30">
+                      <td className="py-2 pr-3 text-[11px] text-slate-400 whitespace-nowrap">
+                        {fmtIstTime(t.executed_at_ist)}
+                      </td>
+                      <td className="py-2 pr-3 font-sans text-slate-200">
+                        <div>{t.deployment_name || t.deployment_id || '—'}</div>
+                        <div className="font-mono text-[10px] text-slate-500">{t.exec_mode || 'paper'}</div>
+                      </td>
+                      <td className="py-2 pr-3 font-semibold text-slate-100">{t.symbol}</td>
+                      <td className="py-2 pr-3">
+                        <span className={t.side === 'COVER' ? 'text-amber-300' : 'text-sky-300'}>{t.side}</span>
+                      </td>
+                      <td className="py-2 pr-3 text-right text-slate-200">{t.qty}</td>
+                      <td className="py-2 pr-3 text-right text-slate-300">₹{Number(t.entry_price || 0).toFixed(2)}</td>
+                      <td className="py-2 pr-3 text-right text-slate-200">₹{Number(t.exit_price || 0).toFixed(2)}</td>
+                      <td
+                        className={`py-2 pr-3 text-right ${
+                          t.gross_pnl >= 0 ? 'text-emerald-400' : 'text-red-400'
+                        }`}
+                      >
+                        {t.gross_pnl >= 0 ? '+' : ''}
+                        {fmtInr(t.gross_pnl)}
+                      </td>
+                      <td className="py-2 pr-3 text-right text-amber-300">{fmtInr(t.charges)}</td>
+                      <td
+                        className={`py-2 pr-3 text-right font-semibold ${
+                          t.net_pnl >= 0 ? 'text-emerald-400' : 'text-red-400'
+                        }`}
+                      >
+                        {t.net_pnl >= 0 ? '+' : ''}
+                        {fmtInr(t.net_pnl)}
+                      </td>
+                      <td className="py-2 pl-3 font-sans text-slate-400">{t.reason}</td>
+                    </tr>
+                  ))}
                 </tbody>
               </table>
             )}
@@ -680,12 +946,47 @@ export function DeploymentsConsole({ onGoToStrategies, onGoToRisk }: Props) {
                                   })}
                                 </div>
                               )}
-                              {d.trades.slice(-5).map((t) => (
-                                <div key={t.id} className="text-slate-400">
-                                  {t.executed_at_ist.slice(11, 19)} {t.side} {t.symbol} × {t.qty} · {t.reason} ·{' '}
-                                  {fmtInr(t.net_pnl)}
+                              {(d.orders || []).length > 0 && (
+                                <div className="space-y-0.5 border-t border-slate-800/80 pt-1.5">
+                                  <div className="text-[10px] font-semibold uppercase tracking-wider text-slate-500">
+                                    Recent Orders ({(d.orders || []).length})
+                                  </div>
+                                  {(d.orders || []).slice(0, 15).map((o) => (
+                                    <div key={o.client_order_id} className="text-slate-300">
+                                      {fmtIstTime(o.updated_at_ist || o.created_at_ist)}{' '}
+                                      <span
+                                        className={
+                                          o.side === 'BUY' || o.side === 'COVER' ? 'text-emerald-400' : 'text-red-400'
+                                        }
+                                      >
+                                        {o.side}
+                                      </span>{' '}
+                                      {o.symbol} × {o.filled_quantity ?? o.quantity ?? 0} @ ₹
+                                      {Number(o.average_fill_price ?? o.avg_price ?? o.limit_price ?? 0).toFixed(2)} ·{' '}
+                                      {o.status}
+                                      {o.reason ? ` · ${o.reason}` : ''}
+                                    </div>
+                                  ))}
                                 </div>
-                              ))}
+                              )}
+                              {d.trades.length > 0 && (
+                                <div className="space-y-0.5 border-t border-slate-800/80 pt-1.5">
+                                  <div className="text-[10px] font-semibold uppercase tracking-wider text-slate-500">
+                                    Recent Closed Trades ({d.trades.length})
+                                  </div>
+                                  {d.trades.slice(0, 15).map((t) => (
+                                    <div key={t.id} className="text-slate-400">
+                                      {fmtIstTime(t.executed_at_ist)} {t.side} {t.symbol} × {t.qty} (₹
+                                      {Number(t.entry_price || 0).toFixed(2)} → ₹{Number(t.exit_price || 0).toFixed(2)}) ·{' '}
+                                      {t.reason} ·{' '}
+                                      <span className={t.net_pnl >= 0 ? 'text-emerald-400' : 'text-red-400'}>
+                                        {t.net_pnl >= 0 ? '+' : ''}
+                                        {fmtInr(t.net_pnl)}
+                                      </span>
+                                    </div>
+                                  ))}
+                                </div>
+                              )}
                             </div>
                           )}
                         </td>
@@ -847,6 +1148,246 @@ export function DeploymentsConsole({ onGoToStrategies, onGoToRisk }: Props) {
             </table>
           </div>
         </div>
+      )}
+
+      {/* Always-Visible Trade List & Order Book Panel for Active Strategy Tab (All / Paper / Alerts / Auto) */}
+      {(tab === 'all' || tab === 'paper' || tab === 'live_alert' || tab === 'live_auto') && (
+        <section className="overflow-hidden rounded-xl border border-slate-800 bg-[#111827]">
+          <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-800 bg-[#0b1120] px-4 py-3">
+            <div className="flex items-center gap-2">
+              <BookOpen className="h-4 w-4 text-sky-400" />
+              <h2 className="text-sm font-semibold text-slate-100">
+                {bookScopeLabel} — Order Book &amp; Trade List
+              </h2>
+            </div>
+            <div className="flex flex-wrap items-center gap-1 rounded-lg border border-slate-800 bg-[#111827] p-1 text-xs">
+              {(
+                [
+                  ['orders', `Order Book (${scopedOrders.length})`],
+                  ['positions', `Open Positions (${scopedPositions.length})`],
+                  ['trades', `Closed Trades (${scopedTrades.length})`],
+                ] as const
+              ).map(([subId, subLabel]) => (
+                <button
+                  key={subId}
+                  type="button"
+                  onClick={() => setBookSubTab(subId)}
+                  className={`rounded-md px-3 py-1 font-semibold transition-colors ${
+                    bookSubTab === subId ? 'bg-sky-500/20 text-sky-300' : 'text-slate-400 hover:text-slate-200'
+                  }`}
+                >
+                  {subLabel}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          <div className="overflow-x-auto p-4">
+            {bookSubTab === 'orders' ? (
+              scopedOrders.length === 0 ? (
+                <p className="py-6 text-center text-xs text-slate-500">
+                  No {tab === 'paper' ? 'paper ' : ''}orders executed yet. As soon as a running strategy enters or exits a trade, every order fill appears here in real time.
+                </p>
+              ) : (
+                <table className="w-full text-xs">
+                  <thead className="border-b border-slate-800 text-[11px] uppercase text-slate-500">
+                    <tr>
+                      <th className="py-2 text-left">Time (IST)</th>
+                      <th className="py-2 text-left">Strategy</th>
+                      <th className="py-2 text-left">Symbol</th>
+                      <th className="py-2 text-left">Side / Product</th>
+                      <th className="py-2 text-right">Filled / Qty</th>
+                      <th className="py-2 text-right">Fill Price ₹</th>
+                      <th className="py-2 pl-3 text-left">Status</th>
+                      <th className="py-2 text-left">Reason / Order ID</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-800/60 font-mono tabular-nums">
+                    {scopedOrders.map((o) => {
+                      const st = (o.status || '').toUpperCase();
+                      const totalQty = Number(o.quantity ?? o.qty ?? 0);
+                      const filledQty = Number(o.filled_quantity ?? o.filled_qty ?? 0);
+                      const avgPx = Number(o.average_fill_price ?? o.avg_price ?? o.limit_price ?? 0);
+                      const stratLabel =
+                        o.deployment_name || depNameById.get(o.deployment_id)?.name || o.deployment_id || '—';
+                      return (
+                        <tr key={o.client_order_id} className="hover:bg-slate-800/30">
+                          <td className="py-2 pr-3 text-[11px] text-slate-400 whitespace-nowrap">
+                            {fmtIstTime(o.updated_at_ist || o.created_at_ist)}
+                          </td>
+                          <td className="py-2 pr-3 font-sans text-slate-200">{stratLabel}</td>
+                          <td className="py-2 pr-3 font-semibold text-slate-100">
+                            {o.symbol} <span className="font-normal text-slate-500">({o.exchange})</span>
+                          </td>
+                          <td className="py-2 pr-3">
+                            <span
+                              className={
+                                o.side === 'BUY' || o.side === 'COVER'
+                                  ? 'font-semibold text-emerald-400'
+                                  : 'font-semibold text-red-400'
+                              }
+                            >
+                              {o.side}
+                            </span>{' '}
+                            <span className="text-slate-400">{o.product}</span>
+                          </td>
+                          <td className="py-2 pr-3 text-right text-slate-200">
+                            {filledQty} / {totalQty}
+                          </td>
+                          <td className="py-2 pr-3 text-right text-slate-100">
+                            {avgPx > 0 ? `₹${avgPx.toFixed(2)}` : '—'}
+                          </td>
+                          <td className="py-2 pl-3 pr-3 font-sans">
+                            <span
+                              className={`inline-block rounded border px-2 py-0.5 text-[11px] font-semibold ${
+                                st === 'FILLED'
+                                  ? 'border-emerald-700/70 bg-emerald-950/40 text-emerald-300'
+                                  : st === 'REJECTED' || st === 'CANCELLED'
+                                    ? 'border-red-800/70 bg-red-950/40 text-red-300'
+                                    : 'border-sky-700/70 bg-sky-950/40 text-sky-300'
+                              }`}
+                            >
+                              {st || 'UNKNOWN'}
+                            </span>
+                          </td>
+                          <td className="py-2 font-sans text-slate-400">
+                            <div>{o.rejection_reason || o.reason || '—'}</div>
+                            <div className="font-mono text-[10px] text-slate-500">
+                              {o.broker_order_id || o.client_order_id}
+                            </div>
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              )
+            ) : bookSubTab === 'positions' ? (
+              scopedPositions.length === 0 ? (
+                <p className="py-6 text-center text-xs text-slate-500">
+                  No open {tab === 'paper' ? 'paper ' : ''}positions right now.
+                </p>
+              ) : (
+                <table className="w-full text-xs">
+                  <thead className="border-b border-slate-800 text-[11px] uppercase text-slate-500">
+                    <tr>
+                      <th className="py-2 text-left">Entry (IST)</th>
+                      <th className="py-2 text-left">Strategy</th>
+                      <th className="py-2 text-left">Symbol</th>
+                      <th className="py-2 text-left">Side</th>
+                      <th className="py-2 text-right">Qty</th>
+                      <th className="py-2 text-right">Entry ₹</th>
+                      <th className="py-2 text-right">LTP ₹</th>
+                      <th className="py-2 text-right">Active SL</th>
+                      <th className="py-2 text-right">Unrealized P&amp;L</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-800/60 font-mono tabular-nums">
+                    {scopedPositions.map((p) => {
+                      const stopTag =
+                        p.trailSteps === 0
+                          ? 'BE'
+                          : p.trailSteps > 0
+                            ? `TRAIL +${(p.trailSteps * p.trailStepPct).toFixed(1)}%`
+                            : `INIT -${p.stopLossPct}%`;
+                      return (
+                        <tr key={`${p.deploymentId}:${p.symbol}`} className="hover:bg-slate-800/30">
+                          <td className="py-2 pr-3 text-[11px] text-slate-400 whitespace-nowrap">
+                            {fmtIstTime(p.entryAtIst)}
+                          </td>
+                          <td className="py-2 pr-3 font-sans text-slate-200">{p.deploymentName}</td>
+                          <td className="py-2 pr-3 font-semibold text-slate-100">{p.symbol}</td>
+                          <td className="py-2 pr-3">
+                            <span
+                              className={
+                                p.side === 'SHORT'
+                                  ? 'font-semibold text-red-400'
+                                  : 'font-semibold text-emerald-400'
+                              }
+                            >
+                              {p.side}
+                            </span>
+                          </td>
+                          <td className="py-2 pr-3 text-right text-slate-200">{p.qty}</td>
+                          <td className="py-2 pr-3 text-right text-slate-300">₹{p.entryPrice.toFixed(2)}</td>
+                          <td className="py-2 pr-3 text-right text-slate-100">₹{p.lastPrice.toFixed(2)}</td>
+                          <td className="py-2 pr-3 text-right">
+                            {p.activeStop != null ? (
+                              <span className={p.trailSteps >= 0 ? 'text-amber-300' : 'text-red-400'}>
+                                ₹{p.activeStop.toFixed(2)}{' '}
+                                <span className="text-[10px] text-slate-500">({stopTag})</span>
+                              </span>
+                            ) : (
+                              '—'
+                            )}
+                          </td>
+                          <td
+                            className={`py-2 text-right font-semibold ${
+                              p.unrealizedPnl >= 0 ? 'text-emerald-400' : 'text-red-400'
+                            }`}
+                          >
+                            {p.unrealizedPnl >= 0 ? '+' : ''}
+                            {fmtInr(p.unrealizedPnl)}
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              )
+            ) : scopedTrades.length === 0 ? (
+              <p className="py-6 text-center text-xs text-slate-500">
+                No closed {tab === 'paper' ? 'paper ' : ''}trades yet. Completed trades with net P&amp;L and exit reason appear here once a position closes.
+              </p>
+            ) : (
+              <table className="w-full text-xs">
+                <thead className="border-b border-slate-800 text-[11px] uppercase text-slate-500">
+                  <tr>
+                    <th className="py-2 text-left">Closed (IST)</th>
+                    <th className="py-2 text-left">Strategy</th>
+                    <th className="py-2 text-left">Symbol</th>
+                    <th className="py-2 text-left">Exit Leg</th>
+                    <th className="py-2 text-right">Qty</th>
+                    <th className="py-2 text-right">Entry ₹</th>
+                    <th className="py-2 text-right">Exit ₹</th>
+                    <th className="py-2 text-right">Charges</th>
+                    <th className="py-2 text-right">Net P&amp;L</th>
+                    <th className="py-2 pl-3 text-left">Reason</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-800/60 font-mono tabular-nums">
+                  {scopedTrades.map((t) => (
+                    <tr key={t.id} className="hover:bg-slate-800/30">
+                      <td className="py-2 pr-3 text-[11px] text-slate-400 whitespace-nowrap">
+                        {fmtIstTime(t.executed_at_ist)}
+                      </td>
+                      <td className="py-2 pr-3 font-sans text-slate-200">
+                        {t.deployment_name || t.deployment_id || '—'}
+                      </td>
+                      <td className="py-2 pr-3 font-semibold text-slate-100">{t.symbol}</td>
+                      <td className="py-2 pr-3">
+                        <span className={t.side === 'COVER' ? 'text-amber-300' : 'text-sky-300'}>{t.side}</span>
+                      </td>
+                      <td className="py-2 pr-3 text-right text-slate-200">{t.qty}</td>
+                      <td className="py-2 pr-3 text-right text-slate-300">₹{Number(t.entry_price || 0).toFixed(2)}</td>
+                      <td className="py-2 pr-3 text-right text-slate-200">₹{Number(t.exit_price || 0).toFixed(2)}</td>
+                      <td className="py-2 pr-3 text-right text-amber-300">{fmtInr(t.charges)}</td>
+                      <td
+                        className={`py-2 pr-3 text-right font-semibold ${
+                          t.net_pnl >= 0 ? 'text-emerald-400' : 'text-red-400'
+                        }`}
+                      >
+                        {t.net_pnl >= 0 ? '+' : ''}
+                        {fmtInr(t.net_pnl)}
+                      </td>
+                      <td className="py-2 pl-3 font-sans text-slate-400">{t.reason}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            )}
+          </div>
+        </section>
       )}
     </div>
   );

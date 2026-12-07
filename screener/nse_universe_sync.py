@@ -24,6 +24,7 @@ import io
 import json
 import logging
 import os
+import re
 import threading
 import urllib.error
 import urllib.request
@@ -50,6 +51,11 @@ _NSE_INDEX_UNDERLYINGS = {
     "SYMBOL",
 }
 
+# Strict NSE trading symbol validator: allows tickers like RELIANCE, M&M, BAJAJ-AUTO,
+# 360ONE, MCDOWELL-N, TMPV, etc. while rejecting HTML/JS/CSS fragments and error lines.
+_VALID_NSE_SYMBOL_RE = re.compile(r"^(?=.*[A-Z])[A-Z0-9][A-Z0-9&_-]{0,23}$")
+_HTML_SIGNATURES = ("<!doctype", "<html", "<head", "<script", "<body", "<title")
+
 
 @dataclass(frozen=True)
 class NseUniverseSource:
@@ -69,8 +75,8 @@ NSE_UNIVERSE_SOURCES: Dict[str, NseUniverseSource] = {
         label="NIFTY 50",
         filename="ind_nifty50list.csv",
         urls=(
-            "https://www.niftyindices.com/IndexConstituent/ind_nifty50list.csv",
             "https://nsearchives.nseindia.com/content/indices/ind_nifty50list.csv",
+            "https://www.niftyindices.com/IndexConstituent/ind_nifty50list.csv",
         ),
         kind="index",
         description="NSE Nifty 50 benchmark index constituents",
@@ -80,8 +86,8 @@ NSE_UNIVERSE_SOURCES: Dict[str, NseUniverseSource] = {
         label="NIFTY Next 50",
         filename="ind_niftynext50list.csv",
         urls=(
-            "https://www.niftyindices.com/IndexConstituent/ind_niftynext50list.csv",
             "https://nsearchives.nseindia.com/content/indices/ind_niftynext50list.csv",
+            "https://www.niftyindices.com/IndexConstituent/ind_niftynext50list.csv",
         ),
         kind="index",
         description="NSE Nifty Next 50 index constituents",
@@ -91,8 +97,8 @@ NSE_UNIVERSE_SOURCES: Dict[str, NseUniverseSource] = {
         label="NIFTY 100",
         filename="ind_nifty100list.csv",
         urls=(
-            "https://www.niftyindices.com/IndexConstituent/ind_nifty100list.csv",
             "https://nsearchives.nseindia.com/content/indices/ind_nifty100list.csv",
+            "https://www.niftyindices.com/IndexConstituent/ind_nifty100list.csv",
         ),
         kind="index",
         description="NSE Nifty 100 large-cap index constituents",
@@ -102,8 +108,8 @@ NSE_UNIVERSE_SOURCES: Dict[str, NseUniverseSource] = {
         label="NIFTY 200",
         filename="ind_nifty200list.csv",
         urls=(
-            "https://www.niftyindices.com/IndexConstituent/ind_nifty200list.csv",
             "https://nsearchives.nseindia.com/content/indices/ind_nifty200list.csv",
+            "https://www.niftyindices.com/IndexConstituent/ind_nifty200list.csv",
         ),
         kind="index",
         description="NSE Nifty 200 large & mid-cap index constituents",
@@ -113,8 +119,8 @@ NSE_UNIVERSE_SOURCES: Dict[str, NseUniverseSource] = {
         label="NIFTY 500",
         filename="ind_nifty500list.csv",
         urls=(
-            "https://www.niftyindices.com/IndexConstituent/ind_nifty500list.csv",
             "https://nsearchives.nseindia.com/content/indices/ind_nifty500list.csv",
+            "https://www.niftyindices.com/IndexConstituent/ind_nifty500list.csv",
         ),
         kind="index",
         description="NSE Nifty 500 broad market index constituents",
@@ -124,8 +130,8 @@ NSE_UNIVERSE_SOURCES: Dict[str, NseUniverseSource] = {
         label="NIFTY Midcap 150",
         filename="ind_niftymidcap150list.csv",
         urls=(
-            "https://www.niftyindices.com/IndexConstituent/ind_niftymidcap150list.csv",
             "https://nsearchives.nseindia.com/content/indices/ind_niftymidcap150list.csv",
+            "https://www.niftyindices.com/IndexConstituent/ind_niftymidcap150list.csv",
         ),
         kind="index",
         description="NSE Nifty Midcap 150 constituents",
@@ -135,8 +141,8 @@ NSE_UNIVERSE_SOURCES: Dict[str, NseUniverseSource] = {
         label="NIFTY Smallcap 250",
         filename="ind_niftysmallcap250list.csv",
         urls=(
-            "https://www.niftyindices.com/IndexConstituent/ind_niftysmallcap250list.csv",
             "https://nsearchives.nseindia.com/content/indices/ind_niftysmallcap250list.csv",
+            "https://www.niftyindices.com/IndexConstituent/ind_niftysmallcap250list.csv",
         ),
         kind="index",
         description="NSE Nifty Smallcap 250 constituents",
@@ -146,8 +152,8 @@ NSE_UNIVERSE_SOURCES: Dict[str, NseUniverseSource] = {
         label="NIFTY Bank",
         filename="ind_niftybanklist.csv",
         urls=(
-            "https://www.niftyindices.com/IndexConstituent/ind_niftybanklist.csv",
             "https://nsearchives.nseindia.com/content/indices/ind_niftybanklist.csv",
+            "https://www.niftyindices.com/IndexConstituent/ind_niftybanklist.csv",
         ),
         kind="index",
         description="NSE Nifty Bank sectoral index constituents",
@@ -157,8 +163,8 @@ NSE_UNIVERSE_SOURCES: Dict[str, NseUniverseSource] = {
         label="NIFTY IT",
         filename="ind_niftyitlist.csv",
         urls=(
-            "https://www.niftyindices.com/IndexConstituent/ind_niftyitlist.csv",
             "https://nsearchives.nseindia.com/content/indices/ind_niftyitlist.csv",
+            "https://www.niftyindices.com/IndexConstituent/ind_niftyitlist.csv",
         ),
         kind="index",
         description="NSE Nifty IT sectoral index constituents",
@@ -190,6 +196,9 @@ _BROWSER_HEADERS = {
 def _default_http_get(url: str, timeout: float = 15.0) -> str:
     req = urllib.request.Request(url, headers=_BROWSER_HEADERS, method="GET")
     with urllib.request.urlopen(req, timeout=timeout) as resp:
+        content_type = str(resp.headers.get("Content-Type", "") or "").lower()
+        if "html" in content_type:
+            raise ValueError(f"Expected CSV from {url}, got HTML ({content_type})")
         raw = resp.read()
     return raw.decode("utf-8-sig", errors="replace")
 
@@ -199,6 +208,10 @@ def parse_symbols_from_csv_text(csv_text: str, *, kind: str = "index") -> List[s
     Parse clean, deduplicated NSE equity symbols from official NSE CSV content
     (or any custom CSV containing a `Symbol` / `Trading Symbol` column or single column).
     """
+    raw_head = (csv_text or "").lstrip()[:512].lower()
+    if not raw_head or any(sig in raw_head for sig in _HTML_SIGNATURES):
+        return []
+
     lines = [ln for ln in (csv_text or "").splitlines() if ln.strip()]
     if not lines:
         return []
@@ -237,8 +250,8 @@ def parse_symbols_from_csv_text(csv_text: str, *, kind: str = "index") -> List[s
         raw_sym = str(row[sym_col] or "").strip().upper()
         if not raw_sym or raw_sym.startswith("DUMMY") or raw_sym in {"SYMBOL", "UNDERLYING"}:
             continue
-        # Reject malformed HTML/error pages accidentally saved as CSV
-        if "<" in raw_sym or ">" in raw_sym or " " in raw_sym and kind == "index":
+        # Reject malformed HTML/JS/CSS lines or non-NSE ticker strings
+        if not _VALID_NSE_SYMBOL_RE.match(raw_sym):
             continue
         if series_col is not None and series_col < len(row):
             series = str(row[series_col] or "").strip().upper()

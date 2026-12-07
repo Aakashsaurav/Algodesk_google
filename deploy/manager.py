@@ -2745,9 +2745,9 @@ class DeploymentManager:
             "open_positions_count": len(positions),
             "positions": positions,
             "orders_count": len(dep_orders),
-            "orders": dep_orders[:40],
+            "orders": dep_orders[:200],
             "trades_count": len(trades),
-            "trades": trades[:40],
+            "trades": trades[:200],
             "last_note": rt.get("last_note", ""),
             "error_count": int(rt.get("error_count") or 0),
             "last_error": str(rt.get("last_error") or ""),
@@ -2758,11 +2758,11 @@ class DeploymentManager:
     def get_deployment(self, deployment_id: str) -> Dict[str, Any]:
         with self._connect() as conn:
             trade_rows = conn.execute(
-                "SELECT * FROM deployment_trades WHERE deployment_id=? ORDER BY executed_at_ist DESC LIMIT 50",
+                "SELECT * FROM deployment_trades WHERE deployment_id=? ORDER BY executed_at_ist DESC LIMIT 200",
                 (deployment_id,),
             ).fetchall()
             trades = [dict(r) for r in trade_rows]
-        dep_orders = self._oms.list_orders(deployment_id=deployment_id, limit=40)
+        dep_orders = self._oms.list_orders(deployment_id=deployment_id, limit=200)
         with self._lock:
             rt = self._runtime.get(deployment_id)
             if not rt:
@@ -2778,15 +2778,38 @@ class DeploymentManager:
                 "SELECT * FROM actionable_alerts ORDER BY created_at_ist DESC LIMIT 60"
             ).fetchall()
 
-        all_orders = self._oms.list_orders(limit=200)
-        orders_by_dep: Dict[str, List[Dict[str, Any]]] = {}
-        for o in all_orders:
-            orders_by_dep.setdefault(str(o.get("deployment_id") or ""), []).append(o)
+        with self._lock:
+            dep_meta: Dict[str, Dict[str, str]] = {
+                rt_id: {
+                    "name": str(rt.get("name") or rt_id),
+                    "exec_mode": str(rt.get("exec_mode") or "paper"),
+                }
+                for rt_id, rt in self._runtime.items()
+            }
 
+        raw_orders = self._oms.list_orders(limit=200)
+        all_orders: List[Dict[str, Any]] = []
+        orders_by_dep: Dict[str, List[Dict[str, Any]]] = {}
+        for o in raw_orders:
+            dep_id = str(o.get("deployment_id") or "")
+            meta = dep_meta.get(dep_id)
+            enriched_o = {
+                **o,
+                "deployment_name": meta["name"] if meta else ("Quick Order" if dep_id == "quick_order" else dep_id),
+            }
+            all_orders.append(enriched_o)
+            orders_by_dep.setdefault(dep_id, []).append(enriched_o)
+
+        all_trades_list: List[Dict[str, Any]] = []
         trades_by_dep: Dict[str, List[Dict[str, Any]]] = {}
         for tr in all_trades:
             d = dict(tr)
-            trades_by_dep.setdefault(str(d["deployment_id"]), []).append(d)
+            dep_id = str(d["deployment_id"])
+            meta = dep_meta.get(dep_id)
+            d["deployment_name"] = meta["name"] if meta else dep_id
+            d["exec_mode"] = meta["exec_mode"] if meta else "paper"
+            all_trades_list.append(d)
+            trades_by_dep.setdefault(dep_id, []).append(d)
 
         alerts = [dict(r) for r in alert_rows]
         pending_alerts = [a for a in alerts if a["status"] == "PENDING"]
@@ -2821,7 +2844,8 @@ class DeploymentManager:
                 ),
             },
             "deployments": deployments,
-            "orders": all_orders[:60],
+            "trades": all_trades_list[:200],
+            "orders": all_orders[:200],
             "alerts": alerts,
             "pending_alerts": pending_alerts,
             "kill_switch": self._kill_switch.status(),

@@ -509,6 +509,7 @@ export interface OmsOrderRecord {
   client_order_id: string;
   broker_order_id: string;
   deployment_id: string;
+  deployment_name?: string;
   broker_id: string;
   exec_mode?: string;
   mode?: string;
@@ -525,10 +526,29 @@ export interface OmsOrderRecord {
   avg_price?: number;
   limit_price?: number | null;
   status: string;
+  reason?: string;
   rejection_reason?: string;
   error_class?: string;
   created_at_ist: string;
   updated_at_ist: string;
+}
+
+export interface DeploymentTradeRow {
+  id: string;
+  deployment_id?: string;
+  deployment_name?: string;
+  exec_mode?: string;
+  symbol: string;
+  side: string;
+  qty: number;
+  entry_price: number;
+  exit_price: number;
+  gross_pnl: number;
+  charges: number;
+  net_pnl: number;
+  reason: string;
+  broker_order_id?: string;
+  executed_at_ist: string;
 }
 
 export interface DeploymentRecord {
@@ -579,21 +599,10 @@ export interface DeploymentRecord {
     trail_steps?: number;
     trail_armed?: boolean;
   }>;
+  orders_count?: number;
+  orders?: OmsOrderRecord[];
   trades_count: number;
-  trades: Array<{
-    id: string;
-    symbol: string;
-    side: string;
-    qty: number;
-    entry_price: number;
-    exit_price: number;
-    gross_pnl: number;
-    charges: number;
-    net_pnl: number;
-    reason: string;
-    broker_order_id?: string;
-    executed_at_ist: string;
-  }>;
+  trades: DeploymentTradeRow[];
   last_note: string;
   created_at_ist: string;
   updated_at_ist: string;
@@ -622,6 +631,9 @@ export interface DeploymentsPayload {
   ok: boolean;
   summary: DeploymentSummary;
   deployments: DeploymentRecord[];
+  trades?: DeploymentTradeRow[];
+  orders?: OmsOrderRecord[];
+  oms_orders?: OmsOrderRecord[];
   alerts: ActionableAlert[];
   pending_alerts: ActionableAlert[];
   kill_switch: { engaged: boolean; reason?: string };

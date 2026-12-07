@@ -581,6 +581,107 @@ class TestBrokerWSPerformanceAndLivePush(unittest.TestCase):
             finally:
                 fm.unregister_listener(q)
 
+    def test_paper_deployment_exposes_order_book_and_trade_list(self) -> None:
+        from core.audit import AuditTrail
+        from deploy.manager import DeploymentManager
+        from execution.oms import OrderManagementSystem
+
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp)
+            audit = AuditTrail(p / "audit.db")
+            oms = OrderManagementSystem(db_path=p / "oms.db", audit=audit)
+            dm = DeploymentManager(db_path=p / "deployments.db", audit=audit, oms=oms)
+            dep = dm.deploy(
+                name="Paper Breakout Test",
+                exec_mode="paper",
+                strategy_id="ema_crossover",
+                symbols=["RELIANCE"],
+                exchange="NSE",
+                timeframe="5minute",
+                initial_capital=100000.0,
+                start_worker=False,
+            )
+            dep_id = dep["deployment"]["id"]
+            try:
+                # Entry BUY -> appears in Order Book + Open Positions
+                dm.trigger_manual_signal(dep_id, symbol="RELIANCE", side="BUY", price=2500.0, qty=10, reason="BREAKOUT_ENTRY")
+                snap1 = dm.list_deployments()
+                self.assertEqual(len(snap1["orders"]), 1)
+                self.assertEqual(snap1["orders"][0]["symbol"], "RELIANCE")
+                self.assertEqual(snap1["orders"][0]["side"], "BUY")
+                self.assertEqual(snap1["orders"][0]["deployment_name"], "Paper Breakout Test")
+                self.assertEqual(snap1["orders"][0]["exec_mode"], "paper")
+
+                # Exit SELL -> appears in both Order Book (2 orders) AND Trade List (1 closed trade)
+                dm.trigger_manual_signal(dep_id, symbol="RELIANCE", side="SELL", price=2550.0, qty=10, reason="TAKE_PROFIT")
+                snap2 = dm.list_deployments()
+                self.assertEqual(len(snap2["orders"]), 2)
+                self.assertEqual(len(snap2["trades"]), 1)
+                self.assertEqual(snap2["trades"][0]["symbol"], "RELIANCE")
+                self.assertEqual(snap2["trades"][0]["deployment_name"], "Paper Breakout Test")
+                self.assertEqual(snap2["trades"][0]["exec_mode"], "paper")
+                self.assertGreater(snap2["trades"][0]["net_pnl"], 0.0)
+            finally:
+                dm.control(dep_id, "stop")
+                oms.close_connections()
+
+
+class TestNseUniverseHtmlRejectionAndBackfillGuard(unittest.TestCase):
+    def test_parse_symbols_rejects_html_404_page_with_js_lines(self) -> None:
+        from screener.nse_universe_sync import parse_symbols_from_csv_text
+
+        html_404 = """<!DOCTYPE html>
+<html lang="en">
+<head><title>Error 404</title>
+<script>
+gtag('js', new Date());
+$('#sfsearchSubWrap').on('click', function() {
+//getNifty50Data();
+padding:8px;
+});
+</script>
+</head>
+<body><h1>Not Found</h1></body>
+</html>"""
+        self.assertEqual(parse_symbols_from_csv_text(html_404, kind="index"), [])
+
+        # Also verify malformed non-HTML lines (CSS/JS fragments) are rejected by strict NSE regex
+        garbage_lines = "gtag('js'\npadding:8px;\n});\n{\nRELIANCE\nM&M\n360ONE\nBAJAJ-AUTO\n"
+        self.assertEqual(
+            parse_symbols_from_csv_text(garbage_lines, kind="index"),
+            ["RELIANCE", "M&M", "360ONE", "BAJAJ-AUTO"],
+        )
+
+    def test_sync_universe_skips_html_from_first_url_and_uses_fallback_csv(self) -> None:
+        from screener.nse_universe_sync import NseUniverseSync
+
+        html_404 = "<!DOCTYPE html><html><head><title>Error 404</title></head><body>gtag('js',1);</body></html>"
+        valid_csv = (
+            "Company Name,Industry,Symbol,Series,ISIN Code\n"
+            "Reliance Industries,Oil,RELIANCE,EQ,INE002A01018\n"
+            "TCS,IT,TCS,EQ,INE467B01029\n"
+            "Infosys,IT,INFY,EQ,INE009A01021\n"
+            "HDFC Bank,Banking,HDFCBANK,EQ,INE040A01034\n"
+            "Mahindra & Mahindra,Auto,M&M,EQ,INE101A01026\n"
+            "360 ONE WAM,Finance,360ONE,EQ,INE466L01038\n"
+        )
+        calls: list[str] = []
+
+        def fake_http_get(url: str, timeout: float) -> str:
+            calls.append(url)
+            if len(calls) == 1:
+                return html_404
+            return valid_csv
+
+        with tempfile.TemporaryDirectory() as tmp:
+            syncer = NseUniverseSync(universes_dir=Path(tmp), http_getter=fake_http_get)
+            res = syncer.sync_universe("NIFTY_500")
+            self.assertTrue(res["ok"])
+            self.assertEqual(res["symbol_count"], 6)
+            self.assertEqual(len(calls), 2)
+            syms, _ = syncer.read_universe_csv("NIFTY_500")
+            self.assertEqual(syms, ["RELIANCE", "TCS", "INFY", "HDFCBANK", "M&M", "360ONE"])
+
 
 if __name__ == "__main__":
     unittest.main()

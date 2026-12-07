@@ -1725,7 +1725,7 @@ class BrokerHubService:
         return {
             **data,
             "live_trading_enabled": is_live_trading_enabled(),
-            "oms_orders": oms_manager.list_orders(limit=50),
+            "oms_orders": data.get("orders") if isinstance(data.get("orders"), list) else oms_manager.list_orders(limit=200),
         }
 
     def start_deployment(self, payload: Dict[str, Any]) -> Dict[str, Any]:

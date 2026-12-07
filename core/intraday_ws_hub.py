@@ -451,6 +451,7 @@ class Nifty500IntradayWSHub:
             return
 
         # Ensure broker instrument master is loaded once before parallel workers start
+        master_loaded = False
         if intraday_fetcher is None:
             try:
                 from core.instruments import instrument_index
@@ -458,8 +459,11 @@ class Nifty500IntradayWSHub:
                 sync_meta = instrument_index.stats().get("sync_meta", {})
                 if bid == "upstox" and "upstox" not in sync_meta:
                     instrument_index.sync_upstox_master()
+                    sync_meta = instrument_index.stats().get("sync_meta", {})
                 elif bid == "zerodha" and "zerodha" not in sync_meta:
                     instrument_index.sync_zerodha_master()
+                    sync_meta = instrument_index.stats().get("sync_meta", {})
+                master_loaded = bid in sync_meta
             except Exception as exc:
                 logger.debug("Instrument master pre-sync skipped (%s): %s", bid, exc)
 
@@ -513,6 +517,53 @@ class Nifty500IntradayWSHub:
                 bid.upper(),
                 already_complete,
                 target_last_bar.strftime("%H:%M IST"),
+            )
+            return
+
+        # Pre-filter any delisted/unresolvable symbols against the loaded broker instrument master
+        # so we never fire doomed REST calls for non-existent instrument keys.
+        if intraday_fetcher is None and master_loaded:
+            try:
+                from core.instruments import instrument_index
+
+                subs_to_check = [
+                    {"symbol": sym, "exchange": "NSE", "instrument_type": "EQUITY"}
+                    for sym, _ in missing_work
+                ]
+                resolved_map = instrument_index.resolve_keys_batch(subs_to_check, broker_id=bid)
+                resolvable_syms = {
+                    str(meta.get("symbol") or "").strip().upper()
+                    for meta in resolved_map.values()
+                    if isinstance(meta, dict)
+                }
+                filtered_work: List[Tuple[str, List[Tuple[datetime, datetime]]]] = []
+                skipped_syms: List[str] = []
+                for sym, gaps in missing_work:
+                    if sym in resolvable_syms:
+                        filtered_work.append((sym, gaps))
+                    else:
+                        skipped_syms.append(sym)
+                if skipped_syms:
+                    sample = ", ".join(skipped_syms[:5])
+                    logger.warning(
+                        "Nifty500IntradayWSHub (%s): skipping %d unresolvable symbol(s) not in broker master (e.g. %s).",
+                        bid.upper(),
+                        len(skipped_syms),
+                        sample,
+                    )
+                    with self._lock:
+                        self._backfill_done += len(skipped_syms)
+                missing_work = filtered_work
+            except Exception as exc:
+                logger.debug("Instrument master pre-filter skipped (%s): %s", bid, exc)
+
+        if not missing_work:
+            with self._lock:
+                self._backfill_running = False
+                self._last_backfill_finished_ist = _now_ist().isoformat(timespec="seconds")
+            logger.info(
+                "Nifty500IntradayWSHub (%s): backfill finished — 0 API calls, 0 1m bars saved, 0 errors.",
+                bid.upper(),
             )
             return
 
@@ -644,13 +695,25 @@ class Nifty500IntradayWSHub:
         with self._lock:
             self._backfill_running = False
             self._last_backfill_finished_ist = _now_ist().isoformat(timespec="seconds")
-        logger.info(
-            "Nifty500IntradayWSHub (%s): backfill finished — %d API calls, %d 1m bars saved, %d errors.",
-            bid.upper(),
-            self._backfill_api_calls,
-            self._backfill_bars_saved,
-            self._backfill_errors,
-        )
+            err_count = self._backfill_errors
+            last_err = self._last_error
+        if err_count > 0 and last_err:
+            logger.warning(
+                "Nifty500IntradayWSHub (%s): backfill finished — %d API calls, %d 1m bars saved, %d errors (last: %s).",
+                bid.upper(),
+                self._backfill_api_calls,
+                self._backfill_bars_saved,
+                err_count,
+                last_err,
+            )
+        else:
+            logger.info(
+                "Nifty500IntradayWSHub (%s): backfill finished — %d API calls, %d 1m bars saved, %d errors.",
+                bid.upper(),
+                self._backfill_api_calls,
+                self._backfill_bars_saved,
+                err_count,
+            )
 
     # ── Real-Time WebSocket Tick -> 1-Minute OHLCV Bar Builder ────────────
 
