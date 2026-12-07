@@ -166,13 +166,24 @@ function spawnPythonHub(port: number): void {
   );
 
   pythonProc.stdout?.on('data', (chunk: Buffer) => {
-    const line = chunk.toString().trim();
-    if (line) console.log(`[python-hub] ${line}`);
+    for (const rawLine of chunk.toString().split(/\r?\n/)) {
+      const line = rawLine.trim();
+      if (line) console.log(`[python-hub] ${line}`);
+    }
   });
 
   pythonProc.stderr?.on('data', (chunk: Buffer) => {
-    const line = chunk.toString().trim();
-    if (line) console.error(`[python-hub] ${line}`);
+    for (const rawLine of chunk.toString().split(/\r?\n/)) {
+      const line = rawLine.trim();
+      if (!line) continue;
+      if (/\|\s*(INFO|DEBUG)\s*\|/.test(line) || /^(INFO|DEBUG):/.test(line)) {
+        console.log(`[python-hub] ${line}`);
+      } else if (/\|\s*WARNING\s*\|/.test(line) || /^WARNING:/.test(line)) {
+        console.warn(`[python-hub] ${line}`);
+      } else {
+        console.error(`[python-hub] ${line}`);
+      }
+    }
   });
 
   pythonProc.on('error', (err) => {

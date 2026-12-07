@@ -26,6 +26,7 @@ import re
 import secrets
 import stat
 import subprocess
+import sys
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -772,14 +773,21 @@ def setup_logging(level_override: Optional[str] = None) -> logging.Logger:
     root = logging.getLogger()
     root.setLevel(log_level)
     if not root.handlers:
-        handler = logging.StreamHandler()
-        handler.setFormatter(
-            logging.Formatter(
-                fmt="%(asctime)s | %(levelname)-8s | %(name)-24s | %(message)s",
-                datefmt="%Y-%m-%d %H:%M:%S",
-            )
+        fmt = logging.Formatter(
+            fmt="%(asctime)s | %(levelname)-8s | %(name)-24s | %(message)s",
+            datefmt="%Y-%m-%d %H:%M:%S",
         )
-        root.addHandler(handler)
+        stdout_handler = logging.StreamHandler(sys.stdout)
+        stdout_handler.setLevel(logging.DEBUG)
+        stdout_handler.addFilter(lambda rec: rec.levelno < logging.ERROR)
+        stdout_handler.setFormatter(fmt)
+
+        stderr_handler = logging.StreamHandler(sys.stderr)
+        stderr_handler.setLevel(logging.ERROR)
+        stderr_handler.setFormatter(fmt)
+
+        root.addHandler(stdout_handler)
+        root.addHandler(stderr_handler)
     install_log_redaction("", "uvicorn", "uvicorn.access", "uvicorn.error")
     return root
 

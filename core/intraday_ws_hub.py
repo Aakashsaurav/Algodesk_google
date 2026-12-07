@@ -562,7 +562,7 @@ class Nifty500IntradayWSHub:
                 self._backfill_running = False
                 self._last_backfill_finished_ist = _now_ist().isoformat(timespec="seconds")
             logger.info(
-                "Nifty500IntradayWSHub (%s): backfill finished — 0 API calls, 0 1m bars saved, 0 errors.",
+                "Nifty500IntradayWSHub (%s): backfill complete — 0 API calls, 0 1m bars saved.",
                 bid.upper(),
             )
             return
@@ -708,11 +708,10 @@ class Nifty500IntradayWSHub:
             )
         else:
             logger.info(
-                "Nifty500IntradayWSHub (%s): backfill finished — %d API calls, %d 1m bars saved, %d errors.",
+                "Nifty500IntradayWSHub (%s): backfill complete — %d API calls, %d 1m bars saved.",
                 bid.upper(),
                 self._backfill_api_calls,
                 self._backfill_bars_saved,
-                err_count,
             )
 
     # ── Real-Time WebSocket Tick -> 1-Minute OHLCV Bar Builder ────────────
