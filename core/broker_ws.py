@@ -867,8 +867,11 @@ class _BaseBrokerWSClient:
                     }
                 )
         with self._lock:
+            prev = self._scopes.get(scope)
+            changed = (prev != cleaned)
             self._scopes[scope] = cleaned
-            self._sub_dirty.set()
+            if changed:
+                self._sub_dirty.set()
         if cleaned:
             self.start()
 
@@ -1168,6 +1171,8 @@ class UpstoxWSFeedClient(_BaseBrokerWSClient):
         return ws_url, {}
 
     def _resolve_keys(self, subs: List[Dict[str, str]]) -> Dict[str, Dict[str, str]]:
+        if hasattr(self._instruments, "resolve_keys_batch"):
+            return self._instruments.resolve_keys_batch(subs, broker_id="upstox")
         out: Dict[str, Dict[str, str]] = {}
         for item in subs:
             sym = item["symbol"]
@@ -1261,6 +1266,9 @@ class ZerodhaWSFeedClient(_BaseBrokerWSClient):
         return f"wss://ws.kite.trade?{qs}", {"X-Kite-Version": "3"}
 
     def _resolve_keys(self, subs: List[Dict[str, str]]) -> Dict[int, Dict[str, str]]:
+        if hasattr(self._instruments, "resolve_keys_batch"):
+            raw = self._instruments.resolve_keys_batch(subs, broker_id="zerodha")
+            return {int(k): v for k, v in raw.items() if str(k).isdigit()}
         out: Dict[int, Dict[str, str]] = {}
         for item in subs:
             sym = item["symbol"]

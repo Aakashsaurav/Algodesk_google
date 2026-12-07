@@ -151,6 +151,7 @@ class InstrumentIndex:
         self._explicit_path = db_path
         self._lock = threading.RLock()
         self._initialized_paths: set[Path] = set()
+        self._key_cache: Dict[tuple, Optional[str]] = {}
 
     @property
     def db_path(self) -> Path:
@@ -580,6 +581,86 @@ class InstrumentIndex:
         item["expiry"] = _normalize_expiry(item.get("expiry"))
         return item
 
+    def _resolve_key_with_conn(
+        self,
+        conn: sqlite3.Connection,
+        *,
+        sym: str,
+        bid: str,
+        exch: str,
+        instrument_type: Optional[str] = None,
+        expiry: Optional[str] = None,
+        strike: Optional[float] = None,
+        today_str: str = "",
+    ) -> Optional[str]:
+        ex_sql, ex_params = _exchange_sql_filter(exch)
+        it_sql, it_params = _instrument_type_sql_filter(instrument_type)
+        exp_norm = _normalize_expiry(expiry.strip()) if (expiry and expiry.strip()) else ""
+
+        extra_clauses: List[str] = ["broker_id = ?", ex_sql]
+        extra_params: List[Any] = [bid, *ex_params]
+        if it_sql:
+            extra_clauses.append(it_sql)
+            extra_params.extend(it_params)
+        if exp_norm:
+            extra_clauses.append("expiry = ?")
+            extra_params.append(exp_norm)
+        if strike is not None:
+            extra_clauses.append("strike = ?")
+            extra_params.append(float(strike))
+        extra_where = " AND ".join(extra_clauses)
+        order_sql = (
+            "ORDER BY CASE WHEN expiry IS NULL OR expiry = '' OR expiry >= ? THEN 0 ELSE 1 END, "
+            "COALESCE(expiry, '9999-12-31') ASC LIMIT 1"
+        )
+
+        # 1) Fast indexed lookup on idx_instr_symbol (trading_symbol COLLATE NOCASE)
+        row = conn.execute(
+            f"SELECT instrument_key, instrument_token FROM instruments "
+            f"WHERE trading_symbol = ? COLLATE NOCASE AND {extra_where} {order_sql}",
+            [sym, *extra_params, today_str],
+        ).fetchone()
+
+        # 2) Fast indexed fallback on idx_instr_asset (asset_symbol COLLATE NOCASE)
+        if not row:
+            row = conn.execute(
+                f"SELECT instrument_key, instrument_token FROM instruments "
+                f"WHERE asset_symbol = ? COLLATE NOCASE AND {extra_where} {order_sql}",
+                [sym, *extra_params, today_str],
+            ).fetchone()
+
+        # 3) Cross-broker F&O fallback (indexed on trading_symbol COLLATE NOCASE)
+        if not row and exch in {"NFO", "BFO", "MCX", "NSE_FO", "BSE_FO", "MCX_FO"}:
+            ref = conn.execute(
+                f"SELECT asset_symbol, instrument_type, expiry, strike FROM instruments "
+                f"WHERE trading_symbol = ? COLLATE NOCASE AND {ex_sql} LIMIT 1",
+                [sym, *ex_params],
+            ).fetchone()
+            if ref:
+                cb_clauses = ["asset_symbol = ? COLLATE NOCASE", "broker_id = ?", ex_sql, "UPPER(instrument_type) = ?"]
+                cb_params: List[Any] = [
+                    str(ref["asset_symbol"]).upper(),
+                    bid,
+                    *ex_params,
+                    str(ref["instrument_type"]).upper(),
+                ]
+                if ref["expiry"]:
+                    cb_clauses.append("expiry = ?")
+                    cb_params.append(_normalize_expiry(ref["expiry"]))
+                if ref["strike"] is not None:
+                    cb_clauses.append("strike = ?")
+                    cb_params.append(float(ref["strike"]))
+                row = conn.execute(
+                    f"SELECT instrument_key, instrument_token FROM instruments WHERE {' AND '.join(cb_clauses)} LIMIT 1",
+                    cb_params,
+                ).fetchone()
+
+        if not row:
+            return None
+        if bid == "zerodha":
+            return row["instrument_token"] or row["instrument_key"]
+        return row["instrument_key"]
+
     def resolve_key(
         self,
         trading_symbol: str,
@@ -589,78 +670,97 @@ class InstrumentIndex:
         expiry: Optional[str] = None,
         strike: Optional[float] = None,
     ) -> Optional[str]:
-        """Resolve single instrument_key (Upstox) or instrument_token (Zerodha) via SQLite index."""
+        """Resolve single instrument_key (Upstox) or instrument_token (Zerodha) via SQLite B-tree index + cache."""
         sym = trading_symbol.strip().upper()
         bid = broker_id.strip().lower()
         exch = exchange.strip().upper()
-        ex_sql, ex_params = _exchange_sql_filter(exch)
-
-        clauses = ["broker_id = ?", ex_sql, "(UPPER(trading_symbol) = ? OR UPPER(asset_symbol) = ?)"]
-        params: List[Any] = [bid, *ex_params, sym, sym]
-        it_sql, it_params = _instrument_type_sql_filter(instrument_type)
-        if it_sql:
-            clauses.append(it_sql)
-            params.extend(it_params)
-        if expiry and expiry.strip():
-            clauses.append("expiry = ?")
-            params.append(_normalize_expiry(expiry.strip()))
-        if strike is not None:
-            clauses.append("strike = ?")
-            params.append(float(strike))
+        itype_norm = (instrument_type or "").strip().upper()
+        exp_norm = _normalize_expiry(expiry.strip()) if (expiry and expiry.strip()) else ""
+        strike_norm = float(strike) if strike is not None else None
+        cache_key = (str(self.db_path), bid, exch, sym, itype_norm, exp_norm, strike_norm)
+        with self._lock:
+            if cache_key in self._key_cache:
+                return self._key_cache[cache_key]
 
         today_str = datetime.now(tz=IST_TZ).date().isoformat()
         with self._connect() as conn:
-            row = conn.execute(
-                f"""
-                SELECT instrument_key, instrument_token
-                FROM instruments
-                WHERE {' AND '.join(clauses)}
-                ORDER BY CASE WHEN UPPER(trading_symbol) = ? THEN 0 ELSE 1 END,
-                         CASE WHEN expiry IS NULL OR expiry = '' OR expiry >= ? THEN 0 ELSE 1 END,
-                         COALESCE(expiry, '9999-12-31') ASC
-                LIMIT 1
-                """,
-                [*params, sym, today_str],
-            ).fetchone()
+            val = self._resolve_key_with_conn(
+                conn,
+                sym=sym,
+                bid=bid,
+                exch=exch,
+                instrument_type=instrument_type,
+                expiry=expiry,
+                strike=strike,
+                today_str=today_str,
+            )
+        if val is not None:
+            with self._lock:
+                self._key_cache[cache_key] = val
+        return val
 
-            # Cross-broker F&O fallback: e.g. user picked a Zerodha NFO symbol (NIFTY26NOVFUT)
-            # and requested historical candles from Upstox (which uses a distinct trading_symbol).
-            if not row and exch in {"NFO", "BFO", "MCX", "NSE_FO", "BSE_FO", "MCX_FO"}:
-                ref = conn.execute(
-                    f"""
-                    SELECT asset_symbol, instrument_type, expiry, strike
-                    FROM instruments
-                    WHERE UPPER(trading_symbol) = ? AND {ex_sql}
-                    LIMIT 1
-                    """,
-                    [sym, *ex_params],
-                ).fetchone()
-                if ref:
-                    cb_clauses = ["broker_id = ?", ex_sql, "UPPER(asset_symbol) = ?", "UPPER(instrument_type) = ?"]
-                    cb_params: List[Any] = [
-                        bid,
-                        *ex_params,
-                        str(ref["asset_symbol"]).upper(),
-                        str(ref["instrument_type"]).upper(),
-                    ]
-                    if ref["expiry"]:
-                        cb_clauses.append("expiry = ?")
-                        cb_params.append(_normalize_expiry(ref["expiry"]))
-                    if ref["strike"] is not None:
-                        cb_clauses.append("strike = ?")
-                        cb_params.append(float(ref["strike"]))
-                    row = conn.execute(
-                        f"SELECT instrument_key, instrument_token FROM instruments WHERE {' AND '.join(cb_clauses)} LIMIT 1",
-                        cb_params,
-                    ).fetchone()
+    def resolve_keys_batch(
+        self,
+        subs: List[Dict[str, str]],
+        broker_id: str = "upstox",
+    ) -> Dict[str, Dict[str, str]]:
+        """
+        Resolve a batch of subscriptions (e.g. 500 Nifty 500 stocks) in a single
+        SQLite connection + in-memory cache in < 5ms.
+        Returns `{resolved_key: {symbol, exchange, instrument_type}}`.
+        """
+        bid = (broker_id or "upstox").strip().lower()
+        db_key = str(self.db_path)
+        out: Dict[str, Dict[str, str]] = {}
+        missing: List[Tuple[str, str, str, tuple]] = []
 
-        if not row:
-            return None
-        if bid == "zerodha":
-            return row["instrument_token"] or row["instrument_key"]
-        return row["instrument_key"]
+        with self._lock:
+            for item in subs or []:
+                sym = str(item.get("symbol") or "").strip().upper()
+                if not sym:
+                    continue
+                exch = str(item.get("exchange") or "NSE").strip().upper()
+                itype = str(item.get("instrument_type") or "").strip().upper()
+                ikey = str(item.get("instrument_key") or "").strip()
+                if bid == "upstox" and ikey and "|" in ikey:
+                    out[ikey] = {"symbol": sym, "exchange": exch, "instrument_type": itype or "EQUITY"}
+                    continue
+                if bid == "zerodha" and ikey and ikey.isdigit():
+                    out[ikey] = {"symbol": sym, "exchange": exch, "instrument_type": itype or "EQUITY"}
+                    continue
+                ck = (db_key, bid, exch, sym, itype, "", None)
+                if ck in self._key_cache:
+                    cached_val = self._key_cache[ck]
+                    if cached_val:
+                        out[cached_val] = {"symbol": sym, "exchange": exch, "instrument_type": itype or "EQUITY"}
+                else:
+                    missing.append((sym, exch, itype, ck))
+
+        if missing:
+            today_str = datetime.now(tz=IST_TZ).date().isoformat()
+            resolved_pairs: List[Tuple[tuple, Optional[str], str, str, str]] = []
+            with self._connect() as conn:
+                for sym, exch, itype, ck in missing:
+                    val = self._resolve_key_with_conn(
+                        conn,
+                        sym=sym,
+                        bid=bid,
+                        exch=exch,
+                        instrument_type=itype or None,
+                        today_str=today_str,
+                    )
+                    resolved_pairs.append((ck, val, sym, exch, itype))
+            with self._lock:
+                for ck, val, sym, exch, itype in resolved_pairs:
+                    if val:
+                        self._key_cache[ck] = val
+                        out[val] = {"symbol": sym, "exchange": exch, "instrument_type": itype or "EQUITY"}
+
+        return out
 
     def upsert_records(self, broker_id: str, records: List[InstrumentRecord]) -> int:
+        with self._lock:
+            self._key_cache.clear()
         bid = broker_id.strip().lower()
         now_ist = datetime.now(tz=IST_TZ).isoformat(timespec="seconds")
         rows = [

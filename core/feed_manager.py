@@ -919,6 +919,8 @@ class HotStandbyFeedManager:
         self._stream_interval_sec = 2.0
         self._last_rest_poll_mono: float = 0.0
         self._last_ws_tick_mono: float = 0.0
+        self._last_ws_broadcast_mono: float = 0.0
+        self._stream_started_mono: float = 0.0
         self._scope_rest_cache: Dict[str, Tuple[float, Dict[str, Any]]] = {}
 
         self._broker_ws = broker_ws or BrokerWebSocketHub(
@@ -1132,6 +1134,8 @@ class HotStandbyFeedManager:
             self._subscriptions.insert(0, entry)
             self._save_subscriptions_locked()
 
+        self._sync_watchlist_ws()
+
         if fetch_immediately:
             res = self.poll_ticks()
         else:
@@ -1164,6 +1168,8 @@ class HotStandbyFeedManager:
                     self._quotes.pop(k, None)
                     self._tick_history.pop(k, None)
             self._save_subscriptions_locked()
+
+        self._sync_watchlist_ws()
 
         payload = {
             "ok": True,
@@ -1262,6 +1268,7 @@ class HotStandbyFeedManager:
         now_ist = datetime.now(tz=IST_TZ).isoformat(timespec="seconds")
         now_mono = time.monotonic()
         matched_any_watchlist = False
+        should_broadcast = False
 
         with self._lock:
             self._last_ws_tick_mono = now_mono
@@ -1275,12 +1282,10 @@ class HotStandbyFeedManager:
                 slot.last_error = ""
             self._tick_seq += 1
 
+            subs_by_sym = {s["symbol"]: s for s in self._subscriptions}
             for sym_key, q in raw_quotes.items():
                 q_sym = str(q.get("symbol") or sym_key).strip().upper()
-                matched_sub = next(
-                    (s for s in self._subscriptions if s["symbol"] == q_sym),
-                    None,
-                )
+                matched_sub = subs_by_sym.get(q_sym)
                 if matched_sub is None:
                     continue
                 matched_any_watchlist = True
@@ -1333,8 +1338,13 @@ class HotStandbyFeedManager:
                 self._mark_active(broker_id)
                 if broker_id == self._primary_id:
                     self._last_failover_reason = ""
+            if matched_any_watchlist and self._listeners:
+                # Coalesce rapid bursts at 60ms (~16 updates/sec) for smooth millisecond Live Terminal streaming
+                if (now_mono - self._last_ws_broadcast_mono) >= 0.06:
+                    self._last_ws_broadcast_mono = now_mono
+                    should_broadcast = True
 
-        if matched_any_watchlist:
+        if should_broadcast:
             self._broadcast(
                 {
                     "ok": True,
@@ -1378,6 +1388,7 @@ class HotStandbyFeedManager:
             if self._stream_thread and self._stream_thread.is_alive():
                 return
             self._stream_stop.clear()
+            self._stream_started_mono = time.monotonic()
             self._stream_thread = threading.Thread(
                 target=self._stream_loop,
                 name="algodesk-live-ws-broadcaster",
@@ -1391,23 +1402,43 @@ class HotStandbyFeedManager:
                 has_listeners = len(self._listeners) > 0
                 has_subs = len(self._subscriptions) > 0
                 active_fid = self._active_feed_id
-                last_ws_mono = self._last_ws_tick_mono
                 has_any_quotes = len(self._quotes) > 0
+                started_mono = self._stream_started_mono
+                last_rest_mono = self._last_rest_poll_mono
             if not has_listeners:
                 break
             if has_subs:
-                self._sync_watchlist_ws()
-                ws_active = self._can_use_broker_ws(active_fid) and self._broker_ws.is_connected(active_fid)
+                can_ws = self._can_use_broker_ws(active_fid)
+                ws_active = can_ws and self._broker_ws.is_connected(active_fid)
                 now = time.monotonic()
-                ws_pushed_recently = ws_active and last_ws_mono > 0 and (now - last_ws_mono) < 20.0
-                if ws_pushed_recently:
-                    # Broker WebSocket is actively pushing live ticks — zero REST polling!
-                    self._stream_stop.wait(self._stream_interval_sec)
-                    continue
-                if ws_active and has_any_quotes and (now - self._last_rest_poll_mono) < 30.0:
-                    # Broker WS connected (e.g., quiet/after-hours market); avoid spamming REST every 2s.
-                    self._stream_stop.wait(self._stream_interval_sec)
-                    continue
+
+                if can_ws:
+                    if not ws_active:
+                        # Ensure watchlist scope is registered while Broker WS is connecting/reconnecting
+                        self._sync_watchlist_ws()
+                    if ws_active:
+                        # Broker WebSocket is connected and streaming live push frames — ZERO REST polling!
+                        # Only perform a single one-time REST hydration if after-hours/quiet market produced
+                        # no quotes at all after 4s of WS connection.
+                        if (not has_any_quotes) and last_rest_mono == 0.0 and (now - started_mono) >= 4.0:
+                            try:
+                                self._last_rest_poll_mono = now
+                                self.poll_ticks()
+                            except Exception as exc:
+                                logger.debug("Live stream initial hydration error: %s", exc)
+                        self._stream_stop.wait(self._stream_interval_sec)
+                        continue
+
+                    # Broker WS is still handshaking or reconnecting: give a 4s startup grace window,
+                    # then throttle fallback REST snapshots to 15s (market hours) / 60s (after hours).
+                    if (not self._using_custom_fetchers) and (now - started_mono) < 4.0:
+                        self._stream_stop.wait(0.5)
+                        continue
+                    fallback_cooldown = 15.0 if _is_nse_market_hours_ist() else 60.0
+                    if last_rest_mono > 0.0 and (now - last_rest_mono) < fallback_cooldown:
+                        self._stream_stop.wait(self._stream_interval_sec)
+                        continue
+
                 try:
                     self._last_rest_poll_mono = now
                     self.poll_ticks()
@@ -1863,9 +1894,38 @@ class HotStandbyFeedManager:
                         }
                     )
 
+            broker_ws_map = self._broker_ws.status()
+            active_ws_st = (
+                broker_ws_map.get(self._active_feed_id)
+                if isinstance(broker_ws_map, dict) and isinstance(broker_ws_map.get(self._active_feed_id), dict)
+                else {}
+            )
+            active_ws_connected = bool(active_ws_st.get("connected"))
+            if active_ws_connected:
+                active_transport = "broker_websocket"
+            elif self._broker_ws.supports(self._active_feed_id):
+                active_transport = "rest_fallback"
+            else:
+                active_transport = "http_poll"
+
+            slots_out: List[Dict[str, Any]] = []
+            for fid in ordered:
+                if fid not in self._slots:
+                    continue
+                d = self._slots[fid].to_dict()
+                ws_st = broker_ws_map.get(fid) if isinstance(broker_ws_map, dict) else None
+                if isinstance(ws_st, dict) and ws_st.get("connected"):
+                    d["transport"] = "broker_websocket"
+                slots_out.append(d)
+
             return {
                 "primary_feed": self._primary_id,
                 "active_feed": self._active_feed_id,
+                "active_transport": active_transport,
+                "broker_ws_connected": active_ws_connected,
+                "broker_ws_subscribed_count": int(active_ws_st.get("subscribed_count") or 0),
+                "broker_ws_ticks": int(active_ws_st.get("ticks_received") or 0),
+                "broker_ws_error": str(active_ws_st.get("last_error") or ""),
                 "in_failover": self._active_feed_id != self._primary_id,
                 "forced_failover": self._forced_failover,
                 "failover_count": self._failover_count,
@@ -1873,8 +1933,8 @@ class HotStandbyFeedManager:
                 "tick_seq": self._tick_seq,
                 "watchlist": [s["symbol"] for s in self._subscriptions],
                 "subscriptions": [dict(s) for s in self._subscriptions],
-                "slots": [self._slots[fid].to_dict() for fid in ordered if fid in self._slots],
-                "broker_ws": self._broker_ws.status(),
+                "slots": slots_out,
+                "broker_ws": broker_ws_map,
                 "quotes": ordered_quotes,
                 "tick_events": list(self._tick_events[:30]),
             }

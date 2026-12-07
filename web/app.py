@@ -687,7 +687,7 @@ def create_app() -> FastAPI:
                 if event is not None:
                     await websocket.send_text(json.dumps(event))
                 else:
-                    await asyncio.sleep(0.2)
+                    await asyncio.sleep(0.02)
 
         async def _receiver() -> None:
             while not is_shutting_down():

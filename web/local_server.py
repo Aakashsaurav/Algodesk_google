@@ -244,6 +244,10 @@ class _StdlibBrokerHandler(BaseHTTPRequestHandler):
             self.wfile.write(raw)
             return
 
+        if path == "/api/data/intraday-hub/status":
+            self._send_json(200, hub_service.get_intraday_ws_hub_status())
+            return
+
         if path == "/api/live/status":
             self._send_json(200, hub_service.get_live_status())
             return

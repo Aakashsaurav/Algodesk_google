@@ -115,6 +115,11 @@ export interface LiveTickEvent {
 export interface FeedManagerPayload {
   primary_feed: string;
   active_feed: string;
+  active_transport?: 'broker_websocket' | 'rest_fallback' | 'http_poll' | string;
+  broker_ws_connected?: boolean;
+  broker_ws_subscribed_count?: number;
+  broker_ws_ticks?: number;
+  broker_ws_error?: string;
   in_failover: boolean;
   forced_failover: boolean;
   failover_count: number;
@@ -776,12 +781,22 @@ export function LiveTerminal({ onNavigateHome }: LiveTerminalProps) {
   }, [selectedQuote]);
 
   const statusMeta = useMemo(() => {
-    if (wsStatus === 'ws_open') return { label: 'WebSocket Connected', dot: 'bg-emerald-600 shadow-[0_0_8px_rgba(22,163,74,0.75)]' };
+    const brokerWsUp = Boolean(feedState?.broker_ws_connected || feedState?.active_transport === 'broker_websocket');
+    const isRestFallback = feedState?.active_transport === 'rest_fallback';
+    if (wsStatus === 'ws_open') {
+      if (brokerWsUp) {
+        return { label: 'Broker WS Live', dot: 'bg-emerald-500 shadow-[0_0_8px_rgba(16,185,129,0.75)]' };
+      }
+      if (isRestFallback) {
+        return { label: 'UI WS · Broker REST', dot: 'bg-amber-500' };
+      }
+      return { label: 'WebSocket Connected', dot: 'bg-emerald-600 shadow-[0_0_8px_rgba(22,163,74,0.75)]' };
+    }
     if (wsStatus === 'sse_open') return { label: 'EventStream Active', dot: 'bg-emerald-600' };
     if (wsStatus === 'paused') return { label: 'Stream Paused', dot: 'bg-slate-500' };
     if (wsStatus === 'reconnecting') return { label: 'Reconnecting...', dot: 'bg-amber-500' };
     return { label: 'Connecting Socket...', dot: 'bg-amber-500' };
-  }, [wsStatus]);
+  }, [wsStatus, feedState?.broker_ws_connected, feedState?.active_transport]);
 
   return (
     <div className="min-h-screen bg-[#0b1120] text-slate-100">
@@ -896,7 +911,16 @@ export function LiveTerminal({ onNavigateHome }: LiveTerminalProps) {
               <span className="block text-[11px] font-semibold uppercase tracking-wider text-slate-500">Active Provider</span>
               <span className="mt-1 block font-mono text-[13px] font-medium text-slate-100">
                 {(feedState?.active_feed || 'upstox').toUpperCase()}
-                {feedState?.in_failover ? ' (Standby Failover)' : ' (Primary)'}
+                {feedState?.in_failover ? ' (Standby)' : ''}
+                {feedState?.broker_ws_connected || feedState?.active_transport === 'broker_websocket' ? (
+                  <span className="ml-1.5 text-emerald-400">
+                    · Broker WS{feedState?.broker_ws_subscribed_count ? ` (${feedState.broker_ws_subscribed_count})` : ''}
+                  </span>
+                ) : feedState?.active_transport === 'rest_fallback' ? (
+                  <span className="ml-1.5 text-amber-400">· REST Fallback</span>
+                ) : (
+                  <span className="ml-1.5 text-slate-400">· HTTP Poll</span>
+                )}
               </span>
             </div>
             <div>

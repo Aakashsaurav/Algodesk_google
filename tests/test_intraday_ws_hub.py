@@ -452,5 +452,135 @@ class TestMissing1mRangeHelper(unittest.TestCase):
         )
 
 
+class TestBrokerWSPerformanceAndLivePush(unittest.TestCase):
+    def test_batch_resolve_keys_and_cache(self) -> None:
+        from core.instruments import InstrumentIndex, InstrumentRecord
+
+        with tempfile.TemporaryDirectory() as tmp:
+            idx = InstrumentIndex(Path(tmp) / "instruments.db")
+            idx.upsert_records(
+                "upstox",
+                [
+                    InstrumentRecord(
+                        broker_id="upstox",
+                        exchange="NSE",
+                        segment="NSE_EQ",
+                        trading_symbol="RELIANCE",
+                        asset_symbol="RELIANCE",
+                        name="Reliance Industries",
+                        instrument_type="EQUITY",
+                        instrument_key="NSE_EQ|INE002A01018",
+                    ),
+                    InstrumentRecord(
+                        broker_id="upstox",
+                        exchange="NSE",
+                        segment="NSE_EQ",
+                        trading_symbol="TCS",
+                        asset_symbol="TCS",
+                        name="Tata Consultancy Services",
+                        instrument_type="EQUITY",
+                        instrument_key="NSE_EQ|INE467B01029",
+                    ),
+                ],
+            )
+            subs = [
+                {"symbol": "RELIANCE", "exchange": "NSE", "instrument_type": "EQUITY"},
+                {"symbol": "TCS", "exchange": "NSE", "instrument_type": "EQUITY"},
+                {"symbol": "UNKNOWN_XYZ", "exchange": "NSE", "instrument_type": "EQUITY"},
+            ]
+            resolved = idx.resolve_keys_batch(subs, broker_id="upstox")
+            self.assertEqual(resolved["NSE_EQ|INE002A01018"]["symbol"], "RELIANCE")
+            self.assertEqual(resolved["NSE_EQ|INE467B01029"]["symbol"], "TCS")
+            self.assertEqual(len(resolved), 2)
+            # Second call hits in-memory cache cleanly
+            resolved2 = idx.resolve_keys_batch(subs, broker_id="upstox")
+            self.assertEqual(resolved2, resolved)
+
+    def test_ws_set_scope_subscriptions_is_idempotent(self) -> None:
+        from core.broker_ws import UpstoxWSFeedClient
+        from core.instruments import InstrumentIndex
+
+        with tempfile.TemporaryDirectory() as tmp:
+            client = UpstoxWSFeedClient(instruments=InstrumentIndex(Path(tmp) / "inst.db"))
+            subs = [{"symbol": "RELIANCE", "exchange": "NSE", "instrument_type": "EQUITY", "instrument_key": ""}]
+            with patch.object(client, "start"):
+                client.set_scope_subscriptions("watchlist", subs)
+                self.assertTrue(client._sub_dirty.is_set())
+                client._sub_dirty.clear()
+                # Calling again with identical subscriptions must NOT mark dirty
+                client.set_scope_subscriptions("watchlist", subs)
+                self.assertFalse(client._sub_dirty.is_set())
+                # Adding a new symbol DOES mark dirty
+                client.set_scope_subscriptions(
+                    "watchlist",
+                    subs + [{"symbol": "TCS", "exchange": "NSE", "instrument_type": "EQUITY", "instrument_key": ""}],
+                )
+                self.assertTrue(client._sub_dirty.is_set())
+
+    def test_live_terminal_pushes_ws_ticks_with_zero_rest_polling(self) -> None:
+        from core.audit import AuditTrail
+        from core.instruments import InstrumentIndex
+
+        rest_calls = 0
+
+        def _counting_rest(_syms):
+            nonlocal rest_calls
+            rest_calls += 1
+            return {}
+
+        fake_ws = MagicMock()
+        fake_ws.supports.return_value = True
+        fake_ws.is_connected.return_value = True
+        fake_ws.status.return_value = {
+            "upstox": {
+                "broker_id": "upstox",
+                "connected": True,
+                "subscribed_count": 496,
+                "ticks_received": 1200,
+                "last_error": "",
+            }
+        }
+
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp)
+            fm = HotStandbyFeedManager(
+                primary_id="upstox",
+                audit=AuditTrail(p / "audit.db"),
+                fetchers={"upstox": _counting_rest},
+                watchlist_file=p / "watchlist.json",
+                instruments=InstrumentIndex(p / "inst.db"),
+                broker_ws=fake_ws,
+            )
+            fm._stream_interval_sec = 0.05
+            q = fm.register_listener()
+            try:
+                # Push a real-time Broker WS tick for a default watchlist symbol
+                fm._on_broker_ws_ticks(
+                    "upstox",
+                    {
+                        "RELIANCE": {
+                            "symbol": "RELIANCE",
+                            "exchange": "NSE",
+                            "ltp": 2955.5,
+                            "prev_close": 2900.0,
+                            "volume": 100000,
+                            "source": "upstox",
+                            "ts_ist": "2026-12-07T10:15:00+05:30",
+                        }
+                    },
+                    8.5,
+                )
+                ev = q.get(timeout=1.0)
+                self.assertEqual(ev["type"], "tick_snapshot")
+                self.assertEqual(ev["active_transport"], "broker_websocket")
+                self.assertTrue(ev["broker_ws_connected"])
+                self.assertEqual(ev["broker_ws_subscribed_count"], 496)
+                # Let _stream_loop run several cycles — must make ZERO REST polls!
+                time.sleep(0.25)
+                self.assertEqual(rest_calls, 0)
+            finally:
+                fm.unregister_listener(q)
+
+
 if __name__ == "__main__":
     unittest.main()
