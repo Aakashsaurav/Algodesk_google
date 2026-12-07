@@ -1773,6 +1773,7 @@ class HistoricalDataManager:
         instrument_type: Optional[str] = None,
         instrument_key: Optional[str] = None,
         fetcher: Optional[Callable[[str, str, str, date, date], List[Dict[str, Any]]]] = None,
+        refresh_today_intraday: bool = False,
     ) -> Dict[str, Any]:
         """
         Download ONLY absent trading weekdays for (symbol, exchange, timeframe)
@@ -1833,7 +1834,43 @@ class HistoricalDataManager:
                 total_weekdays += 1
             cursor += timedelta(days=1)
 
-        if self._check_history_catalog_covers_range(history_entry, start_d, end_d, clean_exch):
+        # When `refresh_today_intraday=True` on an intraday series whose window reaches today,
+        # re-fetch ONLY today if the last download was before the latest completed bar (with a 30s
+        # guard so rapid back-to-back calls never double-fetch).
+        force_refresh_today = False
+        if (
+            refresh_today_intraday
+            and base_tf == "1minute"
+            and end_d == today_ist
+            and today_ist.weekday() < 5
+            and not is_exchange_holiday(today_ist, clean_exch)
+        ):
+            now_ist_dt = datetime.now(tz=IST_TZ)
+            cur_min = now_ist_dt.hour * 60 + now_ist_dt.minute
+            if cur_min >= (9 * 60 + 16):
+                tf_count, tf_unit = parse_timeframe(tf)
+                step_m = max(1, tf_count if tf_unit == "minute" else 1)
+                eff_min = min(cur_min, 15 * 60 + 30)
+                completed_bars = max(0, (eff_min - (9 * 60 + 15)) // step_m)
+                target_close_min = (9 * 60 + 15) + completed_bars * step_m
+                th, tm = divmod(min(target_close_min, 23 * 60 + 59), 60)
+                target_close_dt = now_ist_dt.replace(hour=th, minute=tm, second=0, microsecond=0)
+                hist_updated_raw = str((history_entry or {}).get("updated_at_ist") or "")
+                hist_updated_dt: Optional[datetime] = None
+                if hist_updated_raw:
+                    try:
+                        parsed_u = datetime.fromisoformat(hist_updated_raw.replace("Z", "+00:00"))
+                        hist_updated_dt = parsed_u.astimezone(IST_TZ) if parsed_u.tzinfo else parsed_u.replace(tzinfo=IST_TZ)
+                    except ValueError:
+                        hist_updated_dt = None
+                if hist_updated_dt is None:
+                    force_refresh_today = True
+                else:
+                    age_sec = (now_ist_dt - hist_updated_dt).total_seconds()
+                    if age_sec >= 30.0 and hist_updated_dt < target_close_dt:
+                        force_refresh_today = True
+
+        if (not force_refresh_today) and self._check_history_catalog_covers_range(history_entry, start_d, end_d, clean_exch):
             snapshot = self.get_records(
                 symbol=clean_sym,
                 exchange=clean_exch,
@@ -1872,6 +1909,8 @@ class HistoricalDataManager:
 
         # ── Step 2: Compute exact uncovered trading-day gaps ─────────────────
         covered = self._get_covered_dates(clean_sym, clean_exch, base_tf, start_d, end_d)
+        if force_refresh_today:
+            covered.discard(today_ist)
         skipped_existing_days = 0
         cursor = start_d
         while cursor <= end_d:

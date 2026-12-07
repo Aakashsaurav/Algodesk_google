@@ -9,21 +9,36 @@ import {
   RefreshCw,
   Search,
   Trash2,
+  X,
 } from 'lucide-react';
 import type { QuickOrderTarget } from './QuickOrderModal';
+import { formatIstTimestamp } from './ScannerResultsTable';
 import type {
   ScannerAlertEvent,
   ScannerAlertSubscription,
   ScannerDraftPreset,
+  StreakMetaPayload,
 } from './types';
 
 interface ScannerAlertsViewProps {
+  meta?: StreakMetaPayload;
   onOpenCreateScanner: (draft?: ScannerDraftPreset) => void;
   onQuickOrder: (target: QuickOrderTarget) => void;
   onOpenChart: (symbol: string) => void;
 }
 
+const ALERT_TF_OPTIONS = [
+  { value: '1minute', label: '1 Min' },
+  { value: '3minute', label: '3 Min' },
+  { value: '5minute', label: '5 Min' },
+  { value: '15minute', label: '15 Min' },
+  { value: '30minute', label: '30 Min' },
+  { value: '60minute', label: '1 Hour' },
+  { value: '1day', label: '1 Day' },
+];
+
 export function ScannerAlertsView({
+  meta,
   onOpenCreateScanner,
   onQuickOrder,
   onOpenChart,
@@ -37,8 +52,59 @@ export function ScannerAlertsView({
   const [busyId, setBusyId] = useState<string | null>(null);
   const [error, setError] = useState('');
 
-  const loadAlerts = useCallback(async () => {
-    setLoading(true);
+  // New Alert creator modal state
+  const [createOpen, setCreateOpen] = useState(false);
+  const [newScannerKey, setNewScannerKey] = useState('');
+  const [newTargetKey, setNewTargetKey] = useState('universe:DEFAULT_WATCHLIST');
+  const [newCustomSymbols, setNewCustomSymbols] = useState('');
+  const [newTimeframe, setNewTimeframe] = useState('5minute');
+  const [newFreqSec, setNewFreqSec] = useState(300);
+  const [createBusy, setCreateBusy] = useState(false);
+  const [createMsg, setCreateMsg] = useState('');
+
+  const availableScanners = useMemo(() => {
+    const list: Array<{
+      key: string;
+      name: string;
+      description: string;
+      mode: 'basic' | 'advance' | 'python';
+      screen_id: string;
+      timeframe: string;
+      rule_def: Record<string, unknown> | null;
+      params: Record<string, unknown>;
+    }> = [];
+    for (const s of meta?.screens || []) {
+      const defaults: Record<string, unknown> = {};
+      for (const p of s.params || []) defaults[p.name] = p.default;
+      list.push({
+        key: `python:${s.id}`,
+        name: s.name,
+        description: s.description || 'Python (.py) screen',
+        mode: 'python',
+        screen_id: s.id,
+        timeframe: s.default_timeframes?.[0] || '5minute',
+        rule_def: null,
+        params: defaults,
+      });
+    }
+    for (const r of (meta?.visual_rules || []).filter((x) => x.kind === 'screen')) {
+      const rid = r.id || r.name;
+      list.push({
+        key: `visual:${rid}`,
+        name: r.name,
+        description: r.description || 'Visual scanner',
+        mode: r.builder_mode === 'advance' ? 'advance' : 'basic',
+        screen_id: `visual:${rid}`,
+        timeframe: r.timeframe || '1day',
+        rule_def: r as unknown as Record<string, unknown>,
+        params: {},
+      });
+    }
+    return list;
+  }, [meta?.screens, meta?.visual_rules]);
+
+  const loadAlerts = useCallback(async (silent = false) => {
+    if (!silent) setLoading(true);
     setError('');
     try {
       const res = await apiFetch('/api/streak/scanners/alerts');
@@ -54,19 +120,34 @@ export function ScannerAlertsView({
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Load failed.');
     } finally {
-      setLoading(false);
+      if (!silent) setLoading(false);
     }
   }, []);
 
   useEffect(() => {
-    void loadAlerts();
+    void loadAlerts(false);
   }, [loadAlerts]);
+
+  // Auto-refresh alerts desk (3s while an active alert is completing its initial scan, 10s otherwise)
+  useEffect(() => {
+    const hasPendingInit = subscriptions.some((s) => s.status === 'ACTIVE' && !s.last_checked_ist);
+    const intervalMs = hasPendingInit ? 3000 : 10000;
+    const timer = window.setInterval(() => {
+      void loadAlerts(true);
+    }, intervalMs);
+    return () => window.clearInterval(timer);
+  }, [subscriptions, loadAlerts]);
 
   const filteredSubs = useMemo(() => {
     const q = search.trim().toLowerCase();
     return subscriptions.filter((sub) => {
       if (statusFilter !== 'ALL' && sub.status !== statusFilter) return false;
-      if (q && !sub.name.toLowerCase().includes(q) && !sub.universe.toLowerCase().includes(q)) {
+      if (
+        q &&
+        !sub.name.toLowerCase().includes(q) &&
+        !sub.universe.toLowerCase().includes(q) &&
+        !(sub.symbols || []).some((sym) => sym.toLowerCase().includes(q))
+      ) {
         return false;
       }
       return true;
@@ -74,11 +155,7 @@ export function ScannerAlertsView({
   }, [subscriptions, search, statusFilter]);
 
   const selectedSub = useMemo(() => {
-    return (
-      subscriptions.find((s) => s.id === selectedId) ||
-      filteredSubs[0] ||
-      null
-    );
+    return subscriptions.find((s) => s.id === selectedId) || filteredSubs[0] || null;
   }, [subscriptions, filteredSubs, selectedId]);
 
   const visibleHistory = useMemo(() => {
@@ -97,7 +174,7 @@ export function ScannerAlertsView({
       });
       const body = await res.json().catch(() => ({}));
       if (!res.ok) throw new Error(body.detail || 'Action failed.');
-      await loadAlerts();
+      await loadAlerts(true);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Action failed.');
     } finally {
@@ -110,10 +187,92 @@ export function ScannerAlertsView({
     try {
       await apiFetch(`/api/streak/scanners/alerts/${encodeURIComponent(subId)}`, { method: 'DELETE' });
       if (selectedId === subId) setSelectedId('');
-      await loadAlerts();
+      await loadAlerts(true);
     } finally {
       setBusyId(null);
     }
+  };
+
+  const openCreateModal = () => {
+    const first = availableScanners[0];
+    if (first) {
+      setNewScannerKey(first.key);
+      setNewTimeframe(first.timeframe || '5minute');
+    }
+    setCreateMsg('');
+    setCreateOpen(true);
+  };
+
+  const handleCreateAlert = async () => {
+    const sc = availableScanners.find((x) => x.key === newScannerKey) || availableScanners[0];
+    if (!sc) {
+      setCreateMsg('No scanners available.');
+      return;
+    }
+    setCreateBusy(true);
+    setCreateMsg('');
+    try {
+      let universe = 'DEFAULT_WATCHLIST';
+      let basketId: string | null = null;
+      let symbols: string[] = [];
+      if (newTargetKey === 'custom') {
+        symbols = newCustomSymbols
+          .split(/[\s,]+/)
+          .map((s) => s.trim().toUpperCase())
+          .filter(Boolean);
+        if (symbols.length === 0) {
+          throw new Error('Enter at least one stock symbol (e.g. RELIANCE, TCS, INFY).');
+        }
+        universe = 'CUSTOM';
+      } else if (newTargetKey.startsWith('basket:')) {
+        basketId = newTargetKey.slice(7);
+        universe = 'CUSTOM';
+      } else {
+        universe = newTargetKey.replace(/^universe:/, '') || 'DEFAULT_WATCHLIST';
+      }
+
+      const res = await apiFetch('/api/streak/scanners/alerts', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          name: sc.name,
+          description: sc.description,
+          mode: sc.mode,
+          screen_id: sc.screen_id,
+          rule_def: sc.rule_def ? { ...sc.rule_def, timeframe: newTimeframe } : null,
+          params: sc.params,
+          universe,
+          basket_id: basketId,
+          symbols,
+          exchange: 'NSE',
+          timeframe: newTimeframe,
+          chart_type: 'candlestick',
+          frequency_sec: newFreqSec,
+        }),
+      });
+      const body = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(body.detail || 'Could not create scanner alert.');
+      if (body.subscription?.id) setSelectedId(String(body.subscription.id));
+      setCreateOpen(false);
+      await loadAlerts(true);
+    } catch (err) {
+      setCreateMsg(err instanceof Error ? err.message : 'Failed to create alert.');
+    } finally {
+      setCreateBusy(false);
+    }
+  };
+
+  const formatTargetLabel = (sub: ScannerAlertSubscription) => {
+    if (sub.symbols && sub.symbols.length > 0) {
+      return sub.symbols.length <= 3
+        ? sub.symbols.join(', ')
+        : `${sub.symbols.slice(0, 2).join(', ')} +${sub.symbols.length - 2}`;
+    }
+    if (sub.basket_id) {
+      const b = (meta?.baskets || []).find((x) => x.id === sub.basket_id);
+      return b ? `Basket: ${b.name}` : `Basket`;
+    }
+    return sub.universe;
   };
 
   return (
@@ -122,22 +281,32 @@ export function ScannerAlertsView({
         <div>
           <h2 className="text-xl font-bold tracking-tight text-slate-100">Scanner Alerts</h2>
           <p className="mt-0.5 text-xs text-slate-400">
-            Track live symbol entries and exits across your visual and Python (.py) scanner subscriptions.
+            Scheduled completed-bar alerts across your selected stock universe, basket, or custom watchlist.
           </p>
         </div>
         <div className="flex items-center gap-2">
           <button
             type="button"
-            onClick={() => void loadAlerts()}
+            onClick={() => void loadAlerts(false)}
             className="inline-flex min-h-[36px] items-center gap-1.5 rounded-lg border border-slate-700 bg-[#111827] px-3 text-xs font-semibold text-slate-200 hover:border-sky-400"
           >
             <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} />
             <span>Refresh</span>
           </button>
+          {availableScanners.length > 0 && (
+            <button
+              type="button"
+              onClick={openCreateModal}
+              className="inline-flex min-h-[36px] items-center gap-1.5 rounded-lg bg-sky-500 px-4 text-xs font-semibold text-slate-950 hover:bg-sky-400"
+            >
+              <Bell className="h-3.5 w-3.5" />
+              <span>New Alert</span>
+            </button>
+          )}
           <button
             type="button"
             onClick={() => onOpenCreateScanner({ mode: 'basic', name: 'Untitled Scanner' })}
-            className="inline-flex min-h-[36px] items-center gap-1.5 rounded-lg bg-sky-500 px-4 text-xs font-semibold text-slate-950 hover:bg-sky-400"
+            className="inline-flex min-h-[36px] items-center gap-1.5 rounded-lg border border-sky-700/70 bg-sky-950/30 px-3.5 text-xs font-semibold text-sky-300 hover:border-sky-400"
           >
             <Plus className="h-4 w-4" />
             <span>Create Scanner</span>
@@ -151,7 +320,7 @@ export function ScannerAlertsView({
         </div>
       )}
 
-      {/* Streak Scanner_Alert_51373f5a.png Split-Pane */}
+      {/* Streak Split-Pane */}
       <div className="grid grid-cols-1 gap-4 lg:grid-cols-12">
         {/* Left List Pane (4 cols) */}
         <div className="flex flex-col overflow-hidden rounded-xl border border-slate-800 bg-[#111827] lg:col-span-4">
@@ -188,14 +357,14 @@ export function ScannerAlertsView({
                 </div>
                 <p className="text-sm font-semibold text-slate-200">No Scanner Live!</p>
                 <p className="mt-1 text-xs text-slate-400">
-                  Subscribe to alerts from Discover Scanners or Create Scanner to monitor live entries.
+                  Subscribe to alerts with a chosen stock universe or custom symbols to track live entries.
                 </p>
                 <button
                   type="button"
-                  onClick={() => onOpenCreateScanner({ mode: 'basic', name: 'Untitled Scanner' })}
+                  onClick={availableScanners.length > 0 ? openCreateModal : () => onOpenCreateScanner({ mode: 'basic', name: 'Untitled Scanner' })}
                   className="mt-4 rounded-lg bg-sky-500 px-4 py-2 text-xs font-semibold text-slate-950 hover:bg-sky-400"
                 >
-                  Create Scanner
+                  {availableScanners.length > 0 ? 'Set New Scanner Alert' : 'Create Scanner'}
                 </button>
               </div>
             ) : (
@@ -218,7 +387,7 @@ export function ScannerAlertsView({
                       <div className="min-w-0">
                         <div className="truncate text-sm font-semibold text-slate-100">{sub.name}</div>
                         <div className="mt-0.5 font-mono text-[11px] text-slate-400">
-                          {sub.universe} · {sub.timeframe} · every {Math.round(sub.frequency_sec / 60)}m
+                          {formatTargetLabel(sub)} · {sub.timeframe} · every {Math.round(sub.frequency_sec / 60)}m
                         </div>
                       </div>
                       <span
@@ -230,10 +399,19 @@ export function ScannerAlertsView({
                       </span>
                     </div>
 
+                    {sub.last_error && (
+                      <div className="mt-1.5 truncate font-mono text-[10px] text-amber-300">
+                        Last check warning: {sub.last_error}
+                      </div>
+                    )}
+
                     <div className="mt-2.5 flex items-center justify-between text-[11px] text-slate-400">
                       <span className="font-mono">
                         Matched: <strong className="text-slate-200">{sub.last_matched_count}</strong> · Alerts:{' '}
                         <strong className="text-sky-300">{sub.alerts_triggered}</strong>
+                        {!sub.last_checked_ist && sub.status === 'ACTIVE' ? (
+                          <span className="ml-1.5 text-amber-300">· Scanning...</span>
+                        ) : null}
                       </span>
                       <div className="flex items-center gap-1" onClick={(e) => e.stopPropagation()}>
                         <button
@@ -279,11 +457,20 @@ export function ScannerAlertsView({
               <h3 className="text-sm font-semibold text-slate-100">
                 {selectedSub ? `Alert History — ${selectedSub.name}` : 'Alert History'}
               </h3>
-              {selectedSub?.last_checked_ist && (
-                <p className="mt-0.5 font-mono text-[11px] text-slate-500">
-                  Last checked: {selectedSub.last_checked_ist.slice(0, 19).replace('T', ' ')}
-                </p>
-              )}
+              <div className="mt-0.5 flex flex-wrap items-center gap-x-3 gap-y-0.5 font-mono text-[11px] text-slate-400">
+                {selectedSub?.evaluated_bar_ts_ist && (
+                  <span className="text-sky-300">
+                    Latest Bar: {formatIstTimestamp(selectedSub.evaluated_bar_ts_ist, false)}
+                  </span>
+                )}
+                {selectedSub?.last_checked_ist ? (
+                  <span className="text-slate-500">
+                    Checked: {formatIstTimestamp(selectedSub.last_checked_ist, true)}
+                  </span>
+                ) : selectedSub && selectedSub.status === 'ACTIVE' ? (
+                  <span className="text-amber-300">Initial scan in progress...</span>
+                ) : null}
+              </div>
             </div>
             {selectedSub && (
               <div className="flex items-center gap-2">
@@ -307,19 +494,50 @@ export function ScannerAlertsView({
             )}
           </div>
 
+          {selectedSub?.last_error && (
+            <div className="border-b border-amber-900/60 bg-amber-950/30 px-5 py-2 text-xs text-amber-200">
+              Last scan error: {selectedSub.last_error}
+            </div>
+          )}
+
+          {selectedSub && selectedSub.last_matched_symbols && selectedSub.last_matched_symbols.length > 0 && (
+            <div className="flex flex-wrap items-center gap-2 border-b border-slate-800/80 bg-[#0b1120]/70 px-5 py-2 text-xs">
+              <span className="font-mono text-[11px] font-semibold text-slate-400">
+                Currently Matching ({selectedSub.last_matched_symbols.length}):
+              </span>
+              {selectedSub.last_matched_symbols.slice(0, 15).map((sym) => (
+                <button
+                  key={sym}
+                  type="button"
+                  onClick={() => onOpenChart(sym)}
+                  className="rounded border border-emerald-800/70 bg-emerald-950/40 px-2 py-0.5 font-mono text-[11px] font-semibold text-emerald-300 hover:border-emerald-400"
+                >
+                  {sym}
+                </button>
+              ))}
+              {selectedSub.last_matched_symbols.length > 15 && (
+                <span className="font-mono text-[11px] text-slate-500">
+                  +{selectedSub.last_matched_symbols.length - 15} more
+                </span>
+              )}
+            </div>
+          )}
+
           <div className="min-h-[420px] flex-1 overflow-auto">
             {visibleHistory.length === 0 ? (
               <div className="flex h-80 flex-col items-center justify-center px-6 text-center">
                 <p className="text-sm font-semibold text-slate-300">No Alert Events Yet</p>
                 <p className="mt-1 max-w-sm text-xs text-slate-500">
-                  When symbols enter or exit the scanner criteria, timestamped alerts appear here with one-click Buy, Sell, and Chart actions.
+                  {selectedSub?.last_checked_ist
+                    ? 'No stocks matched on the latest completed bar. Alerts automatically trigger when symbols enter or exit.'
+                    : 'Waiting for the initial completed-bar check to finish. You can also click Check Now.'}
                 </p>
               </div>
             ) : (
               <table className="w-full border-collapse text-left">
                 <thead className="sticky top-0 border-b border-slate-800 bg-[#0b1120] text-[11px] font-semibold uppercase tracking-wide text-slate-400">
                   <tr>
-                    <th className="px-4 py-2.5">Time (IST)</th>
+                    <th className="px-4 py-2.5">Alert / Bar Time (IST)</th>
                     <th className="px-3 py-2.5">Symbol</th>
                     <th className="px-3 py-2.5">Event</th>
                     <th className="px-3 py-2.5 text-right">LTP</th>
@@ -333,8 +551,13 @@ export function ScannerAlertsView({
                     const isUp = ev.change_pct >= 0;
                     return (
                       <tr key={ev.id} className="hover:bg-slate-800/40">
-                        <td className="px-4 py-2.5 font-mono text-[11px] text-slate-400">
-                          {ev.ts_ist.slice(0, 19).replace('T', ' ')}
+                        <td className="px-4 py-2.5 font-mono text-[11px] text-slate-300">
+                          <div>{formatIstTimestamp(ev.ts_ist, true)}</div>
+                          {ev.bar_ts_ist && (
+                            <div className="text-[10px] text-sky-400/90">
+                              Bar: {formatIstTimestamp(ev.bar_ts_ist, false)}
+                            </div>
+                          )}
                         </td>
                         <td className="px-3 py-2.5 font-mono font-semibold text-slate-100">
                           {ev.symbol}
@@ -350,6 +573,9 @@ export function ScannerAlertsView({
                           >
                             {ev.transition}
                           </span>
+                          {ev.signal && ev.signal !== 'MATCH' && ev.signal !== 'EXIT' && (
+                            <div className="font-mono text-[10px] text-slate-400">{ev.signal}</div>
+                          )}
                         </td>
                         <td className="px-3 py-2.5 text-right font-mono text-slate-200 tabular-nums">
                           {ev.ltp.toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
@@ -410,6 +636,131 @@ export function ScannerAlertsView({
           </div>
         </div>
       </div>
+
+      {/* New Scanner Alert Modal */}
+      {createOpen && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/80 p-4 backdrop-blur-sm">
+          <div className="w-full max-w-md rounded-xl border border-slate-700 bg-[#111827] shadow-2xl">
+            <div className="flex items-center justify-between border-b border-slate-800 px-5 py-3.5">
+              <h3 className="text-sm font-semibold text-slate-100">New Scanner Alert</h3>
+              <button
+                type="button"
+                onClick={() => setCreateOpen(false)}
+                className="text-slate-400 hover:text-slate-100"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+            <div className="space-y-4 p-5 text-xs">
+              <div>
+                <label className="mb-1.5 block font-semibold text-slate-300">Scanner</label>
+                <select
+                  value={newScannerKey}
+                  onChange={(e) => {
+                    const nextKey = e.target.value;
+                    setNewScannerKey(nextKey);
+                    const found = availableScanners.find((x) => x.key === nextKey);
+                    if (found?.timeframe) setNewTimeframe(found.timeframe);
+                  }}
+                  className="min-h-[38px] w-full rounded-lg border border-slate-700 bg-[#0b1120] px-3 text-xs text-slate-100 focus:border-sky-400 focus:outline-none"
+                >
+                  {availableScanners.map((sc) => (
+                    <option key={sc.key} value={sc.key}>
+                      {sc.name} ({sc.mode === 'python' ? '.py' : sc.mode})
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              <div>
+                <label className="mb-1.5 block font-semibold text-slate-300">Stock Universe / Basket / Custom Stocks</label>
+                <select
+                  value={newTargetKey}
+                  onChange={(e) => setNewTargetKey(e.target.value)}
+                  className="min-h-[38px] w-full rounded-lg border border-slate-700 bg-[#0b1120] px-3 text-xs text-slate-100 focus:border-sky-400 focus:outline-none"
+                >
+                  <optgroup label="NSE Universes">
+                    {(meta?.universes || []).map((u) => (
+                      <option key={u.id} value={`universe:${u.id}`}>
+                        {u.label} ({u.count})
+                      </option>
+                    ))}
+                  </optgroup>
+                  {(meta?.baskets || []).length > 0 && (
+                    <optgroup label="My Baskets">
+                      {(meta?.baskets || []).map((b) => (
+                        <option key={b.id} value={`basket:${b.id}`}>
+                          Basket: {b.name} ({b.symbols.length})
+                        </option>
+                      ))}
+                    </optgroup>
+                  )}
+                  <option value="custom">Custom Symbols...</option>
+                </select>
+                {newTargetKey === 'custom' && (
+                  <input
+                    type="text"
+                    value={newCustomSymbols}
+                    onChange={(e) => setNewCustomSymbols(e.target.value)}
+                    placeholder="RELIANCE, TCS, HDFCBANK, INFY"
+                    className="mt-2 min-h-[36px] w-full rounded-lg border border-slate-700 bg-[#0b1120] px-3 font-mono text-xs text-slate-100 focus:border-sky-400 focus:outline-none"
+                  />
+                )}
+              </div>
+
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label className="mb-1.5 block font-semibold text-slate-300">Candle Timeframe</label>
+                  <select
+                    value={newTimeframe}
+                    onChange={(e) => setNewTimeframe(e.target.value)}
+                    className="min-h-[38px] w-full rounded-lg border border-slate-700 bg-[#0b1120] px-3 text-xs text-slate-100 focus:border-sky-400 focus:outline-none"
+                  >
+                    {ALERT_TF_OPTIONS.map((opt) => (
+                      <option key={opt.value} value={opt.value}>
+                        {opt.label}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                <div>
+                  <label className="mb-1.5 block font-semibold text-slate-300">Check Frequency</label>
+                  <select
+                    value={newFreqSec}
+                    onChange={(e) => setNewFreqSec(Number(e.target.value))}
+                    className="min-h-[38px] w-full rounded-lg border border-slate-700 bg-[#0b1120] px-3 text-xs text-slate-100 focus:border-sky-400 focus:outline-none"
+                  >
+                    <option value={60}>Every 1 Minute</option>
+                    <option value={300}>Every 5 Minutes</option>
+                    <option value={900}>Every 15 Minutes</option>
+                    <option value={3600}>Every 1 Hour</option>
+                  </select>
+                </div>
+              </div>
+
+              {createMsg && <p className="font-medium text-red-400">{createMsg}</p>}
+
+              <div className="flex justify-end gap-2">
+                <button
+                  type="button"
+                  onClick={() => setCreateOpen(false)}
+                  className="min-h-[36px] rounded-lg border border-slate-700 px-4 text-xs font-semibold text-slate-300"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void handleCreateAlert()}
+                  disabled={createBusy}
+                  className="min-h-[36px] rounded-lg bg-sky-500 px-4 text-xs font-semibold text-slate-950 hover:bg-sky-400 disabled:opacity-50"
+                >
+                  {createBusy ? 'Starting...' : 'Take Live & Run Scan'}
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

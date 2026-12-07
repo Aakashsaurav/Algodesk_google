@@ -467,6 +467,7 @@ export function CreateStrategyView({
     return (
       <BacktestResultsView
         result={backtestResult}
+        meta={meta}
         onBack={() => setBacktestResult(null)}
         onViewStrategy={() => setBacktestResult(null)}
         onCopyStrategy={() => {

@@ -18,11 +18,13 @@ import { CandlestickChartPanel } from './CandlestickChartPanel';
 import { PortfolioPnlChart } from './PortfolioPnlChart';
 import { SRValidationLab } from './SRValidationLab';
 import type { QuickOrderTarget } from './QuickOrderModal';
-import type { BacktestFullResult, BacktestTradeRow } from './types';
+import type { BacktestFullResult, BacktestTradeRow, StreakMetaPayload } from './types';
 import { fetchSecurityStatus, type SecurityStatus } from '../../utils/authClient';
 
 interface BacktestResultsViewProps {
   result: BacktestFullResult;
+  meta?: StreakMetaPayload;
+  autoOpenDeploy?: boolean;
   onBack?: () => void;
   onViewStrategy?: () => void;
   onCopyStrategy?: () => void;
@@ -174,6 +176,8 @@ export function computeTradeAnalytics(trades: BacktestTradeRow[], includeCharges
 
 export function BacktestResultsView({
   result,
+  meta,
+  autoOpenDeploy = false,
   onBack,
   onViewStrategy,
   onCopyStrategy,
@@ -194,7 +198,7 @@ export function BacktestResultsView({
   const [showSrValidation, setShowSrValidation] = useState<boolean>(false);
 
   // Deploy modal state
-  const [deployOpen, setDeployOpen] = useState(false);
+  const [deployOpen, setDeployOpen] = useState(autoOpenDeploy);
   const [deployExecMode, setDeployExecMode] = useState<'live_alert' | 'paper' | 'live_auto'>('paper');
   const [deployEvalMode, setDeployEvalMode] = useState<'completed_bar' | 'intrabar'>(
     result.deploy_spec?.evaluation_mode || 'completed_bar'
@@ -212,6 +216,13 @@ export function BacktestResultsView({
   const [deployMaxPositions, setDeployMaxPositions] = useState<number>(
     result.deploy_spec?.max_open_positions || 5
   );
+  const [deployTargetMode, setDeployTargetMode] = useState<'backtest' | 'universe' | 'basket' | 'custom'>('backtest');
+  const [deployUniverse, setDeployUniverse] = useState<string>(meta?.universes?.[0]?.id || 'NIFTY_50');
+  const [deployBasketId, setDeployBasketId] = useState<string>(meta?.baskets?.[0]?.id || '');
+  const [deploySymbolsList, setDeploySymbolsList] = useState<string[]>(
+    result.deploy_spec?.symbols || result.symbols || []
+  );
+  const [deployCustomInput, setDeployCustomInput] = useState<string>('');
   const [deployName, setDeployName] = useState(`${result.strategy_label} — Paper`);
   const [deployBusy, setDeployBusy] = useState(false);
   const [deployMsg, setDeployMsg] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
@@ -224,10 +235,17 @@ export function BacktestResultsView({
     setDeployCapital(result.deploy_spec?.initial_capital || result.initial_capital || 500000);
     setDeployCapPerTrade(result.deploy_spec?.capital_per_trade || result.capital_per_trade || 100000);
     setDeployMaxPositions(result.deploy_spec?.max_open_positions || 5);
+    setDeploySymbolsList(result.deploy_spec?.symbols || result.symbols || []);
+    if (meta?.universes?.length && !meta.universes.some((u) => u.id === deployUniverse)) {
+      setDeployUniverse(meta.universes[0].id);
+    }
+    if (meta?.baskets?.length && !deployBasketId) {
+      setDeployBasketId(meta.baskets[0].id);
+    }
     void fetchSecurityStatus().then((st) => {
       if (st) setSecurityStatus(st);
     });
-  }, [deployOpen, result]);
+  }, [deployOpen, result, meta, deployUniverse, deployBasketId]);
 
   const combinedTradeFallback = useMemo(
     () => computeTradeAnalytics(result.trades || [], includeCharges),
@@ -366,16 +384,51 @@ export function BacktestResultsView({
     URL.revokeObjectURL(url);
   };
 
+  const handleAddDeploySymbols = () => {
+    const parsed = deployCustomInput
+      .split(/[\s,]+/)
+      .map((s) => s.trim().toUpperCase())
+      .filter(Boolean);
+    if (!parsed.length) return;
+    setDeploySymbolsList((prev) => Array.from(new Set([...prev, ...parsed])).slice(0, 100));
+    setDeployCustomInput('');
+  };
+
   const handleDeploySubmit = async () => {
     setDeployBusy(true);
     setDeployMsg(null);
     try {
       const allocMode = result.deploy_spec?.allocation_mode || result.allocation_mode || 'shared_pool';
+      const targetPayload: Record<string, unknown> = {};
+      if (deployTargetMode === 'universe') {
+        targetPayload.universe = deployUniverse;
+        targetPayload.symbols = [];
+        targetPayload.basket_id = null;
+      } else if (deployTargetMode === 'basket') {
+        if (!deployBasketId) throw new Error('Select a basket to deploy.');
+        targetPayload.basket_id = deployBasketId;
+        targetPayload.symbols = [];
+        targetPayload.universe = 'CUSTOM';
+      } else {
+        const extra = deployCustomInput
+          .split(/[\s,]+/)
+          .map((s) => s.trim().toUpperCase())
+          .filter(Boolean);
+        const merged = Array.from(new Set([...deploySymbolsList, ...extra])).slice(0, 100);
+        if (merged.length === 0) {
+          throw new Error('Select at least one stock symbol or choose an NSE Universe.');
+        }
+        targetPayload.symbols = merged;
+        targetPayload.universe = 'CUSTOM';
+        targetPayload.basket_id = null;
+      }
+
       const res = await apiFetch('/api/streak/deployments/start', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           ...(result.deploy_spec || {}),
+          ...targetPayload,
           name: deployName.trim() || `${result.strategy_label} Paper`,
           exec_mode: deployExecMode,
           evaluation_mode: deployEvalMode,
@@ -1136,7 +1189,7 @@ export function BacktestResultsView({
       {/* Deploy / Notification Based Trading Modal */}
       {deployOpen && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/80 p-4 backdrop-blur-sm">
-          <div className="w-full max-w-md rounded-xl border border-slate-700 bg-[#111827] shadow-2xl">
+          <div className="flex max-h-[92vh] w-full max-w-lg flex-col overflow-hidden rounded-xl border border-slate-700 bg-[#111827] shadow-2xl">
             <div className="flex items-center justify-between border-b border-slate-800 px-5 py-4">
               <div className="flex items-center gap-2">
                 <Rocket className="h-4 w-4 text-sky-400" />
@@ -1150,7 +1203,7 @@ export function BacktestResultsView({
                 <X className="h-4 w-4" />
               </button>
             </div>
-            <div className="space-y-4 p-5 text-xs">
+            <div className="flex-1 space-y-4 overflow-y-auto p-5 text-xs">
               <div>
                 <label className="mb-1.5 block font-semibold text-slate-300">Deployment Name</label>
                 <input
@@ -1159,6 +1212,118 @@ export function BacktestResultsView({
                   onChange={(e) => setDeployName(e.target.value)}
                   className="min-h-[38px] w-full rounded-lg border border-slate-700 bg-[#0b1120] px-3 text-xs text-slate-100 focus:border-sky-400 focus:outline-none"
                 />
+              </div>
+
+              {/* Target Stock Universe / Basket / Custom Stocks */}
+              <div className="space-y-2.5 rounded-lg border border-slate-800 bg-[#0b1120]/70 p-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <label className="font-semibold text-slate-200">Target Stocks / Universe</label>
+                  <span className="font-mono text-[10px] text-slate-500">Up to 100 symbols monitored</span>
+                </div>
+                <div className="grid grid-cols-2 gap-1 rounded-md border border-slate-800 bg-[#111827] p-0.5 sm:grid-cols-4">
+                  {(
+                    [
+                      { id: 'backtest', label: `Backtest (${deploySymbolsList.length})` },
+                      { id: 'universe', label: 'NSE Universe' },
+                      { id: 'basket', label: 'My Basket' },
+                      { id: 'custom', label: 'Custom Stocks' },
+                    ] as const
+                  ).map((tab) => (
+                    <button
+                      key={tab.id}
+                      type="button"
+                      onClick={() => setDeployTargetMode(tab.id)}
+                      className={`min-h-[28px] rounded px-2 text-[11px] font-semibold transition-colors ${
+                        deployTargetMode === tab.id
+                          ? 'bg-sky-500 text-slate-950'
+                          : 'text-slate-400 hover:text-slate-100'
+                      }`}
+                    >
+                      {tab.label}
+                    </button>
+                  ))}
+                </div>
+
+                {deployTargetMode === 'universe' && (
+                  <select
+                    value={deployUniverse}
+                    onChange={(e) => setDeployUniverse(e.target.value)}
+                    className="min-h-[36px] w-full rounded-lg border border-slate-700 bg-[#111827] px-2.5 text-xs text-slate-100 focus:border-sky-400 focus:outline-none"
+                  >
+                    {(meta?.universes || [{ id: 'NIFTY_50', label: 'NIFTY 50', count: 50 }]).map((u) => (
+                      <option key={u.id} value={u.id}>
+                        {u.label} ({u.count > 100 ? `first 100 of ${u.count}` : u.count})
+                      </option>
+                    ))}
+                  </select>
+                )}
+
+                {deployTargetMode === 'basket' && (
+                  (meta?.baskets || []).length > 0 ? (
+                    <select
+                      value={deployBasketId}
+                      onChange={(e) => setDeployBasketId(e.target.value)}
+                      className="min-h-[36px] w-full rounded-lg border border-slate-700 bg-[#111827] px-2.5 text-xs text-slate-100 focus:border-sky-400 focus:outline-none"
+                    >
+                      {(meta?.baskets || []).map((b) => (
+                        <option key={b.id} value={b.id}>
+                          {b.name} ({b.symbols.length} symbols)
+                        </option>
+                      ))}
+                    </select>
+                  ) : (
+                    <p className="text-[11px] text-slate-400">
+                      No custom baskets saved yet. Choose NSE Universe or Custom Stocks.
+                    </p>
+                  )
+                )}
+
+                {(deployTargetMode === 'backtest' || deployTargetMode === 'custom') && (
+                  <div className="space-y-2">
+                    <div className="flex gap-1.5">
+                      <input
+                        type="text"
+                        value={deployCustomInput}
+                        onChange={(e) => setDeployCustomInput(e.target.value)}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter') {
+                            e.preventDefault();
+                            handleAddDeploySymbols();
+                          }
+                        }}
+                        placeholder="Add symbols (e.g. RELIANCE, TCS, SBIN)"
+                        className="min-h-[34px] flex-1 rounded-lg border border-slate-700 bg-[#111827] px-2.5 font-mono text-xs text-slate-100 focus:border-sky-400 focus:outline-none"
+                      />
+                      <button
+                        type="button"
+                        onClick={handleAddDeploySymbols}
+                        className="min-h-[34px] rounded-lg border border-sky-700/70 bg-sky-950/40 px-3 text-xs font-semibold text-sky-300 hover:border-sky-400"
+                      >
+                        Add
+                      </button>
+                    </div>
+                    {deploySymbolsList.length > 0 && (
+                      <div className="flex max-h-24 flex-wrap gap-1.5 overflow-y-auto">
+                        {deploySymbolsList.map((sym) => (
+                          <span
+                            key={sym}
+                            className="inline-flex items-center gap-1 rounded border border-slate-700 bg-[#111827] px-2 py-0.5 font-mono text-[11px] text-slate-200"
+                          >
+                            {sym}
+                            <button
+                              type="button"
+                              onClick={() => setDeploySymbolsList((prev) => prev.filter((s) => s !== sym))}
+                              className="text-slate-500 hover:text-red-400"
+                              aria-label={`Remove ${sym}`}
+                            >
+                              ×
+                            </button>
+                          </span>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                )}
               </div>
 
               <div>

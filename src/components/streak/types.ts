@@ -223,6 +223,8 @@ export interface ScannerResultRow {
   matched?: boolean;
   last_date?: string;
   last_ts?: string;
+  last_ts_ist?: string;
+  is_latest_bar?: boolean;
   live_updated_ist?: string;
   tick_direction?: 'up' | 'down' | 'flat';
   is_live?: boolean;
@@ -246,6 +248,8 @@ export interface ScannerAlertSubscription {
   frequency_sec: number;
   status: 'ACTIVE' | 'PAUSED';
   last_checked_ist?: string | null;
+  evaluated_bar_ts_ist?: string | null;
+  last_error?: string | null;
   last_matched_symbols: string[];
   last_matched_count: number;
   alerts_triggered: number;
@@ -265,6 +269,7 @@ export interface ScannerAlertEvent {
   volume: number;
   signal: string;
   timeframe: string;
+  bar_ts_ist?: string | null;
   ts_ist: string;
 }
 

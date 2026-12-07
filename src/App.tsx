@@ -1921,6 +1921,7 @@ export default function App() {
 
             {activeNav === 'scanner_alerts' && (
               <ScannerAlertsView
+                meta={streakMeta || undefined}
                 onOpenCreateScanner={(d) => {
                   if (d) setScannerDraft(d);
                   setActiveNav('create_scanner');

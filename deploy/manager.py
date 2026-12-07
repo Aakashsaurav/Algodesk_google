@@ -896,6 +896,7 @@ class DeploymentManager:
                     to_date=to_date,
                     provider=provider,
                     fetcher=hist_fetcher,
+                    refresh_today_intraday=(hist_fetcher is None),
                 )
                 rec = self._hist.get_records(
                     symbol=dl_meta["symbol"],

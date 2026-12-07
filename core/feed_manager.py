@@ -339,6 +339,16 @@ _KEEP_ALIVE_HTTP = _KeepAliveHTTPSPool()
 _UPSTOX_PREV_CLOSE_CACHE: Dict[Tuple[str, str], float] = {}
 _UPSTOX_KEY_CACHE: Dict[Tuple[str, str, str], str] = {}
 _UPSTOX_OHLC_EMPTY_UNTIL: float = 0.0
+_UPSTOX_RATE_LIMIT_UNTIL: float = 0.0
+_UPSTOX_BAD_KEYS: Dict[str, float] = {}
+
+
+def _is_nse_market_hours_ist(now_dt: Optional[datetime] = None) -> bool:
+    dt = now_dt or datetime.now(tz=IST_TZ)
+    if dt.weekday() >= 5:
+        return False
+    mins = dt.hour * 60 + dt.minute
+    return (9 * 60) <= mins <= (15 * 60 + 35)
 
 
 def _raise_upstox_http_error(code: int, raw_body: str, reason: str, cause: Optional[BaseException] = None) -> None:
@@ -378,14 +388,18 @@ def _upstox_get_json(url: str, headers: Dict[str, str], timeout: float) -> Dict[
 
 
 def _fetch_live_quotes_upstox(symbols: List[Any], timeout: float = 4.5) -> Dict[str, Dict[str, Any]]:
-    global _UPSTOX_OHLC_EMPTY_UNTIL
+    global _UPSTOX_OHLC_EMPTY_UNTIL, _UPSTOX_RATE_LIMIT_UNTIL
     is_mocked = urllib.request.urlopen is not _ORIG_URLOPEN
+    now_mono = time.monotonic()
+    if (not is_mocked) and now_mono < _UPSTOX_RATE_LIMIT_UNTIL:
+        wait_left = max(1, int(_UPSTOX_RATE_LIMIT_UNTIL - now_mono))
+        raise RuntimeError(f"Upstox REST rate-limit cooldown active ({wait_left}s remaining).")
     today_ist_str = datetime.now(tz=IST_TZ).date().isoformat()
 
     token = upstox_auth.get_data_token()
     key_map: Dict[str, Dict[str, str]] = {}
     missing_indices: List[Any] = []
-    for raw_item in symbols[:40]:
+    for raw_item in symbols[:100]:
         if isinstance(raw_item, dict):
             sym = str(raw_item.get("symbol") or "").strip().upper()
             exch = str(raw_item.get("exchange") or "NSE").strip().upper()
@@ -459,12 +473,29 @@ def _fetch_live_quotes_upstox(symbols: List[Any], timeout: float = 4.5) -> Dict[
         key_suffix = str(raw_k).split(":", 1)[-1].strip().upper()
         return sym_to_meta.get(key_suffix) or {}
 
+    def _is_fatal_upstox_error(exc: Exception) -> bool:
+        msg = str(exc).lower()
+        return any(
+            tok in msg
+            for tok in ("http 401", "http 403", "http 429", "too many", "rate limit", "unauthorized", "expired")
+        )
+
+    def _is_bad_key_error(exc: Exception) -> bool:
+        msg = str(exc).lower()
+        return "http 400" in msg or "invalid instrument" in msg
+
     def _query_batch(keys: List[str]) -> tuple[Dict[str, Any], str]:
-        global _UPSTOX_OHLC_EMPTY_UNTIL
+        global _UPSTOX_OHLC_EMPTY_UNTIL, _UPSTOX_RATE_LIMIT_UNTIL
         enc = _encode_keys(keys)
         last_batch_err: Optional[Exception] = None
-        now_mono = time.monotonic()
-        skip_ohlc = (not is_mocked) and (now_mono < _UPSTOX_OHLC_EMPTY_UNTIL)
+        cur_mono = time.monotonic()
+        skip_ohlc = (not is_mocked) and (cur_mono < _UPSTOX_OHLC_EMPTY_UNTIL)
+
+        def _handle_err(exc: Exception) -> None:
+            global _UPSTOX_RATE_LIMIT_UNTIL
+            msg = str(exc).lower()
+            if (not is_mocked) and ("http 429" in msg or "too many" in msg or "rate limit" in msg):
+                _UPSTOX_RATE_LIMIT_UNTIL = time.monotonic() + 30.0
 
         # 1) Primary: Upstox V3 OHLC Quotes (skip briefly if market closed & returned empty)
         if not skip_ohlc:
@@ -474,8 +505,11 @@ def _fetch_live_quotes_upstox(symbols: List[Any], timeout: float = 4.5) -> Dict[
                 if data:
                     return data, "v3_ohlc"
                 if not is_mocked:
-                    _UPSTOX_OHLC_EMPTY_UNTIL = now_mono + 60.0
+                    _UPSTOX_OHLC_EMPTY_UNTIL = cur_mono + 60.0
             except Exception as exc:
+                _handle_err(exc)
+                if _is_fatal_upstox_error(exc):
+                    raise
                 last_batch_err = exc
         # 2) Fallback: Upstox V3 LTP Quotes
         try:
@@ -484,6 +518,9 @@ def _fetch_live_quotes_upstox(symbols: List[Any], timeout: float = 4.5) -> Dict[
             if data:
                 return data, "v3_ltp"
         except Exception as exc:
+            _handle_err(exc)
+            if _is_fatal_upstox_error(exc):
+                raise
             last_batch_err = exc
         # 3) Fallback: Upstox Full Market Quotes
         try:
@@ -492,24 +529,31 @@ def _fetch_live_quotes_upstox(symbols: List[Any], timeout: float = 4.5) -> Dict[
             if data:
                 return data, "v2_full"
         except Exception as exc:
+            _handle_err(exc)
             last_batch_err = exc
 
         if last_batch_err is not None:
             raise last_batch_err
         return {}, "v3_ohlc"
 
-    all_keys = list(key_map.keys())
+    cur_t = time.monotonic()
+    all_keys = [
+        k for k in key_map.keys()
+        if is_mocked or _UPSTOX_BAD_KEYS.get(k, 0.0) <= cur_t
+    ]
+    if not all_keys:
+        all_keys = list(key_map.keys())
     transport_used = "v3_ohlc"
     data: Dict[str, Any] = {}
     try:
         data, transport_used = _query_batch(all_keys)
     except Exception as batch_exc:
-        if len(all_keys) == 1:
+        if len(all_keys) == 1 or _is_fatal_upstox_error(batch_exc) or not _is_bad_key_error(batch_exc):
             raise
-        # One bad/expired instrument key can reject a multi-key batch; probe individually
+        # Only isolate bad instrument keys on explicit HTTP 400 / invalid key errors (capped & cached)
         merged_data: Dict[str, Any] = {}
         first_err: Exception = batch_exc
-        for single_k in all_keys:
+        for single_k in all_keys[:15]:
             try:
                 part, part_transport = _query_batch([single_k])
                 if part:
@@ -517,6 +561,10 @@ def _fetch_live_quotes_upstox(symbols: List[Any], timeout: float = 4.5) -> Dict[
                     transport_used = part_transport
             except Exception as single_exc:
                 first_err = single_exc
+                if _is_fatal_upstox_error(single_exc):
+                    break
+                if not is_mocked and _is_bad_key_error(single_exc):
+                    _UPSTOX_BAD_KEYS[single_k] = time.monotonic() + 900.0
         if not merged_data:
             raise first_err
         data = merged_data
@@ -871,6 +919,7 @@ class HotStandbyFeedManager:
         self._stream_interval_sec = 2.0
         self._last_rest_poll_mono: float = 0.0
         self._last_ws_tick_mono: float = 0.0
+        self._scope_rest_cache: Dict[str, Tuple[float, Dict[str, Any]]] = {}
 
         self._broker_ws = broker_ws or BrokerWebSocketHub(
             instruments=self._instruments,
@@ -1511,11 +1560,18 @@ class HotStandbyFeedManager:
         provider: Optional[str] = None,
         batch_size: int = 40,
         ws_scope: str = "live_screen",
+        min_rest_interval_sec: Optional[float] = None,
     ) -> Dict[str, Any]:
         """
         Fetch live quotes for an arbitrary list of symbols using the active
         hot-standby provider chain WITHOUT modifying the user's persisted
-        Live Terminal watchlist. Batches large lists automatically.
+        Live Terminal watchlist.
+
+        Zero-storm guarantees:
+        - When Broker WebSocket is connected, serves cached WS push ticks directly (0 REST calls).
+        - When REST fallback is needed (WS connecting, after-hours quiet market, or yfinance),
+          enforces a per-scope cooldown (15s during NSE market hours, 60s after-hours / yfinance)
+          so 2-second UI/strategy loops NEVER trigger REST call storms.
         """
         subs: List[Dict[str, str]] = []
         seen: set[str] = set()
@@ -1566,6 +1622,9 @@ class HotStandbyFeedManager:
 
         base_step = max(1, int(batch_size or 40))
         last_err = ""
+        is_mocked_env = self._using_custom_fetchers or (urllib.request.urlopen is not _ORIG_URLOPEN)
+        scope_key = f"{ws_scope or 'live_screen'}:{default_exch}:{len(subs)}:{','.join(s['symbol'] for s in subs[:5])}"
+        now_mono = time.monotonic()
 
         for fid in candidates:
             # 1) Prefer persistent Broker WebSocket push cache (ZERO REST API calls!)
@@ -1575,10 +1634,11 @@ class HotStandbyFeedManager:
                     ws_quotes, ws_lat = self._broker_ws.get_cached_quotes(
                         fid,
                         [s["symbol"] for s in subs],
-                        max_age_sec=30.0,
+                        max_age_sec=120.0,
                     )
-                    min_needed = max(1, (len(subs) + 1) // 2)
-                    if len(ws_quotes) >= min_needed:
+                    ws_st = self._broker_ws.status(fid)
+                    last_age = ws_st.get("last_tick_age_sec")
+                    if ws_quotes or (last_age is not None and float(last_age) < 90.0):
                         return {
                             "ok": True,
                             "active_feed": fid,
@@ -1590,10 +1650,35 @@ class HotStandbyFeedManager:
                             "ts_ist": datetime.now(tz=IST_TZ).isoformat(timespec="seconds"),
                         }
 
-            # 2) Fallback to REST snapshot (e.g., initial seed, yfinance, or after-hours quiet market)
+            # 2) Throttled REST snapshot fallback (prevents 2s loop -> thousands of REST API calls)
             fetcher = self._fetchers.get(fid)
             if fetcher is None:
                 continue
+
+            if min_rest_interval_sec is not None:
+                eff_cooldown = max(0.0, float(min_rest_interval_sec))
+            elif is_mocked_env:
+                eff_cooldown = 0.0
+            elif fid == "yfinance":
+                eff_cooldown = 60.0
+            else:
+                eff_cooldown = 15.0 if _is_nse_market_hours_ist() else 60.0
+
+            cache_id = f"{scope_key}:{fid}"
+            if eff_cooldown > 0.0:
+                with self._lock:
+                    cached_entry = self._scope_rest_cache.get(cache_id)
+                if cached_entry is not None:
+                    cached_ts, cached_res = cached_entry
+                    if (now_mono - cached_ts) < eff_cooldown:
+                        return {
+                            **cached_res,
+                            "transport": f"{cached_res.get('transport', 'rest_fallback')}_cached",
+                            "batch_count": 0,
+                            "throttled": True,
+                            "ts_ist": datetime.now(tz=IST_TZ).isoformat(timespec="seconds"),
+                        }
+
             # Upstox v3 & Zerodha Kite quote endpoints accept large batches in a single HTTP RTT
             step = max(base_step, 100) if fid in {"upstox", "zerodha"} else base_step
             started = time.perf_counter()
@@ -1615,7 +1700,7 @@ class HotStandbyFeedManager:
                     raise RuntimeError(f"{fid} returned empty quote snapshot")
                 total_elapsed_ms = round((time.perf_counter() - started) * 1000.0, 1)
                 per_req_ms = round(sum(req_latencies) / max(1, len(req_latencies)), 1)
-                return {
+                result_payload = {
                     "ok": True,
                     "active_feed": fid,
                     "transport": "rest_fallback" if self._broker_ws.supports(fid) else "http_poll",
@@ -1625,9 +1710,29 @@ class HotStandbyFeedManager:
                     "quotes": merged_quotes,
                     "ts_ist": datetime.now(tz=IST_TZ).isoformat(timespec="seconds"),
                 }
+                if eff_cooldown > 0.0:
+                    with self._lock:
+                        self._scope_rest_cache[cache_id] = (time.monotonic(), result_payload)
+                return result_payload
             except Exception as exc:
                 last_err = f"{fid}: {exc}"
                 logger.debug("fetch_live_quotes_for failed on %s: %s", fid, exc)
+                # If broker hit a transient rate-limit cooldown, do NOT storm yfinance with 40+ per-symbol HTTP calls
+                exc_low = str(exc).lower()
+                if fid in {"upstox", "zerodha"} and (
+                    "rate-limit" in exc_low or "rate limit" in exc_low or "http 429" in exc_low
+                ):
+                    with self._lock:
+                        stale = self._scope_rest_cache.get(cache_id)
+                    if stale is not None:
+                        return {
+                            **stale[1],
+                            "transport": "rest_rate_limited_cache",
+                            "batch_count": 0,
+                            "throttled": True,
+                            "ts_ist": datetime.now(tz=IST_TZ).isoformat(timespec="seconds"),
+                        }
+                    break
 
         return {
             "ok": False,

@@ -9,6 +9,8 @@ interface ScannerResultsTableProps {
   loading?: boolean;
   error?: string;
   scannedAt?: string;
+  evaluatedBarTs?: string;
+  timeframeLabel?: string;
   asOfDate?: string;
   asOfTime?: string;
   isLive?: boolean;
@@ -30,13 +32,46 @@ function formatVolume(vol?: number): string {
   return Math.round(vol).toLocaleString('en-IN');
 }
 
-function formatBarTimestamp(row: ScannerResultRow): string {
-  const raw = String(row.last_ts || row.last_date || '').trim();
-  if (!raw) return '';
-  if (raw.length >= 16 && (raw[10] === 'T' || raw[10] === ' ')) {
-    return `${raw.slice(0, 10)} ${raw.slice(11, 16)} IST`;
+export function formatIstTimestamp(raw?: string | null, includeSeconds = true): string {
+  const s = String(raw || '').trim();
+  if (!s) return '';
+  // Date-only string (YYYY-MM-DD)
+  if (/^\d{4}-\d{2}-\d{2}$/.test(s)) return s;
+  // Already IST offset (+05:30)
+  if (s.includes('+05:30') && s.length >= 16) {
+    const timePart = includeSeconds && s.length >= 19 ? s.slice(11, 19) : s.slice(11, 16);
+    return `${s.slice(0, 10)} ${timePart} IST`;
   }
-  return raw.slice(0, 10);
+  // Parse ISO / UTC string and explicitly format in Asia/Kolkata (IST)
+  const parsed = new Date(s);
+  if (!Number.isNaN(parsed.getTime())) {
+    const parts = new Intl.DateTimeFormat('en-GB', {
+      timeZone: 'Asia/Kolkata',
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+      hour: '2-digit',
+      minute: '2-digit',
+      second: '2-digit',
+      hour12: false,
+    }).formatToParts(parsed);
+    const get = (t: string) => parts.find((p) => p.type === t)?.value || '00';
+    const timeStr = includeSeconds
+      ? `${get('hour')}:${get('minute')}:${get('second')}`
+      : `${get('hour')}:${get('minute')}`;
+    return `${get('year')}-${get('month')}-${get('day')} ${timeStr} IST`;
+  }
+  if (s.length >= 16 && (s[10] === 'T' || s[10] === ' ')) {
+    const timePart = includeSeconds && s.length >= 19 ? s.slice(11, 19) : s.slice(11, 16);
+    return `${s.slice(0, 10)} ${timePart} IST`;
+  }
+  return s;
+}
+
+function formatBarTimestamp(row: ScannerResultRow): string {
+  const raw = String(row.last_ts || row.last_ts_ist || row.last_date || '').trim();
+  if (!raw) return '';
+  return formatIstTimestamp(raw, false);
 }
 
 function formatCellDisplay(value: unknown, col: ScannerColumnSpec): { text: string; toneClass: string } {
@@ -105,6 +140,8 @@ export function ScannerResultsTable({
   loading = false,
   error = '',
   scannedAt,
+  evaluatedBarTs,
+  timeframeLabel,
   asOfDate,
   asOfTime,
   isLive = false,
@@ -118,9 +155,24 @@ export function ScannerResultsTable({
   footerActions,
 }: ScannerResultsTableProps) {
   const [search, setSearch] = useState('');
-  const [matchedOnly, setMatchedOnly] = useState(false);
+  const [matchedOnly, setMatchedOnly] = useState(isLive);
   const [sortKey, setSortKey] = useState<string | null>(null);
   const [sortDir, setSortDir] = useState<'asc' | 'desc' | null>(null);
+
+  // Default to latest-bar matched-only whenever Live WS starts so stale/unmatched rows never clutter live view
+  useEffect(() => {
+    setMatchedOnly(isLive);
+  }, [isLive]);
+
+  const effectiveBarTs = useMemo(() => {
+    if (evaluatedBarTs) return evaluatedBarTs;
+    let latest = '';
+    for (const r of rows) {
+      const ts = String(r.last_ts || r.last_ts_ist || '').trim();
+      if (ts && ts > latest) latest = ts;
+    }
+    return latest;
+  }, [evaluatedBarTs, rows]);
 
   const toggleSort = (key: string, defaultDir: 'asc' | 'desc' = 'desc') => {
     if (sortKey !== key) {
@@ -150,6 +202,7 @@ export function ScannerResultsTable({
     const q = search.trim().toUpperCase();
     const base = rows.filter((r) => {
       if (matchedOnly && r.matched === false) return false;
+      if (isLive && matchedOnly && r.is_latest_bar === false) return false;
       if (q && !r.symbol.toUpperCase().includes(q)) return false;
       return true;
     });
@@ -181,11 +234,11 @@ export function ScannerResultsTable({
       }
       return String(va).localeCompare(String(vb), undefined, { numeric: true, sensitivity: 'base' }) * dirMul;
     });
-  }, [rows, search, matchedOnly, sortKey, sortDir]);
+  }, [rows, search, matchedOnly, isLive, sortKey, sortDir]);
 
   const matchedCount = useMemo(
-    () => rows.filter((r) => r.matched !== false).length,
-    [rows]
+    () => rows.filter((r) => r.matched !== false && (!isLive || r.is_latest_bar !== false)).length,
+    [rows, isLive]
   );
 
   const renderSortIcon = (key: string) => {
@@ -246,18 +299,19 @@ export function ScannerResultsTable({
             </span>
           )}
           {scannedAt && (
-            <span className="font-mono text-[11px] text-slate-500">
+            <span className="font-mono text-[11px] text-slate-400">
               {totalScanned ? `${matchedCount}/${totalScanned} matched · ` : ''}
-              {scannedAt.slice(0, 19).replace('T', ' ')}
+              Updated {formatIstTimestamp(scannedAt, true)}
             </span>
           )}
         </div>
 
         <div className="flex items-center gap-2">
-          {rows.some((r) => r.matched === false) && (
+          {(rows.some((r) => r.matched === false) || isLive) && (
             <button
               type="button"
               onClick={() => setMatchedOnly((v) => !v)}
+              title={matchedOnly ? 'Showing matched stocks on latest completed bar' : 'Showing all evaluated stocks'}
               className={`inline-flex min-h-[32px] items-center gap-1 rounded-lg border px-2.5 text-xs font-medium transition-colors ${
                 matchedOnly
                   ? 'border-sky-500 bg-sky-500/15 text-sky-300'
@@ -265,7 +319,7 @@ export function ScannerResultsTable({
               }`}
             >
               <Filter className="h-3.5 w-3.5" />
-              <span>Matched</span>
+              <span>{matchedOnly ? 'Matched Only' : 'All Scanned'}</span>
             </button>
           )}
 
@@ -294,9 +348,21 @@ export function ScannerResultsTable({
         </div>
       </div>
 
-      {liveStatusText && isLive && (
-        <div className="border-b border-slate-800/80 bg-[#0b1120]/70 px-4 py-1.5 font-mono text-[11px] text-slate-400">
-          {liveStatusText}
+      {(effectiveBarTs || (liveStatusText && isLive)) && (
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800/80 bg-[#0b1120]/80 px-4 py-2 font-mono text-[11px]">
+          <div className="flex flex-wrap items-center gap-2">
+            {effectiveBarTs ? (
+              <span className="font-semibold text-sky-300">
+                Showing Completed Bar: {formatIstTimestamp(effectiveBarTs, false)}
+                {timeframeLabel ? ` (${timeframeLabel})` : ''}
+              </span>
+            ) : (
+              <span className="text-slate-400">Waiting for completed bar warmup...</span>
+            )}
+          </div>
+          {liveStatusText && isLive && (
+            <span className="text-slate-400">{liveStatusText}</span>
+          )}
         </div>
       )}
 

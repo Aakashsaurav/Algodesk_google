@@ -71,6 +71,7 @@ export function DiscoverStrategiesView({
 
   // Full result drill-down mode
   const [fullViewResult, setFullViewResult] = useState<BacktestFullResult | null>(null);
+  const [autoOpenDeployModal, setAutoOpenDeployModal] = useState(false);
 
   // Modals & Delete confirmation
   const [myStrategiesOpen, setMyStrategiesOpen] = useState(false);
@@ -286,10 +287,24 @@ export function DiscoverStrategiesView({
     return (
       <BacktestResultsView
         result={fullViewResult}
-        onBack={() => setFullViewResult(null)}
-        onViewStrategy={() => openStrategyInBuilder(selected, false)}
-        onCopyStrategy={() => openStrategyInBuilder(selected, true)}
-        onDeployed={onDeployed}
+        meta={meta}
+        autoOpenDeploy={autoOpenDeployModal}
+        onBack={() => {
+          setAutoOpenDeployModal(false);
+          setFullViewResult(null);
+        }}
+        onViewStrategy={() => {
+          setAutoOpenDeployModal(false);
+          openStrategyInBuilder(selected, false);
+        }}
+        onCopyStrategy={() => {
+          setAutoOpenDeployModal(false);
+          openStrategyInBuilder(selected, true);
+        }}
+        onDeployed={() => {
+          setAutoOpenDeployModal(false);
+          onDeployed();
+        }}
         onQuickOrder={onQuickOrder}
       />
     );
@@ -660,6 +675,7 @@ export function DiscoverStrategiesView({
                   type="button"
                   onClick={() => {
                     if (activeResult) {
+                      setAutoOpenDeployModal(true);
                       setFullViewResult(activeResult);
                     } else {
                       openStrategyInBuilder(selected, false);
@@ -668,7 +684,7 @@ export function DiscoverStrategiesView({
                   className="inline-flex min-h-[36px] items-center gap-1.5 rounded-lg bg-sky-500 px-4 text-xs font-semibold text-slate-950 hover:bg-sky-400"
                 >
                   <Bell className="h-3.5 w-3.5" />
-                  <span>Notification Based Trading</span>
+                  <span>Deploy / Paper Trade</span>
                 </button>
               </div>
             </>

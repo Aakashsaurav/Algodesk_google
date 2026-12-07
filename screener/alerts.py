@@ -12,35 +12,153 @@ creating any additional broker WebSocket connections.
 from __future__ import annotations
 
 import json
+import logging
 import threading
 import uuid
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional, Set
 
 from baskets.store import basket_store
 from config import IST_TZ, config
 from screener.engine import ScreenerEngine, screener_engine
+
+logger = logging.getLogger(__name__)
 
 
 def _now_ist() -> str:
     return datetime.now(tz=IST_TZ).isoformat(timespec="seconds")
 
 
+def _is_nse_market_hours_ist(now_dt: Optional[datetime] = None) -> bool:
+    dt = now_dt or datetime.now(tz=IST_TZ)
+    if dt.weekday() >= 5:
+        return False
+    mins = dt.hour * 60 + dt.minute
+    return (9 * 60 + 15) <= mins <= (15 * 60 + 35)
+
+
 class ScannerAlertsManager:
-    """Thread-safe JSON persistence & evaluation for Scanner Alert subscriptions."""
+    """Thread-safe JSON persistence, background scheduler & evaluation for Scanner Alerts."""
 
     def __init__(
         self,
         store_file: Optional[Path] = None,
         engine: Optional[ScreenerEngine] = None,
         scan_runner: Optional[Callable[..., Dict[str, Any]]] = None,
+        scheduler_poll_sec: float = 15.0,
     ) -> None:
         self._file = store_file or (config.DATA_DIR / "scanner_alerts.json")
         self._engine = engine or screener_engine
         self._scan_runner = scan_runner
         self._lock = threading.RLock()
+        self._scheduler_poll_sec = max(0.05, float(scheduler_poll_sec))
+        self._provider_fn: Optional[Callable[[], str]] = None
+        self._sched_stop = threading.Event()
+        self._sched_thread: Optional[threading.Thread] = None
+        self._in_flight: Set[str] = set()
         self._ensure_file()
+
+    def set_provider_fn(self, fn: Optional[Callable[[], str]]) -> None:
+        with self._lock:
+            self._provider_fn = fn
+
+    def _resolve_provider(self, explicit: Optional[str] = None) -> str:
+        if explicit and str(explicit).strip():
+            return str(explicit).strip().lower()
+        fn = self._provider_fn
+        if fn is not None:
+            try:
+                val = fn()
+                if val and str(val).strip():
+                    return str(val).strip().lower()
+            except Exception:
+                pass
+        return (config.ACTIVE_DATA_CONNECTION or "yfinance").strip().lower()
+
+    def start_scheduler(self, provider_fn: Optional[Callable[[], str]] = None) -> None:
+        with self._lock:
+            if provider_fn is not None:
+                self._provider_fn = provider_fn
+            if self._sched_thread is not None and self._sched_thread.is_alive():
+                return
+            self._sched_stop = threading.Event()
+            stop_ev = self._sched_stop
+            self._sched_thread = threading.Thread(
+                target=self._scheduler_loop,
+                args=(stop_ev,),
+                name="algodesk-scanner-alerts-scheduler",
+                daemon=True,
+            )
+            self._sched_thread.start()
+
+    def stop_scheduler(self) -> None:
+        with self._lock:
+            self._sched_stop.set()
+            t = self._sched_thread
+            self._sched_thread = None
+        if t is not None and t.is_alive() and t is not threading.current_thread():
+            t.join(timeout=2.0)
+
+    def _maybe_start_scheduler_if_active(self) -> None:
+        with self._lock:
+            data = self._read_locked()
+            has_active = any(s.get("status") == "ACTIVE" for s in data["subscriptions"])
+        if has_active:
+            self.start_scheduler()
+
+    def _is_sub_due(self, sub: Dict[str, Any], now_dt: datetime) -> bool:
+        if sub.get("status") != "ACTIVE":
+            return False
+        freq = max(30, min(3600, int(sub.get("frequency_sec") or 60)))
+        last_raw = sub.get("last_checked_ist")
+        if not last_raw:
+            return True
+        try:
+            last_dt = datetime.fromisoformat(str(last_raw).replace("Z", "+00:00"))
+            last_dt = last_dt.astimezone(IST_TZ) if last_dt.tzinfo else last_dt.replace(tzinfo=IST_TZ)
+        except ValueError:
+            return True
+
+        elapsed = (now_dt - last_dt).total_seconds()
+        if elapsed < freq:
+            return False
+
+        # Outside unit tests (when real market data is queried), avoid polling every 60s overnight/weekends
+        # once a post-close check has already been performed for the session.
+        if self._scan_runner is None and not _is_nse_market_hours_ist(now_dt):
+            if last_dt.date() == now_dt.date() and (last_dt.hour > 15 or (last_dt.hour == 15 and last_dt.minute >= 35)):
+                return False
+            # Allow at most one off-hours refresh every 15 minutes if no post-close check yet
+            if elapsed < 900:
+                return False
+        return True
+
+    def _scheduler_loop(self, stop_ev: threading.Event) -> None:
+        while not stop_ev.is_set():
+            try:
+                now_dt = datetime.now(tz=IST_TZ)
+                with self._lock:
+                    data = self._read_locked()
+                    subs = list(data["subscriptions"])
+                active_subs = [s for s in subs if s.get("status") == "ACTIVE"]
+                if not active_subs:
+                    stop_ev.wait(self._scheduler_poll_sec)
+                    continue
+
+                for sub in active_subs:
+                    if stop_ev.is_set():
+                        break
+                    sub_id = str(sub.get("id") or "")
+                    if not sub_id or not self._is_sub_due(sub, now_dt):
+                        continue
+                    try:
+                        self.control(sub_id, "scan_now", provider=self._resolve_provider())
+                    except Exception as exc:
+                        logger.debug("Background scanner alert '%s' check error: %s", sub_id, exc)
+            except Exception as exc:
+                logger.debug("Scanner alert scheduler loop error: %s", exc)
+            stop_ev.wait(self._scheduler_poll_sec)
 
     def _ensure_file(self) -> None:
         with self._lock:
@@ -83,10 +201,19 @@ class ScannerAlertsManager:
             "events": sliced,
             "history": sliced,
             "active_count": sum(1 for s in subs if s.get("status") == "ACTIVE"),
+            "scheduler_running": bool(self._sched_thread is not None and self._sched_thread.is_alive()),
             "generated_at_ist": _now_ist(),
         }
 
-    def create_or_update(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+    def create_or_update(
+        self,
+        payload: Dict[str, Any],
+        *,
+        run_initial_scan: bool = False,
+        async_initial_scan: bool = False,
+        provider: Optional[str] = None,
+        fetcher: Optional[Callable[..., List[Dict[str, Any]]]] = None,
+    ) -> Dict[str, Any]:
         name = str(payload.get("name") or payload.get("screen_name") or "").strip()
         if not name:
             raise ValueError("Scanner name is required to set alerts.")
@@ -115,6 +242,8 @@ class ScannerAlertsManager:
             "frequency_sec": max(30, min(3600, int(payload.get("frequency_sec") or 60))),
             "status": "ACTIVE",
             "last_checked_ist": None,
+            "evaluated_bar_ts_ist": None,
+            "last_error": None,
             "last_matched_symbols": [],
             "last_matched_count": 0,
             "alerts_triggered": 0,
@@ -132,7 +261,33 @@ class ScannerAlertsManager:
             data["subscriptions"] = [record] + [s for s in data["subscriptions"] if s.get("id") != sub_id]
             self._write_locked(data)
 
-        return {"ok": True, "subscription": record, **self.list_alerts()}
+        eff_provider = self._resolve_provider(provider)
+        if run_initial_scan:
+            self.start_scheduler()
+            if async_initial_scan:
+                def _bg_initial() -> None:
+                    try:
+                        self.control(sub_id, "scan_now", provider=eff_provider, fetcher=fetcher)
+                    except Exception as exc:
+                        logger.debug("Initial background alert scan for '%s' failed: %s", sub_id, exc)
+
+                t = threading.Thread(
+                    target=_bg_initial,
+                    name=f"algodesk-alert-init-{sub_id}",
+                    daemon=True,
+                )
+                t.start()
+                # Wait briefly so cached universes populate immediately before HTTP response returns
+                t.join(timeout=1.5)
+            else:
+                try:
+                    self.control(sub_id, "scan_now", provider=eff_provider, fetcher=fetcher)
+                except Exception as exc:
+                    logger.debug("Initial alert scan for '%s' failed: %s", sub_id, exc)
+
+        listed = self.list_alerts()
+        latest_sub = next((s for s in listed["subscriptions"] if s.get("id") == sub_id), record)
+        return {"ok": True, "subscription": latest_sub, **listed}
 
     def control(
         self,
@@ -159,6 +314,7 @@ class ScannerAlertsManager:
                 sub["status"] = "ACTIVE"
                 sub["updated_at_ist"] = _now_ist()
                 self._write_locked(data)
+                self.start_scheduler()
                 return {"ok": True, "subscription": sub, **self.list_alerts()}
 
             if act == "clear_history":
@@ -171,111 +327,144 @@ class ScannerAlertsManager:
             if act != "scan_now":
                 raise ValueError(f"Unsupported scanner alert action '{action}'.")
 
+            if subscription_id in self._in_flight:
+                return {"ok": True, "skipped": True, "subscription": sub, **self.list_alerts()}
+            self._in_flight.add(subscription_id)
             sub_copy = dict(sub)
 
-        # Perform scan outside the lock so UI/WS remain non-blocking
-        custom_syms = list(sub_copy.get("symbols") or [])
-        eff_universe = str(sub_copy.get("universe") or "NIFTY_50")
-        if sub_copy.get("basket_id"):
-            b = basket_store.get(str(sub_copy["basket_id"]))
-            if b and b.get("symbols"):
-                custom_syms = list(b["symbols"])
-                eff_universe = "CUSTOM"
+        try:
+            # Perform scan outside the lock so UI/WS remain non-blocking
+            custom_syms = list(sub_copy.get("symbols") or [])
+            eff_universe = str(sub_copy.get("universe") or "NIFTY_50")
+            if sub_copy.get("basket_id"):
+                b = basket_store.get(str(sub_copy["basket_id"]))
+                if b and b.get("symbols"):
+                    custom_syms = list(b["symbols"])
+                    eff_universe = "CUSTOM"
 
-        if self._scan_runner is not None:
-            scan_res = self._scan_runner(
-                symbols=custom_syms if custom_syms else None,
-                universe=eff_universe,
-                exchange=str(sub_copy.get("exchange") or "NSE"),
-                timeframe=str(sub_copy.get("timeframe") or "1day"),
-                screen_id=sub_copy.get("screen_id") or None,
-                rule_def=sub_copy.get("rule_def"),
-                params=sub_copy.get("params") or None,
-                provider=provider,
-            )
-        else:
-            scan_res = self._engine.scan(
-                symbols=custom_syms if custom_syms else None,
-                universe=eff_universe,
-                exchange=str(sub_copy.get("exchange") or "NSE"),
-                timeframe=str(sub_copy.get("timeframe") or "1day"),
-                screen_id=sub_copy.get("screen_id") or None,
-                rule_def=sub_copy.get("rule_def"),
-                params=sub_copy.get("params") or None,
-                provider=provider,
-                fetcher=fetcher,
-            )
+            eff_provider = self._resolve_provider(provider)
+            try:
+                if self._scan_runner is not None:
+                    scan_res = self._scan_runner(
+                        symbols=custom_syms if custom_syms else None,
+                        universe=eff_universe,
+                        exchange=str(sub_copy.get("exchange") or "NSE"),
+                        timeframe=str(sub_copy.get("timeframe") or "1day"),
+                        screen_id=sub_copy.get("screen_id") or None,
+                        rule_def=sub_copy.get("rule_def"),
+                        params=sub_copy.get("params") or None,
+                        provider=eff_provider,
+                    )
+                else:
+                    scan_res = self._engine.scan(
+                        symbols=custom_syms if custom_syms else None,
+                        universe=eff_universe,
+                        exchange=str(sub_copy.get("exchange") or "NSE"),
+                        timeframe=str(sub_copy.get("timeframe") or "1day"),
+                        screen_id=sub_copy.get("screen_id") or None,
+                        rule_def=sub_copy.get("rule_def"),
+                        params=sub_copy.get("params") or None,
+                        provider=eff_provider,
+                        fetcher=fetcher,
+                    )
+            except Exception as exc:
+                now_err = _now_ist()
+                with self._lock:
+                    data = self._read_locked()
+                    sub = next((s for s in data["subscriptions"] if s.get("id") == subscription_id), None)
+                    if sub is not None:
+                        sub["last_checked_ist"] = now_err
+                        sub["last_error"] = str(exc)
+                        sub["updated_at_ist"] = now_err
+                        self._write_locked(data)
+                raise
 
-        raw_rows = scan_res.get("results") if scan_res.get("results") is not None else (scan_res.get("rows") or [])
-        matched_rows = [r for r in raw_rows if r.get("matched", True)]
-        matched_by_sym = {str(r.get("symbol", "")).upper(): r for r in matched_rows if r.get("symbol")}
-        now = _now_ist()
-        new_events: List[Dict[str, Any]] = []
+            raw_rows = scan_res.get("results") if scan_res.get("results") is not None else (scan_res.get("rows") or [])
+            matched_rows = [r for r in raw_rows if r.get("matched", True)]
+            matched_by_sym = {str(r.get("symbol", "")).upper(): r for r in matched_rows if r.get("symbol")}
+            evaluated_bar_ts = scan_res.get("evaluated_bar_ts_ist")
+            if not evaluated_bar_ts:
+                for r in raw_rows:
+                    cand_ts = str(r.get("last_ts") or r.get("last_ts_ist") or "").strip()
+                    if cand_ts and (not evaluated_bar_ts or cand_ts > evaluated_bar_ts):
+                        evaluated_bar_ts = cand_ts
 
-        with self._lock:
-            data = self._read_locked()
-            sub = next((s for s in data["subscriptions"] if s.get("id") == subscription_id), None)
-            if sub is None:
-                raise ValueError(f"Scanner alert '{subscription_id}' was deleted.")
+            now = _now_ist()
+            new_events: List[Dict[str, Any]] = []
 
-            prev_syms = set(str(s).upper() for s in (sub.get("last_matched_symbols") or []))
-            cur_syms = set(matched_by_sym.keys())
+            with self._lock:
+                data = self._read_locked()
+                sub = next((s for s in data["subscriptions"] if s.get("id") == subscription_id), None)
+                if sub is None:
+                    raise ValueError(f"Scanner alert '{subscription_id}' was deleted.")
 
-            entered = sorted(cur_syms - prev_syms)
-            exited = sorted(prev_syms - cur_syms)
+                prev_syms = set(str(s).upper() for s in (sub.get("last_matched_symbols") or []))
+                cur_syms = set(matched_by_sym.keys())
 
-            for sym in entered:
-                row = matched_by_sym[sym]
-                new_events.append(
-                    {
-                        "id": f"sae-{uuid.uuid4().hex[:8]}",
-                        "subscription_id": subscription_id,
-                        "scanner_name": sub["name"],
-                        "symbol": sym,
-                        "exchange": str(row.get("exchange") or sub.get("exchange") or "NSE"),
-                        "transition": "ENTERED",
-                        "ltp": float(row.get("ltp") or row.get("close") or 0.0),
-                        "change_pct": float(row.get("change_pct") or 0.0),
-                        "volume": int(row.get("volume") or 0),
-                        "signal": str(row.get("signal") or "MATCH"),
-                        "timeframe": str(sub.get("timeframe") or "1day"),
-                        "ts_ist": now,
-                    }
-                )
-            for sym in exited:
-                new_events.append(
-                    {
-                        "id": f"sae-{uuid.uuid4().hex[:8]}",
-                        "subscription_id": subscription_id,
-                        "scanner_name": sub["name"],
-                        "symbol": sym,
-                        "exchange": str(sub.get("exchange") or "NSE"),
-                        "transition": "EXITED",
-                        "ltp": 0.0,
-                        "change_pct": 0.0,
-                        "volume": 0,
-                        "signal": "EXIT",
-                        "timeframe": str(sub.get("timeframe") or "1day"),
-                        "ts_ist": now,
-                    }
-                )
+                entered = sorted(cur_syms - prev_syms)
+                exited = sorted(prev_syms - cur_syms)
 
-            sub["last_checked_ist"] = now
-            sub["last_matched_symbols"] = sorted(cur_syms)
-            sub["last_matched_count"] = len(cur_syms)
-            sub["alerts_triggered"] = int(sub.get("alerts_triggered") or 0) + len(new_events)
-            sub["updated_at_ist"] = now
+                for sym in entered:
+                    row = matched_by_sym[sym]
+                    row_bar_ts = str(row.get("last_ts") or row.get("last_ts_ist") or evaluated_bar_ts or "")
+                    new_events.append(
+                        {
+                            "id": f"sae-{uuid.uuid4().hex[:8]}",
+                            "subscription_id": subscription_id,
+                            "scanner_name": sub["name"],
+                            "symbol": sym,
+                            "exchange": str(row.get("exchange") or sub.get("exchange") or "NSE"),
+                            "transition": "ENTERED",
+                            "ltp": float(row.get("ltp") or row.get("close") or 0.0),
+                            "change_pct": float(row.get("change_pct") or 0.0),
+                            "volume": int(row.get("volume") or 0),
+                            "signal": str(row.get("signal") or "MATCH"),
+                            "timeframe": str(sub.get("timeframe") or "1day"),
+                            "bar_ts_ist": row_bar_ts or None,
+                            "ts_ist": now,
+                        }
+                    )
+                for sym in exited:
+                    new_events.append(
+                        {
+                            "id": f"sae-{uuid.uuid4().hex[:8]}",
+                            "subscription_id": subscription_id,
+                            "scanner_name": sub["name"],
+                            "symbol": sym,
+                            "exchange": str(sub.get("exchange") or "NSE"),
+                            "transition": "EXITED",
+                            "ltp": 0.0,
+                            "change_pct": 0.0,
+                            "volume": 0,
+                            "signal": "EXIT",
+                            "timeframe": str(sub.get("timeframe") or "1day"),
+                            "bar_ts_ist": evaluated_bar_ts or None,
+                            "ts_ist": now,
+                        }
+                    )
 
-            data["events"] = (new_events + data["events"])[:300]
-            self._write_locked(data)
+                sub["last_checked_ist"] = now
+                sub["evaluated_bar_ts_ist"] = evaluated_bar_ts
+                sub["last_error"] = None
+                sub["last_matched_symbols"] = sorted(cur_syms)
+                sub["last_matched_count"] = len(cur_syms)
+                sub["alerts_triggered"] = int(sub.get("alerts_triggered") or 0) + len(new_events)
+                sub["updated_at_ist"] = now
 
-        return {
-            "ok": True,
-            "new_events_count": len(new_events),
-            "matched_count": len(matched_by_sym),
-            "subscription": sub,
-            **self.list_alerts(),
-        }
+                data["events"] = (new_events + data["events"])[:300]
+                self._write_locked(data)
+
+            return {
+                "ok": True,
+                "new_events_count": len(new_events),
+                "matched_count": len(matched_by_sym),
+                "evaluated_bar_ts_ist": evaluated_bar_ts,
+                "subscription": sub,
+                **self.list_alerts(),
+            }
+        finally:
+            with self._lock:
+                self._in_flight.discard(subscription_id)
 
     def delete(self, subscription_id: str) -> Dict[str, Any]:
         with self._lock:

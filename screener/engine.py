@@ -508,6 +508,9 @@ class ScreenerEngine:
         adjustment_mode: Optional[str] = None,
         fetcher: Optional[Callable[..., List[Dict[str, Any]]]] = None,
     ):
+        today_iso = datetime.now(tz=IST_TZ).date().isoformat()
+        target_tf_pre = normalize_timeframe(timeframe)
+        base_tf_pre = resolve_base_timeframe(target_tf_pre)
         dl_kwargs: Dict[str, Any] = {
             "symbol": symbol,
             "exchange": exchange,
@@ -516,6 +519,7 @@ class ScreenerEngine:
             "to_date": to_date,
             "provider": provider,
             "fetcher": fetcher,
+            "refresh_today_intraday": (fetcher is None and base_tf_pre == "1minute" and to_date == today_iso and not as_of_time),
         }
         if adjustment_mode is not None:
             dl_kwargs["adjustment_mode"] = adjustment_mode
@@ -1211,6 +1215,7 @@ class ScreenerEngine:
             if len(observed_adj_modes) == 1
             else ("mixed" if len(observed_adj_modes) > 1 else (adjustment_mode or "split_adjusted"))
         )
+        latest_bar_ts = max((str(r.get("last_ts") or "") for r in results), default="")
         return {
             "ok": True,
             "screen_id": screen.id,
@@ -1225,6 +1230,7 @@ class ScreenerEngine:
             "as_of_date": to_date,
             "as_of_time": eff_as_of_time,
             "as_of_datetime": f"{to_date} {eff_as_of_time[:5]} IST" if eff_as_of_time else to_date,
+            "evaluated_bar_ts_ist": latest_bar_ts,
             "from_date": from_date,
             "is_historical_as_of": (eff_end_d < today_ist) or bool(eff_as_of_time),
             "provider": eff_provider,

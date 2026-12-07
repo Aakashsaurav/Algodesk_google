@@ -42,11 +42,16 @@ from core.historical import (
     historical_data_manager,
     normalize_timeframe,
     parse_timeframe,
+    resample_ohlcv_rows,
     resolve_base_timeframe,
 )
 from indicators.toolkit import IndicatorToolkit, available_backends
 from screener.base import BaseScreen, ColumnSpec
-from screener.engine import _infer_columns_from_metrics, compute_auto_lookback_days
+from screener.engine import (
+    _infer_columns_from_metrics,
+    compute_auto_lookback_days,
+    filter_completed_intraday_bars,
+)
 from screener.registry import ScreenRegistry, screen_registry
 from screener.universes import UniverseResolver, universe_resolver
 
@@ -120,22 +125,59 @@ def merge_live_tick_into_candles(
 
     if unit == "minute":
         # Intraday forming candle management
+        # Broker/Yahoo live quote feeds report cumulative day volume rather than per-candle volume.
+        # Convert cumulative day volume into incremental bar volume so intraday volume breakouts
+        # compare true single-candle volume against historical N-minute candle volume.
+        is_cumulative = bool(tick.get("volume_is_cumulative")) or (
+            str(tick.get("source") or "").strip().lower() in {"upstox", "zerodha", "yfinance"}
+        )
+
+        def _clean_bar(bar: Dict[str, Any]) -> Dict[str, Any]:
+            return {k: v for k, v in bar.items() if not str(k).startswith("_")}
+
         last_base_ts = str(base_bars[-1].get("ts_ist") or "") if base_bars else ""
         if forming_bar is not None:
             fb_ts = str(forming_bar.get("ts_ist") or "")
             if fb_ts == bucket_ts:
+                if is_cumulative:
+                    start_v = int(forming_bar.get("_day_vol_start", tick_vol))
+                    base_off = int(forming_bar.get("_base_vol_offset", 0))
+                    prev_last = int(forming_bar.get("_day_vol_last", start_v))
+                    delta_v = max(0, tick_vol - start_v) if tick_vol >= start_v else max(0, int(forming_bar.get("volume") or 0) - base_off)
+                    new_bar_vol = base_off + delta_v
+                    extra_vol_meta = {
+                        "_day_vol_start": start_v,
+                        "_day_vol_last": max(prev_last, tick_vol),
+                        "_base_vol_offset": base_off,
+                    }
+                else:
+                    new_bar_vol = max(int(forming_bar.get("volume") or 0), tick_vol)
+                    extra_vol_meta = {}
                 new_fb = {
                     **forming_bar,
                     "high": max(float(forming_bar["high"]), ltp),
                     "low": min(float(forming_bar["low"]), ltp),
                     "close": ltp,
-                    "volume": max(int(forming_bar.get("volume") or 0), tick_vol),
+                    "volume": new_bar_vol,
                     "oi": tick_oi if tick_oi > 0 else int(forming_bar.get("oi") or 0),
+                    **extra_vol_meta,
                 }
-                return base_bars, new_fb, list(base_bars) + [new_fb]
+                return base_bars, new_fb, list(base_bars) + [_clean_bar(new_fb)]
             if bucket_ts > fb_ts:
-                # Previous live intraday candle closed -> commit to base_bars!
-                base_bars = list(base_bars) + [forming_bar]
+                # Previous live intraday candle closed -> commit clean bar to base_bars!
+                prev_day_vol = int(forming_bar.get("_day_vol_last", tick_vol))
+                base_bars = list(base_bars) + [_clean_bar(forming_bar)]
+                if is_cumulative:
+                    start_v = prev_day_vol if tick_vol >= prev_day_vol else tick_vol
+                    new_bar_vol = max(0, tick_vol - start_v)
+                    extra_vol_meta = {
+                        "_day_vol_start": start_v,
+                        "_day_vol_last": tick_vol,
+                        "_base_vol_offset": 0,
+                    }
+                else:
+                    new_bar_vol = tick_vol
+                    extra_vol_meta = {}
                 new_fb = {
                     "ts_ist": bucket_ts,
                     "trade_date": tdate,
@@ -143,27 +185,50 @@ def merge_live_tick_into_candles(
                     "high": ltp,
                     "low": ltp,
                     "close": ltp,
-                    "volume": tick_vol,
+                    "volume": new_bar_vol,
                     "oi": tick_oi,
+                    **extra_vol_meta,
                 }
-                return base_bars, new_fb, list(base_bars) + [new_fb]
+                return base_bars, new_fb, list(base_bars) + [_clean_bar(new_fb)]
             # Older/out-of-order tick: keep current forming bar
-            return base_bars, forming_bar, list(base_bars) + [forming_bar]
+            return base_bars, forming_bar, list(base_bars) + [_clean_bar(forming_bar)]
 
         # No forming bar yet: check if bucket matches the last historical bar
         if base_bars and last_base_ts == bucket_ts:
             prev = base_bars[-1]
             trimmed_base = list(base_bars[:-1])
+            prev_vol = int(prev.get("volume") or 0)
+            if is_cumulative:
+                new_bar_vol = prev_vol
+                extra_vol_meta = {
+                    "_day_vol_start": tick_vol,
+                    "_day_vol_last": tick_vol,
+                    "_base_vol_offset": prev_vol,
+                }
+            else:
+                new_bar_vol = max(prev_vol, tick_vol)
+                extra_vol_meta = {}
             new_fb = {
                 **prev,
                 "high": max(float(prev["high"]), ltp),
                 "low": min(float(prev["low"]), ltp),
                 "close": ltp,
-                "volume": max(int(prev.get("volume") or 0), tick_vol),
+                "volume": new_bar_vol,
                 "oi": tick_oi if tick_oi > 0 else int(prev.get("oi") or 0),
+                **extra_vol_meta,
             }
-            return trimmed_base, new_fb, trimmed_base + [new_fb]
+            return trimmed_base, new_fb, trimmed_base + [_clean_bar(new_fb)]
 
+        if is_cumulative:
+            new_bar_vol = 0
+            extra_vol_meta = {
+                "_day_vol_start": tick_vol,
+                "_day_vol_last": tick_vol,
+                "_base_vol_offset": 0,
+            }
+        else:
+            new_bar_vol = tick_vol
+            extra_vol_meta = {}
         new_fb = {
             "ts_ist": bucket_ts,
             "trade_date": tdate,
@@ -171,10 +236,11 @@ def merge_live_tick_into_candles(
             "high": ltp,
             "low": ltp,
             "close": ltp,
-            "volume": tick_vol,
+            "volume": new_bar_vol,
             "oi": tick_oi,
+            **extra_vol_meta,
         }
-        return base_bars, new_fb, list(base_bars) + [new_fb]
+        return base_bars, new_fb, list(base_bars) + [_clean_bar(new_fb)]
 
     # Daily / N-day forming candle management
     if base_bars:
@@ -360,12 +426,14 @@ class LiveScreenerEngine:
             self._columns = [c.to_dict() for c in inferred]
 
         now_ist = datetime.now(tz=IST_TZ).isoformat(timespec="seconds")
+        bar_ts_ist = str(candles[-1].get("ts_ist") or "")
         row: Dict[str, Any] = {
             "symbol": sym,
             "exchange": self._exchange,
             "bars": len(candles),
-            "last_date": str(candles[-1].get("trade_date") or str(candles[-1].get("ts_ist", ""))[:10]),
-            "last_ts_ist": str(candles[-1].get("ts_ist") or ""),
+            "last_date": str(candles[-1].get("trade_date") or bar_ts_ist[:10]),
+            "last_ts": bar_ts_ist,
+            "last_ts_ist": bar_ts_ist,
             "close": round(last_close, 2),
             "ltp": round(float(live_quote["ltp"]), 2) if (live_quote and live_quote.get("ltp") is not None) else round(last_close, 2),
             "prev_close": round(prev_close, 2),
@@ -403,6 +471,62 @@ class LiveScreenerEngine:
 
         return row
 
+    def _rollover_elapsed_bars(self, now_ist: Optional[str] = None) -> int:
+        """
+        Commit any intraday `forming_bar` whose candle bucket has elapsed on the
+        wall clock (IST) and re-evaluate that symbol on its newly completed bar
+        so stale prior-bar matches clear immediately at candle close even if no
+        tick has arrived in the new bar yet.
+        """
+        _, unit = parse_timeframe(self._timeframe)
+        if unit != "minute":
+            return 0
+        eff_now = now_ist or datetime.now(tz=IST_TZ).isoformat(timespec="seconds")
+        cur_bucket_ts, _ = _ist_bucket_for_tick(eff_now, self._timeframe)
+        rolled = 0
+
+        with self._lock:
+            if not self._running or self._screen is None:
+                return 0
+            symbols_snapshot = list(self._sym_state.keys())
+
+        for sym in symbols_snapshot:
+            with self._lock:
+                st = self._sym_state.get(sym)
+                if not st:
+                    continue
+                fb = st.get("forming_bar")
+                if not fb:
+                    continue
+                fb_ts = str(fb.get("ts_ist") or "")
+                if not fb_ts or fb_ts >= cur_bucket_ts:
+                    continue
+                clean_fb = {k: v for k, v in fb.items() if not str(k).startswith("_")}
+                new_base = list(st["base_bars"]) + [clean_fb]
+                prev_ltp = st.get("last_ltp")
+                prev_matched = st.get("matched")
+                active_feed = self._active_feed
+
+            row = self._evaluate_symbol(
+                sym,
+                new_base,
+                live_quote=None,
+                prev_ltp=prev_ltp,
+                prev_matched=prev_matched,
+                active_feed=active_feed,
+            )
+            with self._lock:
+                if sym in self._sym_state:
+                    self._sym_state[sym]["base_bars"] = new_base
+                    self._sym_state[sym]["forming_bar"] = None
+                    if row is not None:
+                        row["evaluation_mode"] = "closed_bars_only" if self._closed_bars_only else "forming_bar_live"
+                        self._sym_state[sym]["row"] = row
+                        self._sym_state[sym]["matched"] = bool(row["matched"])
+            rolled += 1
+
+        return rolled
+
     def apply_live_quotes(
         self,
         quotes: Dict[str, Dict[str, Any]],
@@ -416,10 +540,11 @@ class LiveScreenerEngine:
         warmed-up symbols, recompute indicators on merged historical+live bars,
         and broadcast a `live_screen:tick` delta update.
         """
-        if not quotes:
+        now_ist = datetime.now(tz=IST_TZ).isoformat(timespec="seconds")
+        rolled_count = self._rollover_elapsed_bars(now_ist=now_ist)
+        if not quotes and rolled_count == 0:
             return {"updated": 0, "rows": []}
 
-        now_ist = datetime.now(tz=IST_TZ).isoformat(timespec="seconds")
         updated_rows: List[Dict[str, Any]] = []
 
         with self._lock:
@@ -435,7 +560,7 @@ class LiveScreenerEngine:
                 self._latency_ms = latency_ms
 
         for sym in symbols_snapshot:
-            q = quotes.get(sym)
+            q = quotes.get(sym) if quotes else None
             if not q or q.get("ltp") is None:
                 continue
             with self._lock:
@@ -508,6 +633,8 @@ class LiveScreenerEngine:
             self._ticks_processed += len(updated_rows)
             self._last_tick_ist = now_ist
             snapshot = self._build_sorted_results_locked()
+            latest_bar_ts = self._latest_completed_bar_ts_locked()
+            matched_rows = [r for r in snapshot if r.get("matched")]
             payload = {
                 "session_id": self._session_id,
                 "phase": self._phase,
@@ -515,20 +642,23 @@ class LiveScreenerEngine:
                 "closed_bars_only": self._closed_bars_only,
                 "tick_seq": self._tick_seq,
                 "ticks_processed": self._ticks_processed,
-                "updated_count": len(updated_rows),
+                "updated_count": len(updated_rows) + rolled_count,
                 "active_feed": self._active_feed,
                 "transport": self._transport,
                 "latency_ms": self._latency_ms,
+                "ts_ist": self._last_tick_ist,
                 "last_tick_ist": self._last_tick_ist,
+                "evaluated_bar_ts_ist": latest_bar_ts,
                 "columns": list(self._columns),
-                "matched_count": sum(1 for r in snapshot if r.get("matched")),
+                "matched_count": len(matched_rows),
                 "evaluated_count": len(snapshot),
                 "results": snapshot,
+                "matched_results": matched_rows,
                 "alerts": list(self._alerts[:20]),
             }
 
         self._broadcast("live_screen:tick", payload)
-        return {"updated": len(updated_rows), "rows": updated_rows}
+        return {"updated": len(updated_rows) + rolled_count, "rows": updated_rows}
 
     # ── Start / Stop Lifecycle ───────────────────────────────────────────
 
@@ -692,18 +822,44 @@ class LiveScreenerEngine:
                     to_date=to_date,
                     provider=self._provider,
                     fetcher=hist_fetcher,
+                    refresh_today_intraday=(hist_fetcher is None and self._base_timeframe == "1minute"),
                 )
-                records = self._hist.get_records(
-                    symbol=dl_meta["symbol"],
-                    exchange=dl_meta["exchange"],
-                    timeframe=dl_meta["timeframe"],
-                    from_date=None,
-                    to_date=to_date,
-                    view="full",
-                )
-                bars = records.get("rows", [])
+                if self._base_timeframe == "1minute":
+                    records = self._hist.get_records(
+                        symbol=dl_meta["symbol"],
+                        exchange=dl_meta["exchange"],
+                        timeframe="1minute",
+                        from_date=None,
+                        to_date=to_date,
+                        view="full",
+                    )
+                    raw_1m = records.get("rows", [])
+                    if self._closed_bars_only:
+                        raw_1m = filter_completed_intraday_bars(
+                            raw_1m,
+                            self._timeframe,
+                            to_date,
+                            None,
+                            exchange=self._exchange,
+                        )
+                    bars = (
+                        resample_ohlcv_rows(raw_1m, self._timeframe)
+                        if self._timeframe != "1minute"
+                        else raw_1m
+                    )
+                else:
+                    records = self._hist.get_records(
+                        symbol=dl_meta["symbol"],
+                        exchange=dl_meta["exchange"],
+                        timeframe=dl_meta["timeframe"],
+                        from_date=None,
+                        to_date=to_date,
+                        view="full",
+                    )
+                    bars = records.get("rows", [])
                 row = self._evaluate_symbol(sym, bars, live_quote=None, prev_ltp=None, prev_matched=None)
                 if row is not None:
+                    row["evaluation_mode"] = "closed_bars_only" if self._closed_bars_only else "forming_bar_live"
                     with self._lock:
                         self._sym_state[sym] = {
                             "base_bars": list(bars),
@@ -729,10 +885,16 @@ class LiveScreenerEngine:
             with self._lock:
                 self._warmup_completed = idx + 1
                 self._warmup_message = f"Warming up indicators: {sym} ({idx + 1}/{self._warmup_total})"
+                warmup_rows = self._build_sorted_results_locked()
+                warmup_latest_bar = self._latest_completed_bar_ts_locked()
+                warmup_now_ist = datetime.now(tz=IST_TZ).isoformat(timespec="seconds")
                 warmup_payload = {
                     "session_id": session_id,
                     "phase": "warming_up",
                     "running": True,
+                    "ts_ist": warmup_now_ist,
+                    "last_tick_ist": self._last_tick_ist or warmup_now_ist,
+                    "evaluated_bar_ts_ist": warmup_latest_bar,
                     "warmup": {
                         "completed": self._warmup_completed,
                         "total": self._warmup_total,
@@ -742,7 +904,10 @@ class LiveScreenerEngine:
                         "error_count": len(self._warmup_errors),
                     },
                     "columns": list(self._columns),
-                    "results": self._build_sorted_results_locked(),
+                    "matched_count": sum(1 for r in warmup_rows if r.get("matched")),
+                    "evaluated_count": len(warmup_rows),
+                    "results": warmup_rows,
+                    "matched_results": [r for r in warmup_rows if r.get("matched")],
                 }
             # Broadcast warmup progress smoothly (every symbol for small lists, every 3 for large universes)
             if self._warmup_total <= 30 or (idx + 1) % 3 == 0 or (idx + 1) == self._warmup_total:
@@ -753,6 +918,7 @@ class LiveScreenerEngine:
 
         with self._lock:
             self._phase = "streaming"
+            self._last_tick_ist = datetime.now(tz=IST_TZ).isoformat(timespec="seconds")
             self._warmup_message = (
                 f"Historical warmup complete ({len(self._sym_state)}/{self._warmup_total} symbols ready). "
                 f"Inspecting live ticks via {self._provider.upper()}."
@@ -761,34 +927,10 @@ class LiveScreenerEngine:
         self._broadcast("live_screen:state", ready_state)
 
         # ── Phase 2: Live WebSocket Tick Inspection Loop ─────────────────
-        # Also listen to incoming main Live Feed WS ticks for zero-latency piggybacking
-        main_feed_q: Optional[queue.Queue] = None
-        if live_fetcher is None:
-            try:
-                main_feed_q = self._feed.register_listener()
-            except Exception:
-                main_feed_q = None
-
+        # Note: Do NOT call `self._feed.register_listener()` here; doing so spins up the
+        # Live Terminal watchlist poller concurrently and doubles outbound quote API calls.
         try:
             while not stop_ev.is_set():
-                # Drain any ticks already pushed on the main Live Feed WS
-                if main_feed_q is not None:
-                    pushed_quotes: Dict[str, Dict[str, Any]] = {}
-                    pushed_feed = ""
-                    while True:
-                        try:
-                            ev = main_feed_q.get_nowait()
-                        except queue.Empty:
-                            break
-                        if isinstance(ev, dict) and isinstance(ev.get("quotes"), list):
-                            pushed_feed = str(ev.get("active_feed") or pushed_feed)
-                            for q in ev["quotes"]:
-                                if isinstance(q, dict) and q.get("symbol") and q.get("ltp") is not None:
-                                    pushed_quotes[str(q["symbol"]).upper()] = q
-                    if pushed_quotes:
-                        self.apply_live_quotes(pushed_quotes, active_feed=pushed_feed)
-
-                # Inspect all warmed-up live screen symbols via active feed chain
                 with self._lock:
                     active_syms = list(self._sym_state.keys())
                 if active_syms:
@@ -809,9 +951,17 @@ class LiveScreenerEngine:
                                     transport=str(res.get("transport") or ""),
                                     latency_ms=res.get("latency_ms"),
                                 )
-                            elif res.get("error"):
-                                with self._lock:
-                                    self._error_message = str(res["error"])
+                            else:
+                                # Still check wall-clock candle rollover even if quotes were throttled/empty
+                                self.apply_live_quotes(
+                                    {},
+                                    active_feed=str(res.get("active_feed") or self._provider),
+                                    transport=str(res.get("transport") or ""),
+                                    latency_ms=res.get("latency_ms"),
+                                )
+                                if res.get("error"):
+                                    with self._lock:
+                                        self._error_message = str(res["error"])
                     except Exception as exc:
                         logger.debug("Live screen tick fetch error: %s", exc)
 
@@ -821,22 +971,45 @@ class LiveScreenerEngine:
                 self._feed.release_live_screen_ws()
             except Exception:
                 pass
-            if main_feed_q is not None:
-                try:
-                    self._feed.unregister_listener(main_feed_q)
-                except Exception:
-                    pass
+
+    def _latest_completed_bar_ts_locked(self) -> Optional[str]:
+        latest: Optional[str] = None
+        for st in self._sym_state.values():
+            row = st.get("row")
+            if not isinstance(row, dict):
+                continue
+            ts = str(row.get("last_ts") or row.get("last_ts_ist") or "").strip()
+            if ts and (latest is None or ts > latest):
+                latest = ts
+        return latest
 
     def _build_sorted_results_locked(self) -> List[Dict[str, Any]]:
-        rows = [st["row"] for st in self._sym_state.values() if st.get("row")]
-        # Stable sort: matched first, then score desc, then alphabetical symbol A->Z
-        # so rows don't constantly jump around on minor 0.01% LTP ticks while scrolling.
-        rows.sort(key=lambda r: (0 if r.get("matched") else 1, -int(r.get("score") or 0), str(r.get("symbol") or "")))
+        latest_ts = self._latest_completed_bar_ts_locked()
+        rows: List[Dict[str, Any]] = []
+        for st in self._sym_state.values():
+            raw = st.get("row")
+            if not raw:
+                continue
+            row = dict(raw)
+            row_ts = str(row.get("last_ts") or row.get("last_ts_ist") or "").strip()
+            row["is_latest_bar"] = (not latest_ts) or (not row_ts) or (row_ts == latest_ts)
+            rows.append(row)
+        # Stable sort: latest-bar matched first, then matched, then score desc, then alphabetical symbol A->Z
+        rows.sort(
+            key=lambda r: (
+                0 if (r.get("matched") and r.get("is_latest_bar", True)) else (1 if r.get("matched") else 2),
+                -int(r.get("score") or 0),
+                str(r.get("symbol") or ""),
+            )
+        )
         return rows
 
     def status(self) -> Dict[str, Any]:
         with self._lock:
             rows = self._build_sorted_results_locked()
+            latest_bar_ts = self._latest_completed_bar_ts_locked()
+            matched_rows = [r for r in rows if r.get("matched")]
+            now_ist = datetime.now(tz=IST_TZ).isoformat(timespec="seconds")
             return {
                 "ok": True,
                 "session_id": self._session_id,
@@ -844,6 +1017,9 @@ class LiveScreenerEngine:
                 "phase": self._phase,
                 "error": self._error_message,
                 "started_at_ist": self._started_at_ist,
+                "ts_ist": self._last_tick_ist or self._started_at_ist or now_ist,
+                "last_tick_ist": self._last_tick_ist or self._started_at_ist,
+                "evaluated_bar_ts_ist": latest_bar_ts,
                 "screen_id": self._screen_id,
                 "screen_name": self._screen_name,
                 "params": dict(self._resolved_params),
@@ -874,13 +1050,14 @@ class LiveScreenerEngine:
                     "tick_seq": self._tick_seq,
                     "ticks_processed": self._ticks_processed,
                     "latency_ms": self._latency_ms,
-                    "last_tick_ist": self._last_tick_ist,
+                    "last_tick_ist": self._last_tick_ist or self._started_at_ist,
                     "symbols_ready": len(self._sym_state),
                     "symbols_live": sum(1 for st in self._sym_state.values() if st.get("has_live_tick")),
                 },
-                "matched_count": sum(1 for r in rows if r.get("matched")),
+                "matched_count": len(matched_rows),
                 "evaluated_count": len(rows),
                 "results": rows,
+                "matched_results": matched_rows,
                 "alerts": list(self._alerts[:20]),
                 "available_backends": available_backends(),
                 "ta_backends": available_backends(),

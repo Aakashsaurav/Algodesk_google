@@ -106,17 +106,26 @@ export function CreateScannerView({
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
   const [scannedAt, setScannedAt] = useState('');
+  const [evaluatedBarTs, setEvaluatedBarTs] = useState('');
   const [totalScanned, setTotalScanned] = useState<number | undefined>(undefined);
   const scanSeqRef = useRef(0);
 
   // Live WS state
   const [liveSessionId, setLiveSessionId] = useState<string | null>(null);
+  const liveSessionIdRef = useRef<string | null>(null);
   const [liveTickCount, setLiveTickCount] = useState(0);
   const [liveStatusText, setLiveStatusText] = useState('');
   const wsRef = useRef<WebSocket | null>(null);
 
-  // My Scanners modal
+  // Modals
   const [myScannersOpen, setMyScannersOpen] = useState(false);
+  const [alertModalOpen, setAlertModalOpen] = useState(false);
+  const [alertTargetKey, setAlertTargetKey] = useState('universe:DEFAULT_WATCHLIST');
+  const [alertCustomSymbols, setAlertCustomSymbols] = useState('');
+  const [alertTimeframe, setAlertTimeframe] = useState('1day');
+  const [alertFreqSec, setAlertFreqSec] = useState(300);
+  const [alertBusy, setAlertBusy] = useState(false);
+  const [alertFeedback, setAlertFeedback] = useState('');
 
   // Load draft preset when navigated from Discover Scanners / Copy / My Scanners
   useEffect(() => {
@@ -166,7 +175,8 @@ export function CreateScannerView({
       }
       wsRef.current = null;
     }
-    if (liveSessionId) {
+    if (liveSessionIdRef.current) {
+      liveSessionIdRef.current = null;
       setLiveSessionId(null);
       setLiveStatusText('');
       await apiFetch('/api/analytics/live-screener/stop', {
@@ -175,7 +185,7 @@ export function CreateScannerView({
         body: JSON.stringify({}),
       }).catch(() => {});
     }
-  }, [liveSessionId]);
+  }, []);
 
   useEffect(() => {
     return () => {
@@ -185,6 +195,15 @@ export function CreateScannerView({
         } catch {
           // ignore
         }
+        wsRef.current = null;
+      }
+      if (liveSessionIdRef.current) {
+        liveSessionIdRef.current = null;
+        void apiFetch('/api/analytics/live-screener/stop', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({}),
+        }).catch(() => {});
       }
     };
   }, []);
@@ -266,6 +285,7 @@ export function CreateScannerView({
           : [];
       setRows(resRows);
       setColumns(Array.isArray(body.columns) ? body.columns : []);
+      setEvaluatedBarTs(String(body.evaluated_bar_ts_ist || ''));
       setScannedAt(body.generated_at_ist || body.as_of_datetime || body.as_of_date || new Date().toISOString());
       setTotalScanned(body.total_scanned ?? body.symbols_scanned ?? body.scanned_count);
       setOptionsNotice(typeof body.options_excluded_notice === 'string' ? body.options_excluded_notice : '');
@@ -286,8 +306,10 @@ export function CreateScannerView({
     }
     await stopLiveWs();
     setError('');
+    setRows([]);
+    setEvaluatedBarTs('');
     setLiveTickCount(0);
-    setLiveStatusText('Starting live WebSocket scanner...');
+    setLiveStatusText('Warming up latest completed bars & connecting to Live WS...');
     try {
       const target = buildScanTarget();
       const res = await apiFetch('/api/analytics/live-screener/start', {
@@ -302,16 +324,23 @@ export function CreateScannerView({
           symbols: target.symbols,
           exchange: 'NSE',
           timeframe,
+          closed_bars_only: true,
           backend: indicatorBackend,
         }),
       });
       const body = await res.json().catch(() => ({}));
       if (!res.ok) throw new Error(body.detail || 'Live WebSocket failed to start.');
       const sid = String(body.session_id || 'active');
+      liveSessionIdRef.current = sid;
       setLiveSessionId(sid);
       const initRows = Array.isArray(body.results) ? body.results : Array.isArray(body.rows) ? body.rows : null;
       if (initRows) setRows(initRows);
       if (Array.isArray(body.columns)) setColumns(body.columns);
+      if (body.evaluated_bar_ts_ist) setEvaluatedBarTs(String(body.evaluated_bar_ts_ist));
+      if (body.last_tick_ist || body.ts_ist || body.started_at_ist) {
+        setScannedAt(String(body.last_tick_ist || body.ts_ist || body.started_at_ist));
+      }
+      if (typeof body.evaluated_count === 'number') setTotalScanned(body.evaluated_count);
 
       const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
       const ws = createAuthenticatedWebSocket(`${proto}//${window.location.host}/ws/live-screener`);
@@ -320,29 +349,60 @@ export function CreateScannerView({
         try {
           const msg = JSON.parse(evt.data);
           const snapRows = Array.isArray(msg.results) ? msg.results : Array.isArray(msg.rows) ? msg.rows : null;
-          if (
+          const msgTsIst = String(
+            msg.last_tick_ist || msg.ts_ist || msg.live?.last_tick_ist || msg.updated_at_ist || msg.started_at_ist || ''
+          );
+          if (msg.evaluated_bar_ts_ist) {
+            setEvaluatedBarTs(String(msg.evaluated_bar_ts_ist));
+          }
+          if (Array.isArray(msg.columns) && msg.columns.length > 0) {
+            setColumns(msg.columns);
+          }
+          if (typeof msg.evaluated_count === 'number') {
+            setTotalScanned(msg.evaluated_count);
+          }
+          if (msg.type === 'live_screen:warmup') {
+            if (snapRows) setRows(snapRows);
+            if (msgTsIst) setScannedAt(msgTsIst);
+            if (msg.warmup?.message) setLiveStatusText(String(msg.warmup.message));
+          } else if (
             (msg.type === 'snapshot' || msg.type === 'update' || msg.type === 'live_screen:state' || msg.type === 'live_screen:snapshot') &&
             snapRows
           ) {
-            if (msg.type === 'update' || msg.type === 'live_screen:state') setLiveTickCount((c) => c + 1);
+            if (typeof msg.live?.tick_seq === 'number') {
+              setLiveTickCount(msg.live.tick_seq);
+            } else if (msg.type === 'update' || msg.type === 'live_screen:state') {
+              setLiveTickCount((c) => c + 1);
+            }
             setRows(snapRows);
-            setScannedAt(msg.ts_ist || msg.updated_at_ist || msg.last_tick_at || new Date().toISOString());
-            setLiveStatusText(`Live WS active · ${msg.feed_mode || msg.source || 'streaming'}`);
-          } else if ((msg.type === 'tick' || msg.type === 'live_screen:tick') && msg.row) {
-            setLiveTickCount((c) => c + 1);
-            const updated = msg.row as ScannerResultRow;
-            setRows((prev) => {
-              const idx = prev.findIndex((r) => r.symbol === updated.symbol);
-              if (updated.matched === false) {
-                return idx >= 0 ? prev.filter((_, i) => i !== idx) : prev;
-              }
-              if (idx >= 0) {
-                const next = [...prev];
-                next[idx] = { ...next[idx], ...updated };
-                return next;
-              }
-              return [updated, ...prev];
-            });
+            if (msgTsIst) setScannedAt(msgTsIst);
+            const feedLabel = msg.live?.active_feed || msg.active_feed || msg.provider || 'feed';
+            const transportLabel = msg.live?.transport || msg.transport || msg.phase || 'streaming';
+            setLiveStatusText(
+              msg.phase === 'warming_up' && msg.warmup?.message
+                ? String(msg.warmup.message)
+                : `Live WS · ${String(feedLabel).toUpperCase()} (${transportLabel})`
+            );
+          } else if (msg.type === 'tick' || msg.type === 'live_screen:tick') {
+            setLiveTickCount((c) => (typeof msg.tick_seq === 'number' ? msg.tick_seq : c + 1));
+            if (msgTsIst) setScannedAt(msgTsIst);
+            const feedLabel = msg.active_feed || 'feed';
+            const transportLabel = msg.transport || 'streaming';
+            setLiveStatusText(`Live WS · ${String(feedLabel).toUpperCase()} (${transportLabel})`);
+            if (snapRows) {
+              setRows(snapRows);
+            } else if (msg.row) {
+              const updated = msg.row as ScannerResultRow;
+              setRows((prev) => {
+                const idx = prev.findIndex((r) => r.symbol === updated.symbol);
+                if (idx >= 0) {
+                  const next = [...prev];
+                  next[idx] = { ...next[idx], ...updated };
+                  return next;
+                }
+                return [updated, ...prev];
+              });
+            }
           }
         } catch {
           // ignore
@@ -406,11 +466,40 @@ export function CreateScannerView({
     }
   };
 
+  const openAlertModal = () => {
+    setAlertTargetKey(scanOnKey);
+    setAlertCustomSymbols(customSymbolsText);
+    setAlertTimeframe(timeframe);
+    setAlertFeedback('');
+    setAlertModalOpen(true);
+  };
+
   const handleSetAlert = async () => {
+    setAlertBusy(true);
+    setAlertFeedback('');
     setError('');
     setNotice('');
     try {
-      const target = buildScanTarget();
+      let universe = 'DEFAULT_WATCHLIST';
+      let basketId: string | null = null;
+      let symbols: string[] = [];
+      if (alertTargetKey === 'custom') {
+        symbols = alertCustomSymbols
+          .split(/[\s,]+/)
+          .map((s) => s.trim().toUpperCase())
+          .filter(Boolean);
+        if (symbols.length === 0) {
+          throw new Error('Enter at least one stock symbol (e.g. RELIANCE, TCS, INFY).');
+        }
+        universe = 'CUSTOM';
+      } else if (alertTargetKey.startsWith('basket:')) {
+        basketId = alertTargetKey.slice(7);
+        universe = 'CUSTOM';
+      } else {
+        universe = alertTargetKey.replace(/^universe:/, '') || 'DEFAULT_WATCHLIST';
+      }
+
+      const effTf = alertTimeframe || timeframe;
       const res = await apiFetch('/api/streak/scanners/alerts', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -419,23 +508,29 @@ export function CreateScannerView({
           description: description.trim() || 'Scanner alert subscription',
           mode,
           screen_id: mode === 'python' ? selectedPythonId : ruleId ? `visual:${ruleId}` : 'visual:inline',
-          rule_def: mode !== 'python' ? buildVisualRuleDef() : null,
+          rule_def: mode !== 'python' ? { ...buildVisualRuleDef(), timeframe: effTf } : null,
           params: mode === 'python' ? pythonParams : {},
-          universe: target.universe,
-          basket_id: target.basket_id || null,
-          symbols: target.symbols || [],
+          universe,
+          basket_id: basketId,
+          symbols,
           exchange: 'NSE',
-          timeframe,
+          timeframe: effTf,
           chart_type: chartType,
-          frequency_sec: 300,
+          frequency_sec: alertFreqSec,
         }),
       });
       const body = await res.json().catch(() => ({}));
       if (!res.ok) throw new Error(body.detail || 'Could not create scanner alert.');
-      setNotice('Scanner alert created! Opening Scanner Alerts...');
-      window.setTimeout(() => onNavigateAlerts(), 600);
+      setAlertFeedback('Scanner alert live! Running initial scan and opening Scanner Alerts...');
+      window.setTimeout(() => {
+        setAlertModalOpen(false);
+        setAlertFeedback('');
+        onNavigateAlerts();
+      }, 600);
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Alert setup failed.');
+      setAlertFeedback(err instanceof Error ? err.message : 'Alert setup failed.');
+    } finally {
+      setAlertBusy(false);
     }
   };
 
@@ -764,7 +859,7 @@ export function CreateScannerView({
           <div className="flex flex-wrap items-center justify-between gap-2 border-t border-slate-800 bg-[#0b1120]/80 px-5 py-3.5">
             <button
               type="button"
-              onClick={() => void handleSetAlert()}
+              onClick={openAlertModal}
               className="inline-flex min-h-[36px] items-center gap-1.5 rounded-lg border border-slate-700 bg-[#111827] px-3 text-xs font-semibold text-slate-200 hover:border-sky-400"
             >
               <Bell className="h-3.5 w-3.5 text-sky-400" />
@@ -831,6 +926,8 @@ export function CreateScannerView({
             loading={loading}
             error={error}
             scannedAt={scannedAt}
+            evaluatedBarTs={evaluatedBarTs}
+            timeframeLabel={TIMEFRAME_OPTIONS.find((t) => t.id === timeframe)?.label || timeframe}
             asOfDate={scanDateMode === 'as_of' ? asOfDate : undefined}
             asOfTime={scanDateMode === 'as_of' && asOfTime ? asOfTime : undefined}
             isLive={Boolean(liveSessionId)}
@@ -919,6 +1016,118 @@ export function CreateScannerView({
                   </div>
                 </div>
               ))}
+            </div>
+          </div>
+        </div>
+      )}
+      {/* Set Alerts Modal */}
+      {alertModalOpen && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/80 p-4 backdrop-blur-sm">
+          <div className="w-full max-w-md rounded-xl border border-slate-700 bg-[#111827] shadow-2xl">
+            <div className="flex items-center justify-between border-b border-slate-800 px-5 py-3.5">
+              <h3 className="text-sm font-semibold text-slate-100">Set Scanner Alerts — {name || 'Untitled Scanner'}</h3>
+              <button
+                type="button"
+                onClick={() => setAlertModalOpen(false)}
+                className="text-slate-400 hover:text-slate-100"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+            <div className="space-y-4 p-5 text-xs">
+              <p className="text-slate-400">
+                Select which stock universe, basket, or custom symbols to monitor and how often to evaluate completed bars.
+              </p>
+
+              <div>
+                <label className="mb-1.5 block font-semibold text-slate-300">Stock Universe / Basket / Custom Stocks</label>
+                <select
+                  value={alertTargetKey}
+                  onChange={(e) => setAlertTargetKey(e.target.value)}
+                  className="min-h-[38px] w-full rounded-lg border border-slate-700 bg-[#0b1120] px-3 text-xs text-slate-100 focus:border-sky-400 focus:outline-none"
+                >
+                  <optgroup label="NSE Universes">
+                    {(meta.universes || []).map((u) => (
+                      <option key={u.id} value={`universe:${u.id}`}>
+                        {u.label} ({u.count})
+                      </option>
+                    ))}
+                  </optgroup>
+                  {(meta.baskets || []).length > 0 && (
+                    <optgroup label="My Baskets">
+                      {meta.baskets.map((b) => (
+                        <option key={b.id} value={`basket:${b.id}`}>
+                          Basket: {b.name} ({b.symbols.length})
+                        </option>
+                      ))}
+                    </optgroup>
+                  )}
+                  <option value="custom">Custom Symbols...</option>
+                </select>
+                {alertTargetKey === 'custom' && (
+                  <input
+                    type="text"
+                    value={alertCustomSymbols}
+                    onChange={(e) => setAlertCustomSymbols(e.target.value)}
+                    placeholder="RELIANCE, TCS, HDFCBANK, INFY"
+                    className="mt-2 min-h-[36px] w-full rounded-lg border border-slate-700 bg-[#0b1120] px-3 font-mono text-xs text-slate-100 focus:border-sky-400 focus:outline-none"
+                  />
+                )}
+              </div>
+
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label className="mb-1.5 block font-semibold text-slate-300">Candle Timeframe</label>
+                  <select
+                    value={alertTimeframe}
+                    onChange={(e) => setAlertTimeframe(e.target.value)}
+                    className="min-h-[38px] w-full rounded-lg border border-slate-700 bg-[#0b1120] px-3 text-xs text-slate-100 focus:border-sky-400 focus:outline-none"
+                  >
+                    {TIMEFRAME_OPTIONS.map((t) => (
+                      <option key={t.id} value={t.id}>
+                        {t.label}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                <div>
+                  <label className="mb-1.5 block font-semibold text-slate-300">Alert Check Frequency</label>
+                  <select
+                    value={alertFreqSec}
+                    onChange={(e) => setAlertFreqSec(Number(e.target.value))}
+                    className="min-h-[38px] w-full rounded-lg border border-slate-700 bg-[#0b1120] px-3 text-xs text-slate-100 focus:border-sky-400 focus:outline-none"
+                  >
+                    <option value={60}>Every 1 Minute</option>
+                    <option value={300}>Every 5 Minutes</option>
+                    <option value={900}>Every 15 Minutes</option>
+                    <option value={3600}>Every 1 Hour</option>
+                  </select>
+                </div>
+              </div>
+
+              {alertFeedback && (
+                <p className={`font-medium ${alertFeedback.includes('live') ? 'text-emerald-400' : 'text-red-400'}`}>
+                  {alertFeedback}
+                </p>
+              )}
+
+              <div className="flex justify-end gap-2">
+                <button
+                  type="button"
+                  onClick={() => setAlertModalOpen(false)}
+                  className="min-h-[36px] rounded-lg border border-slate-700 px-4 text-xs font-semibold text-slate-300"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void handleSetAlert()}
+                  disabled={alertBusy}
+                  className="min-h-[36px] rounded-lg bg-sky-500 px-4 text-xs font-semibold text-slate-950 hover:bg-sky-400 disabled:opacity-50"
+                >
+                  {alertBusy ? 'Starting...' : 'Take Live & Set Alert'}
+                </button>
+              </div>
             </div>
           </div>
         </div>

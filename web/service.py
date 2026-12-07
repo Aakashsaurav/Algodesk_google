@@ -117,6 +117,13 @@ class BrokerHubService:
         self._lock = threading.RLock()
         self._cached_snapshots: Dict[str, BrokerHealthSnapshot] = {}
         self._capture_sessions: Dict[str, _AutoCaptureSession] = {}
+        try:
+            scanner_alerts_manager.set_provider_fn(
+                lambda: str((self._store.load() or {}).get("data_connection") or config.ACTIVE_DATA_CONNECTION or "yfinance").strip().lower()
+            )
+            scanner_alerts_manager._maybe_start_scheduler_if_active()
+        except Exception:
+            pass
 
     @staticmethod
     def _auth_for(broker_id: str):
@@ -1647,6 +1654,33 @@ class BrokerHubService:
     def start_deployment(self, payload: Dict[str, Any]) -> Dict[str, Any]:
         sel = self._store.load()
         eff_provider = (payload.get("provider") or sel.get("data_connection") or "yfinance").strip().lower()
+        eff_exchange = str(payload.get("exchange") or "NSE").strip().upper()
+        eff_tf = str(payload.get("timeframe") or "1day").strip().lower()
+
+        raw_symbols = payload.get("symbols") if isinstance(payload.get("symbols"), list) else []
+        clean_symbols = [str(s).strip().upper() for s in raw_symbols if str(s).strip()]
+        basket_id = str(payload.get("basket_id") or "").strip()
+        universe_id = str(payload.get("universe") or "").strip().upper()
+
+        if basket_id and not clean_symbols:
+            b = basket_store.get(basket_id)
+            if not b or not b.get("symbols"):
+                raise ValueError(f"Basket '{basket_id}' not found or has no symbols.")
+            clean_symbols = [str(s).strip().upper() for s in b["symbols"] if str(s).strip()]
+        elif universe_id and universe_id != "CUSTOM" and not clean_symbols:
+            bundle = universe_resolver.resolve(
+                universe=universe_id,
+                custom_symbols=None,
+                exchange=eff_exchange,
+                timeframe=eff_tf,
+            )
+            clean_symbols = list(bundle.get("symbols") or [])
+            if not clean_symbols:
+                raise ValueError(f"No symbols resolved for universe '{universe_id}'.")
+
+        if clean_symbols:
+            clean_symbols = clean_symbols[:100]
+
         raw_cpt = payload.get("capital_per_trade")
         eff_cpt = None if raw_cpt in (None, "") else float(raw_cpt)
         raw_sq = payload.get("intraday_square_off_time")
@@ -1657,9 +1691,9 @@ class BrokerHubService:
             strategy_id=str(payload.get("strategy_id") or payload.get("strategy") or "ema_crossover"),
             rule_def=payload.get("rule_def") if isinstance(payload.get("rule_def"), dict) else None,
             params=payload.get("params") if isinstance(payload.get("params"), dict) else None,
-            symbols=payload.get("symbols") if isinstance(payload.get("symbols"), list) else None,
-            exchange=str(payload.get("exchange") or "NSE"),
-            timeframe=str(payload.get("timeframe") or "1day"),
+            symbols=clean_symbols if clean_symbols else None,
+            exchange=eff_exchange,
+            timeframe=eff_tf,
             initial_capital=float(payload.get("initial_capital") or 500000.0),
             allocation_mode=str(payload.get("allocation_mode") or "shared_pool"),
             capital_per_trade=eff_cpt,
@@ -1956,7 +1990,15 @@ class BrokerHubService:
         return scanner_alerts_manager.list_alerts(subscription_id=subscription_id)
 
     def save_scanner_alert(self, payload: Dict[str, Any]) -> Dict[str, Any]:
-        return scanner_alerts_manager.create_or_update(payload)
+        sel = self._store.load()
+        eff_provider = (sel.get("data_connection") or "yfinance").strip().lower()
+        run_init = bool(payload.get("run_initial_scan", True))
+        return scanner_alerts_manager.create_or_update(
+            payload,
+            run_initial_scan=run_init,
+            async_initial_scan=True,
+            provider=eff_provider,
+        )
 
     def control_scanner_alert(self, alert_id: str, action: str) -> Dict[str, Any]:
         sel = self._store.load()

@@ -139,11 +139,13 @@ export function DiscoverScannersView({
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
   const [scannedAt, setScannedAt] = useState('');
+  const [evaluatedBarTs, setEvaluatedBarTs] = useState('');
   const [totalScanned, setTotalScanned] = useState<number | undefined>(undefined);
   const scanSeqRef = useRef(0);
 
   // Live WS state
   const [liveSessionId, setLiveSessionId] = useState<string | null>(null);
+  const liveSessionIdRef = useRef<string | null>(null);
   const [liveTickCount, setLiveTickCount] = useState(0);
   const [liveStatusText, setLiveStatusText] = useState('');
   const wsRef = useRef<WebSocket | null>(null);
@@ -152,6 +154,9 @@ export function DiscoverScannersView({
   const [conditionsModalOpen, setConditionsModalOpen] = useState(false);
   const [myScannersOpen, setMyScannersOpen] = useState(false);
   const [alertModalOpen, setAlertModalOpen] = useState(false);
+  const [alertTargetKey, setAlertTargetKey] = useState<string>('universe:DEFAULT_WATCHLIST');
+  const [alertCustomSymbols, setAlertCustomSymbols] = useState<string>('');
+  const [alertTimeframe, setAlertTimeframe] = useState<string>('1day');
   const [alertFreqSec, setAlertFreqSec] = useState(300);
   const [alertBusy, setAlertBusy] = useState(false);
   const [alertFeedback, setAlertFeedback] = useState('');
@@ -223,7 +228,8 @@ export function DiscoverScannersView({
       }
       wsRef.current = null;
     }
-    if (liveSessionId) {
+    if (liveSessionIdRef.current) {
+      liveSessionIdRef.current = null;
       setLiveSessionId(null);
       setLiveStatusText('');
       await apiFetch('/api/analytics/live-screener/stop', {
@@ -232,7 +238,7 @@ export function DiscoverScannersView({
         body: JSON.stringify({}),
       }).catch(() => {});
     }
-  }, [liveSessionId]);
+  }, []);
 
   useEffect(() => {
     return () => {
@@ -242,6 +248,15 @@ export function DiscoverScannersView({
         } catch {
           // ignore
         }
+        wsRef.current = null;
+      }
+      if (liveSessionIdRef.current) {
+        liveSessionIdRef.current = null;
+        void apiFetch('/api/analytics/live-screener/stop', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({}),
+        }).catch(() => {});
       }
     };
   }, []);
@@ -300,6 +315,7 @@ export function DiscoverScannersView({
             : [];
         setRows(resRows);
         setColumns(Array.isArray(body.columns) ? body.columns : []);
+        setEvaluatedBarTs(String(body.evaluated_bar_ts_ist || ''));
         setScannedAt(body.generated_at_ist || body.as_of_datetime || body.as_of_date || new Date().toISOString());
         setTotalScanned(body.total_scanned ?? body.symbols_scanned ?? body.scanned_count);
       } catch (err) {
@@ -346,8 +362,10 @@ export function DiscoverScannersView({
     }
     await stopLiveWs();
     setError('');
+    setRows([]);
+    setEvaluatedBarTs('');
     setLiveTickCount(0);
-    setLiveStatusText('Connecting to WebSocket market feed...');
+    setLiveStatusText('Warming up latest completed bars & connecting to Live WS...');
     try {
       const target = parseScanTarget();
       const effTf = tfOverride || selected.timeframe || '1day';
@@ -362,16 +380,23 @@ export function DiscoverScannersView({
           basket_id: target.basket_id,
           exchange: 'NSE',
           timeframe: effTf,
+          closed_bars_only: true,
           backend: 'auto',
         }),
       });
       const body = await res.json().catch(() => ({}));
       if (!res.ok) throw new Error(body.detail || 'Could not start live WebSocket stream.');
       const sid = String(body.session_id || 'active');
+      liveSessionIdRef.current = sid;
       setLiveSessionId(sid);
       const initRows = Array.isArray(body.results) ? body.results : Array.isArray(body.rows) ? body.rows : null;
       if (initRows) setRows(initRows);
       if (Array.isArray(body.columns)) setColumns(body.columns);
+      if (body.evaluated_bar_ts_ist) setEvaluatedBarTs(String(body.evaluated_bar_ts_ist));
+      if (body.last_tick_ist || body.ts_ist || body.started_at_ist) {
+        setScannedAt(String(body.last_tick_ist || body.ts_ist || body.started_at_ist));
+      }
+      if (typeof body.evaluated_count === 'number') setTotalScanned(body.evaluated_count);
 
       const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
       const ws = createAuthenticatedWebSocket(`${proto}//${window.location.host}/ws/live-screener`);
@@ -380,29 +405,60 @@ export function DiscoverScannersView({
         try {
           const msg = JSON.parse(evt.data);
           const snapRows = Array.isArray(msg.results) ? msg.results : Array.isArray(msg.rows) ? msg.rows : null;
-          if (
+          const msgTsIst = String(
+            msg.last_tick_ist || msg.ts_ist || msg.live?.last_tick_ist || msg.updated_at_ist || msg.started_at_ist || ''
+          );
+          if (msg.evaluated_bar_ts_ist) {
+            setEvaluatedBarTs(String(msg.evaluated_bar_ts_ist));
+          }
+          if (Array.isArray(msg.columns) && msg.columns.length > 0) {
+            setColumns(msg.columns);
+          }
+          if (typeof msg.evaluated_count === 'number') {
+            setTotalScanned(msg.evaluated_count);
+          }
+          if (msg.type === 'live_screen:warmup') {
+            if (snapRows) setRows(snapRows);
+            if (msgTsIst) setScannedAt(msgTsIst);
+            if (msg.warmup?.message) setLiveStatusText(String(msg.warmup.message));
+          } else if (
             (msg.type === 'snapshot' || msg.type === 'update' || msg.type === 'live_screen:state' || msg.type === 'live_screen:snapshot') &&
             snapRows
           ) {
-            if (msg.type === 'update' || msg.type === 'live_screen:state') setLiveTickCount((c) => c + 1);
+            if (typeof msg.live?.tick_seq === 'number') {
+              setLiveTickCount(msg.live.tick_seq);
+            } else if (msg.type === 'update' || msg.type === 'live_screen:state') {
+              setLiveTickCount((c) => c + 1);
+            }
             setRows(snapRows);
-            setScannedAt(msg.ts_ist || msg.updated_at_ist || msg.last_tick_at || new Date().toISOString());
-            setLiveStatusText(`Live WS connected · ${msg.feed_mode || msg.source || 'streaming'}`);
-          } else if ((msg.type === 'tick' || msg.type === 'live_screen:tick') && msg.row) {
-            setLiveTickCount((c) => c + 1);
-            const updated = msg.row as ScannerResultRow;
-            setRows((prev) => {
-              const idx = prev.findIndex((r) => r.symbol === updated.symbol);
-              if (updated.matched === false) {
-                return idx >= 0 ? prev.filter((_, i) => i !== idx) : prev;
-              }
-              if (idx >= 0) {
-                const next = [...prev];
-                next[idx] = { ...next[idx], ...updated };
-                return next;
-              }
-              return [updated, ...prev];
-            });
+            if (msgTsIst) setScannedAt(msgTsIst);
+            const feedLabel = msg.live?.active_feed || msg.active_feed || msg.provider || 'feed';
+            const transportLabel = msg.live?.transport || msg.transport || msg.phase || 'streaming';
+            setLiveStatusText(
+              msg.phase === 'warming_up' && msg.warmup?.message
+                ? String(msg.warmup.message)
+                : `Live WS · ${String(feedLabel).toUpperCase()} (${transportLabel})`
+            );
+          } else if (msg.type === 'tick' || msg.type === 'live_screen:tick') {
+            setLiveTickCount((c) => (typeof msg.tick_seq === 'number' ? msg.tick_seq : c + 1));
+            if (msgTsIst) setScannedAt(msgTsIst);
+            const feedLabel = msg.active_feed || 'feed';
+            const transportLabel = msg.transport || 'streaming';
+            setLiveStatusText(`Live WS · ${String(feedLabel).toUpperCase()} (${transportLabel})`);
+            if (snapRows) {
+              setRows(snapRows);
+            } else if (msg.row) {
+              const updated = msg.row as ScannerResultRow;
+              setRows((prev) => {
+                const idx = prev.findIndex((r) => r.symbol === updated.symbol);
+                if (idx >= 0) {
+                  const next = [...prev];
+                  next[idx] = { ...next[idx], ...updated };
+                  return next;
+                }
+                return [updated, ...prev];
+              });
+            }
           } else if (msg.type === 'status' && msg.message) {
             setLiveStatusText(String(msg.message));
           }
@@ -432,12 +488,40 @@ export function DiscoverScannersView({
     });
   };
 
+  const openAlertModal = () => {
+    if (!selected) return;
+    setAlertTargetKey(scanOnKey);
+    setAlertCustomSymbols('');
+    setAlertTimeframe(tfOverride || selected.timeframe || '1day');
+    setAlertFeedback('');
+    setAlertModalOpen(true);
+  };
+
   const handleSaveAlert = async () => {
     if (!selected) return;
     setAlertBusy(true);
     setAlertFeedback('');
     try {
-      const target = parseScanTarget();
+      let universe = 'DEFAULT_WATCHLIST';
+      let basketId: string | null = null;
+      let symbols: string[] = [];
+      if (alertTargetKey === 'custom') {
+        symbols = alertCustomSymbols
+          .split(/[\s,]+/)
+          .map((s) => s.trim().toUpperCase())
+          .filter(Boolean);
+        if (symbols.length === 0) {
+          throw new Error('Enter at least one stock symbol (e.g. RELIANCE, TCS, INFY).');
+        }
+        universe = 'CUSTOM';
+      } else if (alertTargetKey.startsWith('basket:')) {
+        basketId = alertTargetKey.slice(7);
+        universe = 'CUSTOM';
+      } else {
+        universe = alertTargetKey.replace(/^universe:/, '') || 'DEFAULT_WATCHLIST';
+      }
+
+      const effTf = alertTimeframe || tfOverride || selected.timeframe || '1day';
       const res = await apiFetch('/api/streak/scanners/alerts', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -446,18 +530,20 @@ export function DiscoverScannersView({
           description: selected.description,
           mode: selected.engine,
           screen_id: selected.engine === 'python' ? selected.id : `visual:${selected.id}`,
-          rule_def: selected.engine !== 'python' ? selected.rule : null,
-          universe: target.universe,
-          basket_id: target.basket_id || null,
+          rule_def: selected.engine !== 'python' && selected.rule ? { ...selected.rule, timeframe: effTf } : null,
+          params: selected.engine === 'python' ? pyParams : {},
+          universe,
+          basket_id: basketId,
+          symbols,
           exchange: 'NSE',
-          timeframe: selected.timeframe || '1day',
+          timeframe: effTf,
           chart_type: selected.rule?.chart_type || 'candlestick',
           frequency_sec: alertFreqSec,
         }),
       });
       const body = await res.json().catch(() => ({}));
       if (!res.ok) throw new Error(body.detail || 'Failed to subscribe to alerts.');
-      setAlertFeedback('Alert created & initial scan completed.');
+      setAlertFeedback('Alert live! Running initial scan and opening Scanner Alerts...');
       window.setTimeout(() => {
         setAlertModalOpen(false);
         setAlertFeedback('');
@@ -817,6 +903,8 @@ export function DiscoverScannersView({
             loading={loading}
             error={error}
             scannedAt={scannedAt}
+            evaluatedBarTs={evaluatedBarTs}
+            timeframeLabel={selected?.pySpec?.supports_multi_timeframe ? 'Multi-TF' : formatTfLabel(tfOverride)}
             asOfDate={scanDateMode === 'as_of' ? asOfDate : undefined}
             asOfTime={scanDateMode === 'as_of' && asOfTime ? asOfTime : undefined}
             isLive={Boolean(liveSessionId)}
@@ -838,7 +926,7 @@ export function DiscoverScannersView({
                   </button>
                   <button
                     type="button"
-                    onClick={() => setAlertModalOpen(true)}
+                    onClick={openAlertModal}
                     className="inline-flex min-h-[36px] items-center gap-1.5 rounded-lg bg-sky-500 px-4 text-xs font-semibold text-slate-950 hover:bg-sky-400"
                   >
                     <Bell className="h-3.5 w-3.5" />
@@ -918,22 +1006,80 @@ export function DiscoverScannersView({
             </div>
             <div className="space-y-4 p-5 text-xs">
               <p className="text-slate-400">
-                AlgoDesk will monitor <strong className="text-slate-200">{scanOnKey.replace(/^(universe|basket):/, '')}</strong> and record ENTERED / EXITED symbol transitions on the Scanner Alerts desk.
+                Choose the stock universe (or custom symbols), candle timeframe, and check cadence. AlgoDesk runs an immediate scan and continues monitoring on the Scanner Alerts desk.
               </p>
+
               <div>
-                <label className="mb-1.5 block font-semibold text-slate-300">Alert Check Frequency</label>
+                <label className="mb-1.5 block font-semibold text-slate-300">Stock Universe / Basket / Custom Stocks</label>
                 <select
-                  value={alertFreqSec}
-                  onChange={(e) => setAlertFreqSec(Number(e.target.value))}
-                  className="min-h-[38px] w-full rounded-lg border border-slate-700 bg-[#0b1120] px-3 text-xs text-slate-100"
+                  value={alertTargetKey}
+                  onChange={(e) => setAlertTargetKey(e.target.value)}
+                  className="min-h-[38px] w-full rounded-lg border border-slate-700 bg-[#0b1120] px-3 text-xs text-slate-100 focus:border-sky-400 focus:outline-none"
                 >
-                  <option value={60}>Every 1 Minute</option>
-                  <option value={300}>Every 5 Minutes</option>
-                  <option value={900}>Every 15 Minutes</option>
-                  <option value={3600}>Every 1 Hour</option>
+                  <optgroup label="NSE Universes">
+                    {(meta.universes || []).map((u) => (
+                      <option key={u.id} value={`universe:${u.id}`}>
+                        {u.label} ({u.count})
+                      </option>
+                    ))}
+                  </optgroup>
+                  {(meta.baskets || []).length > 0 && (
+                    <optgroup label="My Baskets">
+                      {meta.baskets.map((b) => (
+                        <option key={b.id} value={`basket:${b.id}`}>
+                          Basket: {b.name} ({b.symbols.length})
+                        </option>
+                      ))}
+                    </optgroup>
+                  )}
+                  <option value="custom">Custom Symbols...</option>
                 </select>
+                {alertTargetKey === 'custom' && (
+                  <input
+                    type="text"
+                    value={alertCustomSymbols}
+                    onChange={(e) => setAlertCustomSymbols(e.target.value)}
+                    placeholder="RELIANCE, TCS, HDFCBANK, INFY"
+                    className="mt-2 min-h-[36px] w-full rounded-lg border border-slate-700 bg-[#0b1120] px-3 font-mono text-xs text-slate-100 focus:border-sky-400 focus:outline-none"
+                  />
+                )}
               </div>
-              {alertFeedback && <p className="font-medium text-emerald-400">{alertFeedback}</p>}
+
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label className="mb-1.5 block font-semibold text-slate-300">Candle Timeframe</label>
+                  <select
+                    value={alertTimeframe}
+                    onChange={(e) => setAlertTimeframe(e.target.value)}
+                    className="min-h-[38px] w-full rounded-lg border border-slate-700 bg-[#0b1120] px-3 text-xs text-slate-100 focus:border-sky-400 focus:outline-none"
+                  >
+                    {RUNTIME_TF_OPTIONS.map((opt) => (
+                      <option key={opt.value} value={opt.value}>
+                        {opt.label}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                <div>
+                  <label className="mb-1.5 block font-semibold text-slate-300">Alert Check Frequency</label>
+                  <select
+                    value={alertFreqSec}
+                    onChange={(e) => setAlertFreqSec(Number(e.target.value))}
+                    className="min-h-[38px] w-full rounded-lg border border-slate-700 bg-[#0b1120] px-3 text-xs text-slate-100 focus:border-sky-400 focus:outline-none"
+                  >
+                    <option value={60}>Every 1 Minute</option>
+                    <option value={300}>Every 5 Minutes</option>
+                    <option value={900}>Every 15 Minutes</option>
+                    <option value={3600}>Every 1 Hour</option>
+                  </select>
+                </div>
+              </div>
+
+              {alertFeedback && (
+                <p className={`font-medium ${alertFeedback.includes('live') ? 'text-emerald-400' : 'text-red-400'}`}>
+                  {alertFeedback}
+                </p>
+              )}
               <div className="flex justify-end gap-2">
                 <button
                   type="button"
@@ -948,7 +1094,7 @@ export function DiscoverScannersView({
                   disabled={alertBusy}
                   className="min-h-[36px] rounded-lg bg-sky-500 px-4 text-xs font-semibold text-slate-950 hover:bg-sky-400 disabled:opacity-50"
                 >
-                  {alertBusy ? 'Creating...' : 'Take Live & Set Alert'}
+                  {alertBusy ? 'Starting...' : 'Take Live & Set Alert'}
                 </button>
               </div>
             </div>
