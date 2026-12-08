@@ -1378,8 +1378,12 @@ def run_server(
     except ImportError:
         logger.info("FastAPI/Uvicorn not installed; running lightweight Python stdlib server.")
 
-    hub_service.start_background_services()
     server = _AlgoDeskHTTPServer((host, port), _StdlibBrokerHandler)
+    threading.Thread(
+        target=hub_service.start_background_services,
+        name="algodesk-bg-startup",
+        daemon=True,
+    ).start()
     prev_sigterm = None
     if threading.current_thread() is threading.main_thread():
         def _handle_sigterm(_signum: int, _frame: Any) -> None:

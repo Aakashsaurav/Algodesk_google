@@ -340,9 +340,6 @@ async function proxyToPython(req: Request, res: Response): Promise<void> {
 }
 
 async function bootstrap(): Promise<void> {
-  // Spawn Python hub immediately in the background without blocking port 3000 bind.
-  void startPythonHub();
-
   const app = express();
   app.use(express.json({ limit: '1mb' }));
 
@@ -467,9 +464,12 @@ export class ErrorOverlay extends HTMLElement {}
     process.exit(1);
   });
 
-  // Bind HTTP port immediately so platform health checks pass without waiting on Vite cold boot.
+  // Bind HTTP port immediately so platform health checks pass without waiting on Vite/Python cold boot.
   server.listen(PORT, HOST, () => {
     console.log(`AlgoDesk server listening on http://${HOST}:${PORT}`);
+    setTimeout(() => {
+      void startPythonHub();
+    }, 150).unref();
   });
 
   // Tunnel /ws/* WebSocket upgrades directly to the Python broker hub (FastAPI or stdlib WS)
