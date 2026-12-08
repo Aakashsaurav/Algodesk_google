@@ -775,6 +775,56 @@ padding:8px;
             finally:
                 alerts.stop_scheduler()
 
+    def test_live_ws_quiet_stock_not_falsely_flagged_stale(self) -> None:
+        from deploy.manager import _evaluate_quote_freshness
+
+        now_dt = datetime(2026, 12, 8, 13, 38, 0, tzinfo=IST_TZ)
+        quiet_ltt = (now_dt - timedelta(seconds=45)).isoformat(timespec="seconds")
+        quote_ws = {
+            "symbol": "360ONE",
+            "ltp": 1120.5,
+            "source": "upstox",
+            "transport": "broker_websocket",
+            "execution_grade": True,
+            "source_timestamp_ist": quiet_ltt,
+            "ts_ist": quiet_ltt,
+        }
+        # On a healthy live Broker WS (frames arriving 0.3s ago), a quiet stock with ltt=45s ago is fresh
+        ok_ws = _evaluate_quote_freshness(
+            quote_ws,
+            timeframe="1minute",
+            exec_mode="paper",
+            max_quote_age_sec=30.0,
+            now_ist=now_dt,
+            ws_feed_age_sec=0.3,
+        )
+        self.assertTrue(ok_ws["fresh"])
+        self.assertEqual(ok_ws["status"], "fresh_ws_quiet")
+
+        # If the WS feed itself has gone silent (>30s), it MUST still fail closed as stale!
+        stale_ws = _evaluate_quote_freshness(
+            quote_ws,
+            timeframe="1minute",
+            exec_mode="live_auto",
+            max_quote_age_sec=30.0,
+            now_ist=now_dt,
+            ws_feed_age_sec=45.0,
+        )
+        self.assertFalse(stale_ws["fresh"])
+        self.assertEqual(stale_ws["status"], "stale")
+
+        # Without a live WS heartbeat (REST fallback), 45s > 30s MUST still fail closed as stale!
+        stale_rest = _evaluate_quote_freshness(
+            {**quote_ws, "transport": "rest"},
+            timeframe="1minute",
+            exec_mode="paper",
+            max_quote_age_sec=30.0,
+            now_ist=now_dt,
+            ws_feed_age_sec=None,
+        )
+        self.assertFalse(stale_rest["fresh"])
+        self.assertEqual(stale_rest["status"], "stale")
+
 
 if __name__ == "__main__":
     unittest.main()

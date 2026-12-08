@@ -164,6 +164,7 @@ def _evaluate_quote_freshness(
     exec_mode: str = "paper",
     max_quote_age_sec: Optional[float] = None,
     now_ist: Optional[datetime] = None,
+    ws_feed_age_sec: Optional[float] = None,
 ) -> Dict[str, Any]:
     """
     Fail-closed market-data freshness & execution-grade gate (C-03 / Finding 4).
@@ -171,12 +172,17 @@ def _evaluate_quote_freshness(
       for `live_auto` entries.
     - Never treats missing/unparseable timestamps (`age is None`) as fresh for live entries.
     - Enforces timeframe-aware maximum permissible feed latency.
+    - On an actively streaming Broker WebSocket (`transport == 'broker_websocket'` with
+      `ws_feed_age_sec <= limit_sec`), a quieter NSE stock whose last exchange trade (`ltt`)
+      was >30s ago is still at the exact live market price (not a stale/lagging feed), as
+      long as the quote timestamp is from the active session (<= 900s).
     """
     tf_key = normalize_timeframe(timeframe or "5minute")
     default_limit = _TIMEFRAME_MAX_LATENCY_SEC.get(tf_key, 30.0)
     limit_sec = float(max_quote_age_sec) if max_quote_age_sec is not None else default_limit
     src = str(quote.get("source") or "").strip().lower()
     quality = str(quote.get("feed_quality") or "").strip().lower()
+    transport = str(quote.get("transport") or "").strip().lower()
     exec_grade = quote.get("execution_grade")
     if exec_grade is None:
         exec_grade = src not in {"yfinance", "yahoo"} and quality not in {"delayed_daily", "unsupported"}
@@ -217,6 +223,22 @@ def _evaluate_quote_freshness(
         }
 
     if age > limit_sec:
+        # On a live, actively streaming Broker WebSocket, mid/small-cap stocks can go 30-120s
+        # between individual exchange trades while the WS feed itself is receiving frames <1s ago.
+        ws_live_healthy = (
+            transport == "broker_websocket"
+            and ws_feed_age_sec is not None
+            and float(ws_feed_age_sec) <= max(limit_sec, 30.0)
+            and age <= 900.0
+        )
+        if ws_live_healthy:
+            return {
+                "fresh": True,
+                "status": "fresh_ws_quiet",
+                "age_sec": round(float(ws_feed_age_sec), 2),
+                "max_age_sec": limit_sec,
+                "reason": "",
+            }
         return {
             "fresh": False,
             "status": "stale",
@@ -1031,6 +1053,7 @@ class DeploymentManager:
             if cur_status != "RUNNING":
                 break
             try:
+                ws_feed_age_sec: Optional[float] = None
                 if live_fetcher is not None:
                     quotes = live_fetcher(syms) or {}
                 else:
@@ -1041,8 +1064,12 @@ class DeploymentManager:
                         ws_scope="deploy",
                     )
                     quotes = res.get("quotes") or {} if res.get("ok") else {}
+                    if res.get("ok") and res.get("transport") == "broker_websocket" and res.get("ws_connected"):
+                        raw_ws_age = res.get("ws_last_tick_age_sec")
+                        if raw_ws_age is not None:
+                            ws_feed_age_sec = float(raw_ws_age)
                 if quotes:
-                    self.process_ticks(did, quotes)
+                    self.process_ticks(did, quotes, ws_feed_age_sec=ws_feed_age_sec)
                 else:
                     self._check_intraday_squareoff(did)
             except Exception as exc:
@@ -1222,6 +1249,7 @@ class DeploymentManager:
         quotes: Dict[str, Dict[str, Any]],
         *,
         now_ist: Optional[datetime] = None,
+        ws_feed_age_sec: Optional[float] = None,
     ) -> Dict[str, Any]:
         """Evaluate live quotes for a deployment (default: completed_bar close parity with backtest)."""
         actions_taken: List[Dict[str, Any]] = []
@@ -1271,6 +1299,7 @@ class DeploymentManager:
                 exec_mode=exec_mode,
                 max_quote_age_sec=max_quote_age_sec,
                 now_ist=ref_now,
+                ws_feed_age_sec=ws_feed_age_sec,
             )
             quote_age = freshness["age_sec"]
             is_stale_quote = not bool(freshness["fresh"])
@@ -1383,9 +1412,19 @@ class DeploymentManager:
                     if sym_u not in stale_set:
                         stale_set.add(sym_u)
                         stale_alert_msg = freshness_reason or f"Quote for {sym_u} is stale ({int(quote_age or 0)}s); blocking new entries."
-                        logger.warning("Deployment %s: %s", deployment_id, stale_alert_msg)
-                        rt["last_note"] = stale_alert_msg
-                        dirty = True
+                        now_ts = ref_now.timestamp()
+                        last_stale_log_ts = float(rt.get("_last_stale_log_ts") or 0.0)
+                        if (now_ts - last_stale_log_ts) >= 60.0:
+                            rt["_last_stale_log_ts"] = now_ts
+                            logger.warning(
+                                "Deployment %s (%s; %d stale symbol(s)): %s",
+                                deployment_id,
+                                sym_u,
+                                len(stale_set),
+                                stale_alert_msg,
+                            )
+                            rt["last_note"] = f"{sym_u}: {stale_alert_msg}"
+                            dirty = True
                 elif sym_u in stale_set:
                     stale_set.discard(sym_u)
 

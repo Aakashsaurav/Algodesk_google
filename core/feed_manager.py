@@ -1729,6 +1729,8 @@ class HotStandbyFeedManager:
                             "ok": True,
                             "active_feed": fid,
                             "transport": "broker_websocket",
+                            "ws_connected": True,
+                            "ws_last_tick_age_sec": float(last_age) if last_age is not None else 0.0,
                             "latency_ms": ws_lat if ws_lat is not None else 0.0,
                             "total_batch_ms": ws_lat if ws_lat is not None else 0.0,
                             "batch_count": 0,
