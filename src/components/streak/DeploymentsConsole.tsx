@@ -5,6 +5,7 @@ import {
   BookOpen,
   CheckCircle2,
   Compass,
+  Download,
   ListChecks,
   LogOut,
   Pause,
@@ -34,6 +35,41 @@ const fmtIstTime = (iso?: string | null) => {
   const s = String(iso);
   if (s.length >= 19 && s.includes('T')) return `${s.slice(5, 10)} ${s.slice(11, 19)}`;
   return s.slice(0, 19);
+};
+
+const escapeCsvCell = (val: unknown): string => {
+  if (val === null || val === undefined) return '';
+  let s = String(val);
+  // Prevent CSV formula injection in spreadsheet apps for non-numeric strings
+  if (typeof val === 'string' && /^[=+\-@\t\r]/.test(s) && !/^-?\d+(\.\d+)?$/.test(s)) {
+    s = `'${s}`;
+  }
+  if (/[",\r\n]/.test(s)) {
+    return `"${s.replace(/"/g, '""')}"`;
+  }
+  return s;
+};
+
+const triggerCsvDownload = (filename: string, headers: string[], rows: unknown[][]) => {
+  const lines = [
+    headers.map(escapeCsvCell).join(','),
+    ...rows.map((r) => r.map(escapeCsvCell).join(',')),
+  ];
+  const blob = new Blob([`\uFEFF${lines.join('\r\n')}`], { type: 'text/csv;charset=utf-8;' });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  URL.revokeObjectURL(url);
+};
+
+const csvFileStamp = (): string => {
+  const now = new Date();
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())}_${pad(now.getHours())}${pad(now.getMinutes())}${pad(now.getSeconds())}`;
 };
 
 export function DeploymentsConsole({ onGoToStrategies, onGoToRisk }: Props) {
@@ -348,6 +384,129 @@ export function DeploymentsConsole({ onGoToStrategies, onGoToRisk }: Props) {
     });
   }, [allTrades, modeFilter]);
 
+  const handleDownloadOrderBookCsv = useCallback(
+    async (ordersToExport: OmsOrderRecord[], scope: 'all' | 'paper' | 'live' | 'live_alert' | 'live_auto') => {
+      let rowsSource = ordersToExport;
+      // If UI list hit the default 200-row snapshot cap, fetch full OMS order history before exporting
+      if (omsOrders.length >= 200) {
+        try {
+          const res = await apiFetch('/api/streak/oms/orders?limit=10000');
+          if (res.ok) {
+            const body = await res.json();
+            const fullList = Array.isArray(body.orders) ? (body.orders as OmsOrderRecord[]) : [];
+            if (fullList.length > 0) {
+              const depIds = new Set(filtered.map((d) => d.id));
+              rowsSource =
+                scope === 'all'
+                  ? fullList
+                  : fullList.filter((o) => {
+                      const m = (o.exec_mode || o.mode || depNameById.get(o.deployment_id)?.exec_mode || '').toLowerCase();
+                      if (scope === 'paper') return m === 'paper' || depIds.has(o.deployment_id);
+                      if (scope === 'live') return m !== 'paper';
+                      if (scope === 'live_alert') return m === 'live_alert' || depIds.has(o.deployment_id);
+                      if (scope === 'live_auto') return m === 'live_auto' || depIds.has(o.deployment_id);
+                      return true;
+                    });
+            }
+          }
+        } catch {
+          // Fall back cleanly to already-loaded orders
+        }
+      }
+      if (rowsSource.length === 0) return;
+
+      const headers = [
+        'Time (IST)',
+        'Created At (IST)',
+        'Strategy',
+        'Deployment ID',
+        'Mode',
+        'Broker',
+        'Client Order ID',
+        'Broker Order ID',
+        'Symbol',
+        'Exchange',
+        'Side',
+        'Product',
+        'Order Type',
+        'Filled Qty',
+        'Total Qty',
+        'Fill Price',
+        'Limit Price',
+        'Status',
+        'Reason',
+      ];
+      const rows = rowsSource.map((o) => {
+        const totalQty = Number(o.quantity ?? o.qty ?? 0);
+        const filledQty = Number(o.filled_quantity ?? o.filled_qty ?? 0);
+        const avgPx = Number(o.average_fill_price ?? o.avg_price ?? o.limit_price ?? 0);
+        const modeLabel = o.exec_mode || o.mode || depNameById.get(o.deployment_id)?.exec_mode || 'paper';
+        const stratLabel = o.deployment_name || depNameById.get(o.deployment_id)?.name || o.deployment_id || '';
+        return [
+          o.updated_at_ist || o.created_at_ist || '',
+          o.created_at_ist || '',
+          stratLabel,
+          o.deployment_id || '',
+          modeLabel,
+          o.broker_id || '',
+          o.client_order_id || '',
+          o.broker_order_id || '',
+          o.symbol || '',
+          o.exchange || '',
+          o.side || '',
+          o.product || '',
+          o.order_type || '',
+          filledQty,
+          totalQty,
+          avgPx > 0 ? Number(avgPx.toFixed(2)) : '',
+          o.limit_price != null ? Number(Number(o.limit_price).toFixed(2)) : '',
+          (o.status || '').toUpperCase(),
+          o.rejection_reason || o.reason || '',
+        ];
+      });
+      triggerCsvDownload(`order_book_${scope}_${csvFileStamp()}.csv`, headers, rows);
+    },
+    [omsOrders.length, filtered, depNameById]
+  );
+
+  const handleDownloadTradeListCsv = useCallback(
+    (tradesToExport: DeploymentTradeRow[], scope: string) => {
+      if (tradesToExport.length === 0) return;
+      const headers = [
+        'Closed At (IST)',
+        'Strategy',
+        'Deployment ID',
+        'Mode',
+        'Symbol',
+        'Leg',
+        'Qty',
+        'Entry Price',
+        'Exit Price',
+        'Gross PnL',
+        'Charges',
+        'Net PnL',
+        'Exit Reason',
+      ];
+      const rows = tradesToExport.map((t) => [
+        t.executed_at_ist || '',
+        t.deployment_name || t.deployment_id || '',
+        t.deployment_id || '',
+        t.exec_mode || 'paper',
+        t.symbol || '',
+        t.side || '',
+        t.qty ?? 0,
+        Number(t.entry_price || 0).toFixed(2),
+        Number(t.exit_price || 0).toFixed(2),
+        Number(t.gross_pnl || 0).toFixed(2),
+        Number(t.charges || 0).toFixed(2),
+        Number(t.net_pnl || 0).toFixed(2),
+        t.reason || '',
+      ]);
+      triggerCsvDownload(`trade_list_${scope}_${csvFileStamp()}.csv`, headers, rows);
+    },
+    []
+  );
+
   const nbtCount = deployments.filter((d) => d.exec_mode === 'live_alert').length;
   const paperCount = deployments.filter((d) => d.exec_mode === 'paper').length;
   const autoCount = deployments.filter((d) => d.exec_mode === 'live_auto').length;
@@ -563,19 +722,30 @@ export function DeploymentsConsole({ onGoToStrategies, onGoToRisk }: Props) {
             <p className="text-xs text-slate-400">
               Complete order book across Paper Trading, Quick Orders, and Live Deployments (both entry &amp; exit legs).
             </p>
-            <div className="flex items-center gap-1 rounded-lg border border-slate-800 bg-[#0b1120] p-1 text-[11px]">
-              {(['all', 'paper', 'live'] as const).map((m) => (
-                <button
-                  key={m}
-                  type="button"
-                  onClick={() => setModeFilter(m)}
-                  className={`rounded px-2.5 py-1 font-semibold capitalize ${
-                    modeFilter === m ? 'bg-sky-500/20 text-sky-300' : 'text-slate-400 hover:text-slate-200'
-                  }`}
-                >
-                  {m}
-                </button>
-              ))}
+            <div className="flex flex-wrap items-center gap-2">
+              <div className="flex items-center gap-1 rounded-lg border border-slate-800 bg-[#0b1120] p-1 text-[11px]">
+                {(['all', 'paper', 'live'] as const).map((m) => (
+                  <button
+                    key={m}
+                    type="button"
+                    onClick={() => setModeFilter(m)}
+                    className={`rounded px-2.5 py-1 font-semibold capitalize ${
+                      modeFilter === m ? 'bg-sky-500/20 text-sky-300' : 'text-slate-400 hover:text-slate-200'
+                    }`}
+                  >
+                    {m}
+                  </button>
+                ))}
+              </div>
+              <button
+                type="button"
+                disabled={filteredOmsTabOrders.length === 0}
+                onClick={() => void handleDownloadOrderBookCsv(filteredOmsTabOrders, modeFilter)}
+                className="inline-flex min-h-[32px] items-center gap-1.5 rounded-lg border border-slate-700 bg-[#111827] px-3 text-xs font-semibold text-slate-200 hover:border-sky-400 hover:text-sky-300 disabled:cursor-not-allowed disabled:opacity-40"
+              >
+                <Download className="h-3.5 w-3.5" />
+                <span>Download CSV</span>
+              </button>
             </div>
           </div>
           {filteredOmsTabOrders.some((o) => {
@@ -722,19 +892,30 @@ export function DeploymentsConsole({ onGoToStrategies, onGoToRisk }: Props) {
             <p className="text-xs text-slate-400">
               Completed round-trip trades with entry/exit fill prices, 2026 Indian brokerage/STT/GST charges, and net P&amp;L.
             </p>
-            <div className="flex items-center gap-1 rounded-lg border border-slate-800 bg-[#0b1120] p-1 text-[11px]">
-              {(['all', 'paper', 'live'] as const).map((m) => (
-                <button
-                  key={m}
-                  type="button"
-                  onClick={() => setModeFilter(m)}
-                  className={`rounded px-2.5 py-1 font-semibold capitalize ${
-                    modeFilter === m ? 'bg-sky-500/20 text-sky-300' : 'text-slate-400 hover:text-slate-200'
-                  }`}
-                >
-                  {m}
-                </button>
-              ))}
+            <div className="flex flex-wrap items-center gap-2">
+              <div className="flex items-center gap-1 rounded-lg border border-slate-800 bg-[#0b1120] p-1 text-[11px]">
+                {(['all', 'paper', 'live'] as const).map((m) => (
+                  <button
+                    key={m}
+                    type="button"
+                    onClick={() => setModeFilter(m)}
+                    className={`rounded px-2.5 py-1 font-semibold capitalize ${
+                      modeFilter === m ? 'bg-sky-500/20 text-sky-300' : 'text-slate-400 hover:text-slate-200'
+                    }`}
+                  >
+                    {m}
+                  </button>
+                ))}
+              </div>
+              <button
+                type="button"
+                disabled={filteredTradesTabRows.length === 0}
+                onClick={() => handleDownloadTradeListCsv(filteredTradesTabRows, modeFilter)}
+                className="inline-flex min-h-[32px] items-center gap-1.5 rounded-lg border border-slate-700 bg-[#111827] px-3 text-xs font-semibold text-slate-200 hover:border-sky-400 hover:text-sky-300 disabled:cursor-not-allowed disabled:opacity-40"
+              >
+                <Download className="h-3.5 w-3.5" />
+                <span>Download CSV</span>
+              </button>
             </div>
           </div>
           <div className="overflow-x-auto rounded-xl border border-slate-800 bg-[#111827] p-4">
@@ -1160,25 +1341,53 @@ export function DeploymentsConsole({ onGoToStrategies, onGoToRisk }: Props) {
                 {bookScopeLabel} — Order Book &amp; Trade List
               </h2>
             </div>
-            <div className="flex flex-wrap items-center gap-1 rounded-lg border border-slate-800 bg-[#111827] p-1 text-xs">
-              {(
-                [
-                  ['orders', `Order Book (${scopedOrders.length})`],
-                  ['positions', `Open Positions (${scopedPositions.length})`],
-                  ['trades', `Closed Trades (${scopedTrades.length})`],
-                ] as const
-              ).map(([subId, subLabel]) => (
+            <div className="flex flex-wrap items-center gap-2">
+              <div className="flex flex-wrap items-center gap-1 rounded-lg border border-slate-800 bg-[#111827] p-1 text-xs">
+                {(
+                  [
+                    ['orders', `Order Book (${scopedOrders.length})`],
+                    ['positions', `Open Positions (${scopedPositions.length})`],
+                    ['trades', `Closed Trades (${scopedTrades.length})`],
+                  ] as const
+                ).map(([subId, subLabel]) => (
+                  <button
+                    key={subId}
+                    type="button"
+                    onClick={() => setBookSubTab(subId)}
+                    className={`rounded-md px-3 py-1 font-semibold transition-colors ${
+                      bookSubTab === subId ? 'bg-sky-500/20 text-sky-300' : 'text-slate-400 hover:text-slate-200'
+                    }`}
+                  >
+                    {subLabel}
+                  </button>
+                ))}
+              </div>
+              {bookSubTab === 'trades' ? (
                 <button
-                  key={subId}
                   type="button"
-                  onClick={() => setBookSubTab(subId)}
-                  className={`rounded-md px-3 py-1 font-semibold transition-colors ${
-                    bookSubTab === subId ? 'bg-sky-500/20 text-sky-300' : 'text-slate-400 hover:text-slate-200'
-                  }`}
+                  disabled={scopedTrades.length === 0}
+                  onClick={() => handleDownloadTradeListCsv(scopedTrades, tab)}
+                  className="inline-flex min-h-[32px] items-center gap-1.5 rounded-lg border border-slate-700 bg-[#111827] px-3 text-xs font-semibold text-slate-200 hover:border-sky-400 hover:text-sky-300 disabled:cursor-not-allowed disabled:opacity-40"
                 >
-                  {subLabel}
+                  <Download className="h-3.5 w-3.5" />
+                  <span>Download CSV</span>
                 </button>
-              ))}
+              ) : (
+                <button
+                  type="button"
+                  disabled={scopedOrders.length === 0}
+                  onClick={() =>
+                    void handleDownloadOrderBookCsv(
+                      scopedOrders,
+                      tab === 'paper' || tab === 'live_alert' || tab === 'live_auto' ? tab : 'all'
+                    )
+                  }
+                  className="inline-flex min-h-[32px] items-center gap-1.5 rounded-lg border border-slate-700 bg-[#111827] px-3 text-xs font-semibold text-slate-200 hover:border-sky-400 hover:text-sky-300 disabled:cursor-not-allowed disabled:opacity-40"
+                >
+                  <Download className="h-3.5 w-3.5" />
+                  <span>Download Order Book CSV</span>
+                </button>
+              )}
             </div>
           </div>
 
