@@ -390,7 +390,7 @@ export function BacktestResultsView({
       .map((s) => s.trim().toUpperCase())
       .filter(Boolean);
     if (!parsed.length) return;
-    setDeploySymbolsList((prev) => Array.from(new Set([...prev, ...parsed])).slice(0, 100));
+    setDeploySymbolsList((prev) => Array.from(new Set([...prev, ...parsed])));
     setDeployCustomInput('');
   };
 
@@ -414,7 +414,7 @@ export function BacktestResultsView({
           .split(/[\s,]+/)
           .map((s) => s.trim().toUpperCase())
           .filter(Boolean);
-        const merged = Array.from(new Set([...deploySymbolsList, ...extra])).slice(0, 100);
+        const merged = Array.from(new Set([...deploySymbolsList, ...extra]));
         if (merged.length === 0) {
           throw new Error('Select at least one stock symbol or choose an NSE Universe.');
         }
@@ -1218,7 +1218,7 @@ export function BacktestResultsView({
               <div className="space-y-2.5 rounded-lg border border-slate-800 bg-[#0b1120]/70 p-3">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <label className="font-semibold text-slate-200">Target Stocks / Universe</label>
-                  <span className="font-mono text-[10px] text-slate-500">Up to 100 symbols monitored</span>
+                  <span className="font-mono text-[10px] text-slate-500">All universe symbols subscribed</span>
                 </div>
                 <div className="grid grid-cols-2 gap-1 rounded-md border border-slate-800 bg-[#111827] p-0.5 sm:grid-cols-4">
                   {(
@@ -1252,7 +1252,7 @@ export function BacktestResultsView({
                   >
                     {(meta?.universes || [{ id: 'NIFTY_50', label: 'NIFTY 50', count: 50 }]).map((u) => (
                       <option key={u.id} value={u.id}>
-                        {u.label} ({u.count > 100 ? `first 100 of ${u.count}` : u.count})
+                        {u.label} ({u.count})
                       </option>
                     ))}
                   </select>

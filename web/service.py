@@ -1138,8 +1138,6 @@ class BrokerHubService:
             clean_syms = ["RELIANCE", "TCS", "INFY", "HDFCBANK", "ICICIBANK"]
             uni_label = "Default Watchlist"
 
-        # Cap to keep statistical validation responsive
-        clean_syms = clean_syms[:25]
         if not clean_syms:
             raise ValueError("At least one symbol is required for S&R statistical validation.")
 
@@ -1754,9 +1752,6 @@ class BrokerHubService:
             clean_symbols = list(bundle.get("symbols") or [])
             if not clean_symbols:
                 raise ValueError(f"No symbols resolved for universe '{universe_id}'.")
-
-        if clean_symbols:
-            clean_symbols = clean_symbols[:100]
 
         raw_cpt = payload.get("capital_per_trade")
         eff_cpt = None if raw_cpt in (None, "") else float(raw_cpt)

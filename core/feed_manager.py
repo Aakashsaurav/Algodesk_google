@@ -1234,6 +1234,18 @@ class HotStandbyFeedManager:
         """Release Deployed Strategy symbols from the Broker WebSocket."""
         self._broker_ws.release_scope("deploy")
 
+    def ensure_alerts_ws(self, broker_id: str, subs: List[Dict[str, str]]) -> bool:
+        """Subscribe all active Scanner Alert universe symbols onto the shared Broker WebSocket."""
+        bid = (broker_id or "").strip().lower()
+        if not self._can_use_broker_ws(bid) or not subs:
+            return False
+        self._broker_ws.set_scope_subscriptions(bid, "scanner_alerts", subs)
+        return True
+
+    def release_alerts_ws(self) -> None:
+        """Release Scanner Alert symbols from the Broker WebSocket."""
+        self._broker_ws.release_scope("scanner_alerts")
+
     def ensure_nifty500_ws(self, broker_id: str, subs: List[Dict[str, str]]) -> bool:
         """Subscribe the persistent Nifty 500 intraday universe onto the Broker WebSocket."""
         bid = (broker_id or "").strip().lower()

@@ -293,14 +293,15 @@ async function proxyToPython(req: Request, res: Response): Promise<void> {
       req.originalUrl.startsWith('/api/streak/backtest') ||
       req.originalUrl.startsWith('/api/streak/technicals') ||
       req.originalUrl.startsWith('/api/analytics/screener') ||
-      req.originalUrl.startsWith('/api/analytics/backtest');
+      req.originalUrl.startsWith('/api/analytics/backtest') ||
+      req.originalUrl.startsWith('/api/streak/deployments/start');
     const upstream = await fetch(targetUrl, {
       method,
       headers,
       body,
       signal: req.originalUrl.startsWith('/api/live/stream')
         ? undefined
-        : AbortSignal.timeout(isLongRoute ? 60000 : 15000),
+        : AbortSignal.timeout(isLongRoute ? 300000 : 15000),
     });
 
     const retryAfter = upstream.headers.get('retry-after');

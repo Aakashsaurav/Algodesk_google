@@ -767,7 +767,6 @@ class PortfolioBacktestEngine:
             timeframe=tf,
             as_of_date=eff_as_of,
         )
-        resolved_syms = resolved_syms[:50]
         if not resolved_syms:
             raise ValueError("At least one symbol is required to run a backtest.")
 

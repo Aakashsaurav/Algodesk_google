@@ -753,7 +753,7 @@ class DeploymentManager:
             "strategy_id": strategy_id,
             "rule_def": rule_def,
             "params": dict(params or {}),
-            "symbols": clean_syms[:100],
+            "symbols": clean_syms,
             "exchange": clean_exch,
             "timeframe": tf,
             "allocation_mode": allocation_mode or "shared_pool",

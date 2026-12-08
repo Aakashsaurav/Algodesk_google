@@ -76,6 +76,67 @@ class ScannerAlertsManager:
                 pass
         return (config.ACTIVE_DATA_CONNECTION or "yfinance").strip().lower()
 
+    def _refresh_alerts_ws_scope(self, provider: Optional[str] = None) -> None:
+        """Keep the shared Broker WebSocket subscribed to ALL symbols of all ACTIVE scanner alerts."""
+        if self._scan_runner is not None:
+            return
+        eff_provider = self._resolve_provider(provider)
+        if eff_provider not in {"upstox", "zerodha"}:
+            return
+
+        def _sync() -> None:
+            try:
+                with self._lock:
+                    data = self._read_locked()
+                    active_subs = [s for s in data["subscriptions"] if s.get("status") == "ACTIVE"]
+
+                from core.feed_manager import feed_manager
+
+                if not active_subs:
+                    feed_manager.release_alerts_ws()
+                    return
+
+                from screener.universes import universe_resolver
+
+                ws_subs: List[Dict[str, str]] = []
+                seen: Set[str] = set()
+                for sub in active_subs:
+                    exch = str(sub.get("exchange") or "NSE").strip().upper()
+                    tf = str(sub.get("timeframe") or "1day").strip().lower()
+                    syms: List[str] = list(sub.get("symbols") or [])
+                    if not syms and sub.get("basket_id"):
+                        b = basket_store.get(str(sub["basket_id"]))
+                        if b and b.get("symbols"):
+                            syms = list(b["symbols"])
+                    if not syms:
+                        uid = str(sub.get("universe") or "NIFTY_50").strip().upper()
+                        if uid and uid != "CUSTOM":
+                            bundle = universe_resolver.resolve(
+                                universe=uid,
+                                custom_symbols=None,
+                                exchange=exch,
+                                timeframe=tf,
+                            )
+                            syms = list(bundle.get("symbols") or [])
+                    for raw in syms:
+                        sym = str(raw or "").strip().upper()
+                        if not sym:
+                            continue
+                        key = f"{exch}:{sym}"
+                        if key in seen:
+                            continue
+                        seen.add(key)
+                        ws_subs.append({"symbol": sym, "exchange": exch, "instrument_type": "EQUITY"})
+
+                if ws_subs:
+                    feed_manager.ensure_alerts_ws(eff_provider, ws_subs)
+                else:
+                    feed_manager.release_alerts_ws()
+            except Exception as exc:
+                logger.debug("ScannerAlertsManager WS scope refresh skipped: %s", exc)
+
+        threading.Thread(target=_sync, name="algodesk-alerts-ws-sync", daemon=True).start()
+
     def start_scheduler(self, provider_fn: Optional[Callable[[], str]] = None) -> None:
         with self._lock:
             if provider_fn is not None:
@@ -91,6 +152,7 @@ class ScannerAlertsManager:
                 daemon=True,
             )
             self._sched_thread.start()
+        self._refresh_alerts_ws_scope()
 
     def stop_scheduler(self) -> None:
         with self._lock:
@@ -262,6 +324,7 @@ class ScannerAlertsManager:
             self._write_locked(data)
 
         eff_provider = self._resolve_provider(provider)
+        self._refresh_alerts_ws_scope(eff_provider)
         if run_initial_scan:
             self.start_scheduler()
             if async_initial_scan:
@@ -308,6 +371,7 @@ class ScannerAlertsManager:
                 sub["status"] = "PAUSED"
                 sub["updated_at_ist"] = _now_ist()
                 self._write_locked(data)
+                self._refresh_alerts_ws_scope(provider)
                 return {"ok": True, "subscription": sub, **self.list_alerts()}
 
             if act == "resume":
@@ -315,6 +379,7 @@ class ScannerAlertsManager:
                 sub["updated_at_ist"] = _now_ist()
                 self._write_locked(data)
                 self.start_scheduler()
+                self._refresh_alerts_ws_scope(provider)
                 return {"ok": True, "subscription": sub, **self.list_alerts()}
 
             if act == "clear_history":
@@ -474,6 +539,7 @@ class ScannerAlertsManager:
             data["events"] = [e for e in data["events"] if e.get("subscription_id") != subscription_id]
             removed = before - len(data["subscriptions"])
             self._write_locked(data)
+        self._refresh_alerts_ws_scope()
         return {"ok": True, "removed": removed, "id": subscription_id, **self.list_alerts()}
 
 

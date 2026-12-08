@@ -682,6 +682,99 @@ padding:8px;
             syms, _ = syncer.read_universe_csv("NIFTY_500")
             self.assertEqual(syms, ["RELIANCE", "TCS", "INFY", "HDFCBANK", "M&M", "360ONE"])
 
+    def test_uncapped_symbols_for_deploy_backtest_and_alerts(self) -> None:
+        from backtest.portfolio import PortfolioBacktestEngine
+        from core.audit import AuditTrail
+        from deploy.manager import DeploymentManager
+        from execution.oms import OrderManagementSystem
+
+        many_syms = [f"SYM{i:03d}" for i in range(1, 151)]  # 150 symbols (> legacy 50 and 100 caps)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp)
+            # 1) DeploymentManager preserves all 150 symbols
+            audit = AuditTrail(p / "audit.db")
+            oms = OrderManagementSystem(db_path=p / "oms.db", audit=audit)
+            dm = DeploymentManager(db_path=p / "deployments.db", audit=audit, oms=oms)
+            dep = dm.deploy(
+                name="Uncapped Deploy Test",
+                exec_mode="paper",
+                strategy_id="ema_crossover",
+                symbols=many_syms,
+                exchange="NSE",
+                timeframe="5minute",
+                initial_capital=500000.0,
+                start_worker=False,
+            )
+            dep_id = dep["deployment"]["id"]
+            try:
+                self.assertEqual(len(dep["deployment"]["symbols"]), 150)
+            finally:
+                dm.control(dep_id, "stop")
+                oms.close_connections()
+
+            # 2) PortfolioBacktestEngine preserves all 150 symbols (no [:50] truncation)
+            from backtest.engine import BacktestEngine
+
+            hist = HistoricalDataManager(db_path=p / "hist.db")
+            pbt = PortfolioBacktestEngine(
+                hist_manager=hist,
+                single_engine=BacktestEngine(hist_manager=hist),
+                runs_file=p / "runs.json",
+            )
+            seen_syms: list[str] = []
+
+            def fake_fetcher(sym, exch, tf, f_d, t_d, **kw):
+                seen_syms.append(sym)
+                return []
+
+            try:
+                pbt.run(
+                    strategy="ema_crossover",
+                    symbols=many_syms,
+                    exchange="NSE",
+                    timeframe="1day",
+                    from_date="2026-01-01",
+                    to_date="2026-02-01",
+                    provider="yfinance",
+                    fetcher=fake_fetcher,
+                )
+            except ValueError:
+                # Expected because fake rows are empty, after iterating all 150 symbols
+                pass
+            self.assertEqual(len(seen_syms), 150)
+
+            # 3) ScannerAlertsManager preserves all 150 symbols
+            scanned_counts: list[int] = []
+
+            def fake_scan(**kw):
+                syms = kw.get("symbols") or []
+                scanned_counts.append(len(syms))
+                return {"ok": True, "results": [], "matched_count": 0}
+
+            alerts = ScannerAlertsManager(
+                store_file=p / "alerts.json",
+                scan_runner=fake_scan,
+            )
+            try:
+                res = alerts.create_or_update(
+                    {
+                        "name": "Uncapped Alert Test",
+                        "mode": "python",
+                        "screen_id": "all_metrics",
+                        "symbols": many_syms,
+                        "timeframe": "5minute",
+                    },
+                    provider="yfinance",
+                    run_initial_scan=True,
+                    async_initial_scan=False,
+                )
+                self.assertTrue(res["ok"])
+                self.assertEqual(len(res["subscription"]["symbols"]), 150)
+                self.assertEqual(scanned_counts, [150])
+            finally:
+                alerts.stop_scheduler()
+
 
 if __name__ == "__main__":
     unittest.main()
