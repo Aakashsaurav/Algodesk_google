@@ -44,7 +44,11 @@ export default defineConfig(() => {
       hmr: !disableHmr,
       ws: disableHmr ? (false as const) : undefined,
       // Disable file watching when DISABLE_HMR is true to save CPU during agent edits.
-      watch: disableHmr ? null : {},
+      watch: disableHmr
+        ? null
+        : {
+            ignored: ['**/data/**', '**/__pycache__/**', '**/.venv/**', '**/tests/**'],
+          },
     },
   };
 });

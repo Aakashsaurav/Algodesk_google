@@ -433,7 +433,49 @@ class TestRangeBreakoutScreen(unittest.TestCase):
         self.assertTrue(match.matched)
         self.assertEqual(match.metrics.get("high_1"), 104.25)
 
+    def test_live_final_minute_excludes_forming_5m_and_1m_bar(self) -> None:
+        from core.historical import resample_ohlcv_rows
+        from screener.engine import filter_completed_intraday_bars
+
+        day = "2026-12-09"
+        base = datetime(2026, 12, 9, 14, 15, tzinfo=IST_TZ)
+        # 1-minute bars 14:15 .. 14:25
+        rows_1m = [
+            {
+                "ts_ist": (base + timedelta(minutes=i)).isoformat(timespec="seconds"),
+                "trade_date": day,
+                "open": 100.0 + i,
+                "high": 101.0 + i,
+                "low": 99.0 + i,
+                "close": 100.5 + i,
+                "volume": 1000,
+                "oi": 0,
+            }
+            for i in range(11)
+        ]
+
+        # At 14:24:30 IST, the 14:24 1m bar is still forming, so the 14:20-14:24 5m bar has NOT closed yet.
+        now_final_min = datetime(2026, 12, 9, 14, 24, 30, tzinfo=IST_TZ)
+        kept_5m_before = filter_completed_intraday_bars(rows_1m, "5minute", day, now_ist=now_final_min)
+        bars_5m_before = resample_ohlcv_rows(kept_5m_before, "5minute", exchange="NSE")
+        self.assertEqual([b["ts_ist"][11:16] for b in bars_5m_before], ["14:15"])
+        self.assertEqual(bars_5m_before[-1]["volume"], 5000)
+
+        kept_1m_before = filter_completed_intraday_bars(rows_1m, "1minute", day, now_ist=now_final_min)
+        self.assertEqual(kept_1m_before[-1]["ts_ist"][11:16], "14:23")
+
+        # At 14:25:01 IST, the 14:20-14:24 5m bar HAS closed, while 14:25 is still forming.
+        now_after_close = datetime(2026, 12, 9, 14, 25, 1, tzinfo=IST_TZ)
+        kept_5m_after = filter_completed_intraday_bars(rows_1m, "5minute", day, now_ist=now_after_close)
+        bars_5m_after = resample_ohlcv_rows(kept_5m_after, "5minute", exchange="NSE")
+        self.assertEqual([b["ts_ist"][11:16] for b in bars_5m_after], ["14:15", "14:20"])
+        self.assertEqual(bars_5m_after[-1]["volume"], 5000)
+
+        kept_1m_after = filter_completed_intraday_bars(rows_1m, "1minute", day, now_ist=now_after_close)
+        self.assertEqual(kept_1m_after[-1]["ts_ist"][11:16], "14:24")
+
 
 if __name__ == "__main__":
     unittest.main()
+
 

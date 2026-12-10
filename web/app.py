@@ -178,8 +178,8 @@ class BacktestRequest(BaseModel):
     from_date: Optional[str] = None
     to_date: Optional[str] = None
     initial_capital: float = 500000.0
-    slippage_bps: float = 5.0
-    fee_bps: float = 5.0
+    slippage_bps: float = 0.0
+    fee_bps: float = 0.0
     stop_loss_pct: float = 5.0
     take_profit_pct: float = 12.0
     provider: Optional[str] = None
@@ -1047,6 +1047,7 @@ def create_app() -> FastAPI:
                 quantity=int(payload.get("quantity", 100) or 100),
                 profile=str(payload.get("profile", "zerodha")),
                 segment=str(payload.get("segment", "equity_intraday")),
+                exchange=str(payload.get("exchange", "NSE")),
                 direction=str(payload.get("direction", "LONG")),
                 overrides=payload.get("overrides") if isinstance(payload.get("overrides"), dict) else None,
             )
@@ -1090,7 +1091,7 @@ def create_app() -> FastAPI:
                 charges_profile=str(payload.get("charges_profile", "zerodha")),
                 segment=(str(payload["segment"]).strip() if payload.get("segment") not in (None, "") else None),
                 charges_overrides=payload.get("charges_overrides") if isinstance(payload.get("charges_overrides"), dict) else None,
-                slippage_bps=5.0 if payload.get("slippage_bps") in (None, "") else float(payload.get("slippage_bps")),
+                slippage_bps=0.0 if payload.get("slippage_bps") in (None, "") else float(payload.get("slippage_bps")),
                 provider=payload.get("provider"),
                 backend=str(payload.get("backend", "auto")),
                 async_job=is_async,

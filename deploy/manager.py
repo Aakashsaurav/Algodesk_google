@@ -646,10 +646,18 @@ class DeploymentManager:
             raise
 
     def _charges_cfg_for(self, spec: Dict[str, Any]) -> ChargesConfig:
+        raw_seg = str(spec.get("segment") or "equity_intraday").strip().lower()
+        raw_prod = str(spec.get("product") or "").strip().upper()
+        if raw_seg in {"equity_intraday", "equity_delivery"} and raw_prod in {"MIS", "CNC"}:
+            raw_seg = "equity_intraday" if raw_prod == "MIS" else "equity_delivery"
+        ov = dict(spec.get("charges_overrides") or {})
+        # Paper/live fills already execute at real LTP / broker fill prices; never inflate trading charges with synthetic slippage.
+        ov["slippage_bps"] = 0.0
         return charges_engine.resolve_config(
             profile=str(spec.get("charges_profile") or "zerodha"),
-            segment=str(spec.get("segment") or "equity_intraday"),
-            overrides=spec.get("charges_overrides") or {},
+            segment=raw_seg,
+            exchange=str(spec.get("exchange") or "NSE"),
+            overrides=ov,
         )
 
     def _preresolve_keys(self, symbols: List[str], exchange: str, broker_id: str) -> Dict[str, str]:
@@ -790,7 +798,17 @@ class DeploymentManager:
             "intraday_square_off_time": clean_sq_time or None,
             "short_intraday_only": bool(short_intraday_only),
             "charges_profile": charges_profile or "zerodha",
-            "segment": segment or "equity_intraday",
+            "segment": (
+                "equity_intraday"
+                if (segment or "equity_intraday") in {"equity_intraday", "equity_delivery"}
+                and (product or "").strip().upper() == "MIS"
+                else (
+                    "equity_delivery"
+                    if (segment or "equity_intraday") in {"equity_intraday", "equity_delivery"}
+                    and (product or "").strip().upper() == "CNC"
+                    else (segment or "equity_intraday")
+                )
+            ),
             "charges_overrides": dict(charges_overrides or {}),
             "product": (product or ("CNC" if segment == "equity_delivery" else "MIS")).strip().upper(),
             "evaluation_mode": eval_mode,
@@ -1933,13 +1951,14 @@ class DeploymentManager:
         """
         clean_side = side.strip().upper()
         txn = "BUY" if clean_side in {"BUY", "COVER"} else "SELL"
-        leg = charges_engine.calculate_leg(side=txn, price=price, quantity=qty, cfg=cfg, include_slippage=True)
-        rt["total_charges"] = round(rt["total_charges"] + leg.total_charges, 2)
+        leg = charges_engine.calculate_leg(side=txn, price=price, quantity=qty, cfg=cfg, include_slippage=False)
+        leg_charges = leg.statutory_and_brokerage
+        rt["total_charges"] = round(rt["total_charges"] + leg_charges, 2)
 
         pos = rt["positions"].get(symbol)
         sl_pct = float((rt.get("spec") or {}).get("stop_loss_pct") or 0.0)
         if clean_side == "BUY":
-            outlay = (qty * price) + leg.total_charges
+            outlay = (qty * price) + leg_charges
             rt["cash"] = round(rt["cash"] - outlay, 2)
             if pos is not None and int(pos["qty"]) > 0:
                 old_qty = int(pos["qty"])
@@ -1949,7 +1968,7 @@ class DeploymentManager:
                 pos["entry_price"] = round(avg_px, 4)
                 pos["last_price"] = price
                 pos["highest_price"] = max(float(pos["highest_price"]), price)
-                pos["entry_charges"] = float(pos.get("entry_charges", 0.0)) + leg.total_charges
+                pos["entry_charges"] = float(pos.get("entry_charges", 0.0)) + leg_charges
                 if int(pos.get("trail_steps", -1)) < 0:
                     pos["active_stop"] = initial_stop_price(pos["entry_price"], False, sl_pct)
             else:
@@ -1959,16 +1978,16 @@ class DeploymentManager:
                     "entry_price": price,
                     "last_price": price,
                     "highest_price": price,
-                    "entry_charges": leg.total_charges,
+                    "entry_charges": leg_charges,
                     "entry_at_ist": _now_ist(),
                     "active_stop": initial_stop_price(price, False, sl_pct),
                     "trail_steps": -1,
                 }
-            rt["last_note"] = f"BUY {qty} {symbol} @ ₹{price:.2f} (Charges ₹{leg.total_charges:.2f})."
-            return {"kind": "fill", "side": "BUY", "symbol": symbol, "qty": qty, "price": price, "charges": round(leg.total_charges, 2), "broker_order_id": broker_order_id}
+            rt["last_note"] = f"BUY {qty} {symbol} @ ₹{price:.2f} (Charges ₹{leg_charges:.2f})."
+            return {"kind": "fill", "side": "BUY", "symbol": symbol, "qty": qty, "price": price, "charges": round(leg_charges, 2), "broker_order_id": broker_order_id}
 
         if clean_side == "SHORT":
-            outlay = (qty * price) + leg.total_charges
+            outlay = (qty * price) + leg_charges
             rt["cash"] = round(rt["cash"] - outlay, 2)
             if pos is not None and int(pos["qty"]) < 0:
                 old_abs = abs(int(pos["qty"]))
@@ -1978,7 +1997,7 @@ class DeploymentManager:
                 pos["entry_price"] = round(avg_px, 4)
                 pos["last_price"] = price
                 pos["highest_price"] = min(float(pos["highest_price"]), price)
-                pos["entry_charges"] = float(pos.get("entry_charges", 0.0)) + leg.total_charges
+                pos["entry_charges"] = float(pos.get("entry_charges", 0.0)) + leg_charges
                 if int(pos.get("trail_steps", -1)) < 0:
                     pos["active_stop"] = initial_stop_price(pos["entry_price"], True, sl_pct)
             else:
@@ -1988,13 +2007,13 @@ class DeploymentManager:
                     "entry_price": price,
                     "last_price": price,
                     "highest_price": price,
-                    "entry_charges": leg.total_charges,
+                    "entry_charges": leg_charges,
                     "entry_at_ist": _now_ist(),
                     "active_stop": initial_stop_price(price, True, sl_pct),
                     "trail_steps": -1,
                 }
-            rt["last_note"] = f"SHORT {qty} {symbol} @ ₹{price:.2f} (Charges ₹{leg.total_charges:.2f})."
-            return {"kind": "fill", "side": "SHORT", "symbol": symbol, "qty": qty, "price": price, "charges": round(leg.total_charges, 2), "broker_order_id": broker_order_id}
+            rt["last_note"] = f"SHORT {qty} {symbol} @ ₹{price:.2f} (Charges ₹{leg_charges:.2f})."
+            return {"kind": "fill", "side": "SHORT", "symbol": symbol, "qty": qty, "price": price, "charges": round(leg_charges, 2), "broker_order_id": broker_order_id}
 
         # Closing legs: SELL closes long (+qty), COVER closes short (-qty)
         if clean_side == "COVER" or (pos is not None and int(pos["qty"]) < 0):
@@ -2003,9 +2022,9 @@ class DeploymentManager:
             entry_px = float(pos["entry_price"]) if pos else price
             prop_entry_chg = (float(pos.get("entry_charges", 0.0)) * (close_qty / float(old_abs))) if (pos and old_abs > 0) else 0.0
             gross_pnl = (entry_px - price) * close_qty
-            total_rt_chg = prop_entry_chg + leg.total_charges
+            total_rt_chg = prop_entry_chg + leg_charges
             net_pnl = gross_pnl - total_rt_chg
-            rt["cash"] = round(rt["cash"] + (close_qty * entry_px) + gross_pnl - leg.total_charges, 2)
+            rt["cash"] = round(rt["cash"] + (close_qty * entry_px) + gross_pnl - leg_charges, 2)
             rt["realized_pnl"] = round(rt["realized_pnl"] + net_pnl, 2)
             if pos is not None:
                 rem_abs = old_abs - close_qty
@@ -2036,9 +2055,9 @@ class DeploymentManager:
         entry_px = float(pos["entry_price"]) if pos else price
         prop_entry_chg = (float(pos.get("entry_charges", 0.0)) * (close_qty / float(old_qty))) if (pos and old_qty > 0) else 0.0
         gross_pnl = (price - entry_px) * close_qty
-        total_rt_chg = prop_entry_chg + leg.total_charges
+        total_rt_chg = prop_entry_chg + leg_charges
         net_pnl = gross_pnl - total_rt_chg
-        rt["cash"] = round(rt["cash"] + (close_qty * price) - leg.total_charges, 2)
+        rt["cash"] = round(rt["cash"] + (close_qty * price) - leg_charges, 2)
         rt["realized_pnl"] = round(rt["realized_pnl"] + net_pnl, 2)
         if pos is not None:
             rem_qty = old_qty - close_qty

@@ -117,14 +117,13 @@ class BrokerHubService:
         self._lock = threading.RLock()
         self._cached_snapshots: Dict[str, BrokerHealthSnapshot] = {}
         self._capture_sessions: Dict[str, _AutoCaptureSession] = {}
+        self._boot_ws_timer: Optional[threading.Timer] = None
         try:
             scanner_alerts_manager.set_provider_fn(
                 lambda: str((self._store.load() or {}).get("data_connection") or config.ACTIVE_DATA_CONNECTION or "yfinance").strip().lower()
             )
-            scanner_alerts_manager._maybe_start_scheduler_if_active()
         except Exception:
             pass
-        self._maybe_boot_intraday_ws_hub()
 
     def _trigger_intraday_ws_hub_login(self, broker_id: str) -> None:
         bid = (broker_id or "").strip().lower()
@@ -1216,8 +1215,8 @@ class BrokerHubService:
         from_date: Optional[str] = None,
         to_date: Optional[str] = None,
         initial_capital: float = 500000.0,
-        slippage_bps: float = 5.0,
-        fee_bps: float = 5.0,
+        slippage_bps: float = 0.0,
+        fee_bps: float = 0.0,
         stop_loss_pct: float = 5.0,
         take_profit_pct: float = 12.0,
         provider: Optional[str] = None,
@@ -1413,8 +1412,33 @@ class BrokerHubService:
         except Exception as exc:
             logger.warning("Startup reconciliation note: %s", exc)
 
+        # Resume persisted scanner alerts scheduler after HTTP server is already bound
+        try:
+            scanner_alerts_manager._maybe_start_scheduler_if_active()
+        except Exception as exc:
+            logger.debug("Scanner alert scheduler startup note: %s", exc)
+
+        # Defer heavy Nifty 500 instrument/backfill boot slightly so Vite and initial health checks
+        # complete without CPU or SQLite I/O contention on container cold start.
+        try:
+            if self._boot_ws_timer is not None:
+                self._boot_ws_timer.cancel()
+            timer = threading.Timer(3.0, self._maybe_boot_intraday_ws_hub)
+            timer.name = "algodesk-intraday-ws-boot"
+            timer.daemon = True
+            self._boot_ws_timer = timer
+            timer.start()
+        except Exception as exc:
+            logger.debug("Deferred intraday WS hub boot skipped: %s", exc)
+
     def stop_background_services(self) -> None:
         """Cleanly stop headless background threads on server shutdown."""
+        try:
+            if self._boot_ws_timer is not None:
+                self._boot_ws_timer.cancel()
+                self._boot_ws_timer = None
+        except Exception:
+            pass
         try:
             risk_watchdog.stop()
         except Exception:
@@ -1542,7 +1566,7 @@ class BrokerHubService:
         charges_profile: str = "zerodha",
         segment: Optional[str] = None,
         charges_overrides: Optional[Dict[str, Any]] = None,
-        slippage_bps: float = 5.0,
+        slippage_bps: float = 0.0,
         provider: Optional[str] = None,
         backend: str = "auto",
         async_job: bool = False,
@@ -1702,10 +1726,16 @@ class BrokerHubService:
         quantity: int,
         profile: str = "zerodha",
         segment: str = "equity_intraday",
+        exchange: str = "NSE",
         direction: str = "LONG",
         overrides: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
-        cfg = charges_engine.resolve_config(profile=profile, segment=segment, overrides=overrides)
+        cfg = charges_engine.resolve_config(
+            profile=profile,
+            segment=segment,
+            exchange=exchange,
+            overrides=overrides,
+        )
         return {
             "ok": True,
             "config": cfg.to_dict(),

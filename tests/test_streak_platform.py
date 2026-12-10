@@ -147,6 +147,47 @@ class TestChargesEngine2026(unittest.TestCase):
         self.assertAlmostEqual(c_rt["brokerage"], 20.0, places=2)
         self.assertAlmostEqual(c_rt["slippage_cost"], 200.0, places=2)
 
+    def test_zerodha_and_upstox_intraday_exact_calculator_rates(self) -> None:
+        # Default presets have 0 synthetic slippage so charges match official broker calculators
+        z_nse = self.engine.resolve_config(profile="zerodha", segment="equity_intraday", exchange="NSE")
+        u_nse = self.engine.resolve_config(profile="upstox", segment="equity_intraday", exchange="NSE")
+        z_bse = self.engine.resolve_config(profile="zerodha", segment="equity_intraday", exchange="BSE")
+        self.assertEqual(z_nse.slippage_bps, 0.0)
+        self.assertEqual(u_nse.slippage_bps, 0.0)
+        self.assertAlmostEqual(z_nse.exchange_txn_pct, 0.0000297, places=8)
+        self.assertAlmostEqual(z_bse.exchange_txn_pct, 0.0000375, places=8)
+        self.assertAlmostEqual(u_nse.brokerage_pct, 0.001, places=6)
+
+        # ITC short intraday (Sell 396 @ 301.35, Buy 396 @ 301.20)
+        itc_z = self.engine.calculate_round_trip(
+            cfg=z_nse, entry_price=301.35, exit_price=301.20, quantity=396, direction="SHORT"
+        )["charges"]
+        self.assertAlmostEqual(itc_z["brokerage"], 40.00, places=2)
+        self.assertAlmostEqual(itc_z["stt"], 29.83, places=2)
+        self.assertAlmostEqual(itc_z["exchange_txn"], 7.09, places=2)
+        self.assertAlmostEqual(itc_z["sebi_fee"], 0.24, places=2)
+        self.assertAlmostEqual(itc_z["gst"], 8.52, places=2)
+        self.assertAlmostEqual(itc_z["stamp_duty"], 3.58, places=2)
+        self.assertAlmostEqual(itc_z["slippage_cost"], 0.00, places=2)
+        self.assertAlmostEqual(itc_z["total_charges"], 89.26, places=2)
+
+        # Small trade BAJAJHFL (Sell 1 @ 78.20, Buy 1 @ 78.02): Zerodha 0.03% vs Upstox 0.1%
+        bajaj_z = self.engine.calculate_round_trip(
+            cfg=z_nse, entry_price=78.20, exit_price=78.02, quantity=1, direction="SHORT"
+        )["charges"]
+        bajaj_u = self.engine.calculate_round_trip(
+            cfg=u_nse, entry_price=78.20, exit_price=78.02, quantity=1, direction="SHORT"
+        )["charges"]
+        self.assertAlmostEqual(bajaj_z["total_charges"], 0.08, places=2)
+        self.assertAlmostEqual(bajaj_u["total_charges"], 0.21, places=2)
+
+        # BSE equity cash uses 0.00375% exchange txn charge (higher than NSE 0.00297%)
+        itc_bse = self.engine.calculate_round_trip(
+            cfg=z_bse, entry_price=301.35, exit_price=301.20, quantity=396, direction="SHORT"
+        )["charges"]
+        self.assertAlmostEqual(itc_bse["exchange_txn"], 8.95, places=2)
+        self.assertGreater(itc_bse["total_charges"], itc_z["total_charges"])
+
 
 class TestVisualRuleEngine(unittest.TestCase):
     def test_visual_ast_crossover_and_export_to_python(self) -> None:
@@ -515,6 +556,35 @@ class TestDeploymentManagerLifecycle(unittest.TestCase):
         )
         rec_reloaded = next(d for d in reloaded.list_deployments()["deployments"] if d["id"] == dep_id)
         self.assertEqual(rec_reloaded["status"], "PAUSED")
+
+    def test_paper_intraday_charges_exclude_slippage_and_match_calculator(self) -> None:
+        res = self.mgr.deploy(
+            name="Paper ITC Intraday",
+            exec_mode="paper",
+            strategy_id="ema_crossover",
+            symbols=["ITC"],
+            exchange="NSE",
+            timeframe="5minute",
+            initial_capital=200000.0,
+            stop_loss_pct=5.0,
+            take_profit_pct=10.0,
+            charges_profile="zerodha",
+            segment="equity_delivery",  # Deliberately mismatched; product=MIS must align to equity_intraday
+            product="MIS",
+            charges_overrides={"slippage_bps": 10.0},  # Must be ignored for paper/live contract-note charges
+            provider="synthetic",
+            start_worker=False,
+            hist_fetcher=self._hist_fetcher,
+        )
+        dep_id = res["deployment"]["id"]
+        self.mgr.trigger_manual_signal(dep_id, symbol="ITC", side="SHORT", price=301.35, qty=396, reason="Test entry")
+        self.mgr.trigger_manual_signal(dep_id, symbol="ITC", side="COVER", price=301.20, qty=396, reason="Test exit")
+        snap = self.mgr.list_deployments()
+        rec = next(d for d in snap["deployments"] if d["id"] == dep_id)
+        self.assertEqual(len(rec["trades"]), 1)
+        # Exact Zerodha NSE intraday charges for Sell 396 @ 301.35 / Buy 396 @ 301.20 = ₹89.26 (NO fake slippage!)
+        self.assertAlmostEqual(rec["trades"][0]["charges"], 89.26, places=2)
+        self.assertAlmostEqual(rec["total_charges"], 89.26, places=2)
 
     def test_live_alert_queue_and_kill_switch_gating(self) -> None:
         res = self.mgr.deploy(

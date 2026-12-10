@@ -423,7 +423,7 @@ class BacktestEngine:
         holding_type: Optional[str] = None,
         side: Optional[str] = None,
         initial_capital: float = 500000.0,
-        slippage_bps: float = 5.0,
+        slippage_bps: float = 0.0,
         spread_bps: float = 0.0,
         max_volume_participation_pct: float = 0.0,
         fee_bps: float = 0.0,
@@ -503,6 +503,7 @@ class BacktestEngine:
         charges_cfg = charges_engine.resolve_config(
             profile=str(eff_profile),
             segment=eff_segment,
+            exchange=clean_exch,
             overrides=ov,
         )
         total_charges_acc = ChargeBreakdown()

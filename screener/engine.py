@@ -303,7 +303,9 @@ def filter_completed_intraday_bars(
         if to_date == cur_dt.date().isoformat():
             cur_min = cur_dt.hour * 60 + cur_dt.minute
             if open_min <= cur_min < close_min:
-                eff_cutoff_min = cur_min
+                # During live market hours, the current minute `cur_min` is still forming
+                # until `cur_min + 1:00`, so the latest *completed* 1m bar is `cur_min - 1`.
+                eff_cutoff_min = cur_min - 1
 
     out: List[Dict[str, Any]] = []
     step = max(1, int(count))

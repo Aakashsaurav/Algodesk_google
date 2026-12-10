@@ -99,18 +99,47 @@ class ChargesConfig:
     # Statutory rates (decimal fractions of turnover)
     stt_buy_pct: float = 0.0
     stt_sell_pct: float = 0.00025  # 0.025% equity intraday sell
-    exchange_txn_pct: float = 0.0000307  # ~0.00307% NSE cash
+    exchange_txn_pct: float = 0.0000297  # 0.00297% NSE cash (true-to-label flat slab)
     sebi_pct: float = 0.000001  # ₹10 per crore = 0.0001%
     gst_pct: float = 0.18  # 18% strictly on (brokerage + exchange_txn + sebi)
     stamp_duty_buy_pct: float = 0.00003  # 0.003% buy-side only
-    dp_charge_per_sell_scrip: float = 0.0  # Delivery sell DP fee (incl. GST or base)
-    slippage_bps: float = 5.0  # Configurable execution slippage in bps per leg
+    dp_charge_per_sell_scrip: float = 0.0  # Delivery sell DP fee (GST-inclusive)
+    slippage_bps: float = 0.0  # Optional backtest execution slippage in bps per leg (0 for actual charges)
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
 
 
-# Built-in 2026 schedules reflecting current Zerodha & Upstox + revised April 2026 STT
+# Official exchange transaction charges by exchange and segment (SEBI true-to-label flat slabs)
+EXCHANGE_TXN_RATES: Dict[str, Dict[str, float]] = {
+    "NSE": {
+        "equity_delivery": 0.0000297,  # 0.00297%
+        "equity_intraday": 0.0000297,  # 0.00297%
+        "equity_futures": 0.0000173,   # 0.00173%
+        "equity_options": 0.0003503,   # 0.03503% (on premium)
+    },
+    "NFO": {
+        "equity_delivery": 0.0000297,
+        "equity_intraday": 0.0000297,
+        "equity_futures": 0.0000173,
+        "equity_options": 0.0003503,
+    },
+    "BSE": {
+        "equity_delivery": 0.0000375,  # 0.00375%
+        "equity_intraday": 0.0000375,  # 0.00375%
+        "equity_futures": 0.0,
+        "equity_options": 0.000325,    # 0.0325% (on premium)
+    },
+    "BFO": {
+        "equity_delivery": 0.0000375,
+        "equity_intraday": 0.0000375,
+        "equity_futures": 0.0,
+        "equity_options": 0.000325,
+    },
+}
+
+
+# Built-in schedules matching official Zerodha & Upstox brokerage calculators + revised April 2026 STT
 PRESET_SCHEDULES: Dict[str, Dict[str, ChargesConfig]] = {
     "zerodha": {
         "equity_delivery": ChargesConfig(
@@ -121,27 +150,27 @@ PRESET_SCHEDULES: Dict[str, Dict[str, ChargesConfig]] = {
             brokerage_is_flat_only=True,
             stt_buy_pct=0.001,        # 0.1% both sides
             stt_sell_pct=0.001,
-            exchange_txn_pct=0.0000307,
+            exchange_txn_pct=0.0000297,  # 0.00297% NSE cash
             sebi_pct=0.000001,
             gst_pct=0.18,
             stamp_duty_buy_pct=0.00015,  # 0.015% buy-side
-            dp_charge_per_sell_scrip=15.34,  # ₹13 + GST per scrip sold
-            slippage_bps=5.0,
+            dp_charge_per_sell_scrip=15.34,  # ₹13 + 18% GST per scrip sold
+            slippage_bps=0.0,
         ),
         "equity_intraday": ChargesConfig(
             profile="zerodha",
             segment="equity_intraday",
             brokerage_flat_per_order=20.0,
-            brokerage_pct=0.0003,     # 0.03% or ₹20 whichever is lower
+            brokerage_pct=0.0003,     # 0.03% or ₹20 per order, whichever is lower
             brokerage_is_flat_only=False,
             stt_buy_pct=0.0,
             stt_sell_pct=0.00025,     # 0.025% sell-side
-            exchange_txn_pct=0.0000307,
+            exchange_txn_pct=0.0000297,  # 0.00297% NSE cash
             sebi_pct=0.000001,
             gst_pct=0.18,
-            stamp_duty_buy_pct=0.00003,
+            stamp_duty_buy_pct=0.00003,  # 0.003% buy-side
             dp_charge_per_sell_scrip=0.0,
-            slippage_bps=5.0,
+            slippage_bps=0.0,
         ),
         "equity_futures": ChargesConfig(
             profile="zerodha",
@@ -151,12 +180,12 @@ PRESET_SCHEDULES: Dict[str, Dict[str, ChargesConfig]] = {
             brokerage_is_flat_only=False,
             stt_buy_pct=0.0,
             stt_sell_pct=0.0005,      # 0.05% sell-side (revised April 2026)
-            exchange_txn_pct=0.0000188,
+            exchange_txn_pct=0.0000173,  # 0.00173% NSE futures
             sebi_pct=0.000001,
             gst_pct=0.18,
             stamp_duty_buy_pct=0.00002,
             dp_charge_per_sell_scrip=0.0,
-            slippage_bps=4.0,
+            slippage_bps=0.0,
         ),
         "equity_options": ChargesConfig(
             profile="zerodha",
@@ -166,12 +195,12 @@ PRESET_SCHEDULES: Dict[str, Dict[str, ChargesConfig]] = {
             brokerage_is_flat_only=True,  # Flat ₹20 per order
             stt_buy_pct=0.0,
             stt_sell_pct=0.0015,      # 0.15% sell-side on premium (revised April 2026)
-            exchange_txn_pct=0.0003503,  # NSE options premium txn charge
+            exchange_txn_pct=0.0003503,  # 0.03503% NSE options premium txn charge
             sebi_pct=0.000001,
             gst_pct=0.18,
             stamp_duty_buy_pct=0.00003,
             dp_charge_per_sell_scrip=0.0,
-            slippage_bps=10.0,
+            slippage_bps=0.0,
         ),
     },
     "upstox": {
@@ -179,61 +208,61 @@ PRESET_SCHEDULES: Dict[str, Dict[str, ChargesConfig]] = {
             profile="upstox",
             segment="equity_delivery",
             brokerage_flat_per_order=20.0,
-            brokerage_pct=0.025,      # Up to ₹20 or 2.5% whichever is lower
+            brokerage_pct=0.025,      # Up to ₹20 or 2.5% per order, whichever is lower
             brokerage_is_flat_only=False,
-            stt_buy_pct=0.001,
+            stt_buy_pct=0.001,        # 0.1% both sides
             stt_sell_pct=0.001,
-            exchange_txn_pct=0.0000307,
+            exchange_txn_pct=0.0000297,  # 0.00297% NSE cash
             sebi_pct=0.000001,
             gst_pct=0.18,
-            stamp_duty_buy_pct=0.00015,
-            dp_charge_per_sell_scrip=18.5,
-            slippage_bps=5.0,
+            stamp_duty_buy_pct=0.00015,  # 0.015% buy-side
+            dp_charge_per_sell_scrip=23.60,  # ₹20 + 18% GST per scrip sold
+            slippage_bps=0.0,
         ),
         "equity_intraday": ChargesConfig(
             profile="upstox",
             segment="equity_intraday",
             brokerage_flat_per_order=20.0,
-            brokerage_pct=0.0005,     # 0.05% or ₹20 whichever is lower
+            brokerage_pct=0.001,      # 0.1% or ₹20 per order, whichever is lower
             brokerage_is_flat_only=False,
             stt_buy_pct=0.0,
-            stt_sell_pct=0.00025,
-            exchange_txn_pct=0.0000307,
+            stt_sell_pct=0.00025,     # 0.025% sell-side
+            exchange_txn_pct=0.0000297,  # 0.00297% NSE cash
             sebi_pct=0.000001,
             gst_pct=0.18,
-            stamp_duty_buy_pct=0.00003,
+            stamp_duty_buy_pct=0.00003,  # 0.003% buy-side
             dp_charge_per_sell_scrip=0.0,
-            slippage_bps=5.0,
+            slippage_bps=0.0,
         ),
         "equity_futures": ChargesConfig(
             profile="upstox",
             segment="equity_futures",
             brokerage_flat_per_order=20.0,
-            brokerage_pct=0.0005,
+            brokerage_pct=0.0005,     # 0.05% or ₹20 per order, whichever is lower
             brokerage_is_flat_only=False,
             stt_buy_pct=0.0,
             stt_sell_pct=0.0005,      # 0.05% sell-side (revised April 2026)
-            exchange_txn_pct=0.0000188,
+            exchange_txn_pct=0.0000173,  # 0.00173% NSE futures
             sebi_pct=0.000001,
             gst_pct=0.18,
             stamp_duty_buy_pct=0.00002,
             dp_charge_per_sell_scrip=0.0,
-            slippage_bps=4.0,
+            slippage_bps=0.0,
         ),
         "equity_options": ChargesConfig(
             profile="upstox",
             segment="equity_options",
             brokerage_flat_per_order=20.0,
             brokerage_pct=0.0,
-            brokerage_is_flat_only=True,
+            brokerage_is_flat_only=True,  # Flat ₹20 per order
             stt_buy_pct=0.0,
             stt_sell_pct=0.0015,      # 0.15% sell-side on premium (revised April 2026)
-            exchange_txn_pct=0.0003503,
+            exchange_txn_pct=0.0003503,  # 0.03503% NSE options premium
             sebi_pct=0.000001,
             gst_pct=0.18,
             stamp_duty_buy_pct=0.00003,
             dp_charge_per_sell_scrip=0.0,
-            slippage_bps=10.0,
+            slippage_bps=0.0,
         ),
     },
     "zero": {
@@ -320,6 +349,7 @@ class ChargesEngine:
         *,
         profile: str = "zerodha",
         segment: str = "equity_intraday",
+        exchange: str = "NSE",
         overrides: Optional[Dict[str, Any]] = None,
     ) -> ChargesConfig:
         prof = (profile or "zerodha").strip().lower()
@@ -332,14 +362,19 @@ class ChargesEngine:
             raise ValueError(
                 f"Unknown segment '{segment}'. Valid segments: {', '.join(VALID_SEGMENTS)}."
             )
+        overrides = overrides or {}
+        eff_exch = str(overrides.get("exchange") or exchange or "NSE").strip().upper() or "NSE"
+
         base_map = PRESET_SCHEDULES["zerodha"] if prof == "custom" else PRESET_SCHEDULES[prof]
         base = base_map[seg]
-        if not overrides and prof != "custom":
+        if not overrides and prof != "custom" and eff_exch == base.exchange:
             return base
         data = base.to_dict()
         data["profile"] = prof
         data["segment"] = seg
-        overrides = overrides or {}
+        data["exchange"] = eff_exch
+        if prof != "zero" and eff_exch in EXCHANGE_TXN_RATES and seg in EXCHANGE_TXN_RATES[eff_exch]:
+            data["exchange_txn_pct"] = EXCHANGE_TXN_RATES[eff_exch][seg]
         for key in (
             "brokerage_flat_per_order",
             "brokerage_pct",
@@ -356,8 +391,6 @@ class ChargesEngine:
                 data[key] = max(0.0, float(overrides[key]))
         if "brokerage_is_flat_only" in overrides and overrides["brokerage_is_flat_only"] is not None:
             data["brokerage_is_flat_only"] = bool(overrides["brokerage_is_flat_only"])
-        if "exchange" in overrides and overrides["exchange"]:
-            data["exchange"] = str(overrides["exchange"]).strip().upper()
         return ChargesConfig(**data)
 
     def _leg_brokerage(self, turnover: float, cfg: ChargesConfig) -> float:
@@ -456,6 +489,7 @@ __all__ = [
     "ChargeBreakdown",
     "ChargesConfig",
     "ChargesEngine",
+    "EXCHANGE_TXN_RATES",
     "PRESET_SCHEDULES",
     "SEGMENT_LABELS",
     "VALID_PROFILES",

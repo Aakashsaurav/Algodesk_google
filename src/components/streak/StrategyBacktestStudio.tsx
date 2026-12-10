@@ -82,7 +82,7 @@ export function StrategyBacktestStudio({ meta, initialPreset, onRefreshMeta, onD
   // Real Indian Trading Charges
   const [chargesProfile, setChargesProfile] = useState<'zerodha' | 'upstox' | 'zero' | 'custom'>('zerodha');
   const [segment, setSegment] = useState<'equity_intraday' | 'equity_delivery' | 'equity_futures' | 'equity_options'>('equity_intraday');
-  const [slippageBps, setSlippageBps] = useState(5);
+  const [slippageBps, setSlippageBps] = useState(0);
   const [customBrokerageFlat, setCustomBrokerageFlat] = useState(20);
   const [customSttSellPct, setCustomSttSellPct] = useState(0.025);
 

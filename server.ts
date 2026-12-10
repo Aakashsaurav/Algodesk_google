@@ -213,7 +213,7 @@ function startPythonHub(preferredPort = activePythonPort): Promise<void> {
   return pythonStartPromise;
 }
 
-async function waitForPythonHub(retries = 25): Promise<boolean> {
+async function waitForPythonHub(retries = 60): Promise<boolean> {
   await startPythonHub(activePythonPort);
   for (let i = 0; i < retries; i++) {
     if (!pythonProc || pythonProc.exitCode !== null || pythonProc.killed) {
@@ -242,7 +242,7 @@ async function waitForPythonHub(retries = 25): Promise<boolean> {
         await startPythonHub(activePythonPort);
       }
     } catch {
-      await new Promise((r) => setTimeout(r, 120));
+      await new Promise((r) => setTimeout(r, 150));
     }
   }
   return false;
@@ -354,6 +354,8 @@ async function bootstrap(): Promise<void> {
   const server = http.createServer(app);
   let viteServer: { middlewares: express.RequestHandler; close: () => Promise<void> } | null = null;
 
+  let viteWarmupPromise: Promise<unknown> = Promise.resolve();
+
   if (!IS_PROD) {
     const disableHmr = process.env.DISABLE_HMR === 'true';
     if (disableHmr) {
@@ -440,8 +442,8 @@ export class ErrorOverlay extends HTMLElement {}
       return vitePromise;
     };
 
-    // Start warming up Vite in the background immediately.
-    void getViteServer().catch(() => {});
+    // Start warming up Vite in the background immediately with full CPU headroom.
+    viteWarmupPromise = getViteServer().catch(() => {});
 
     app.use(async (req, res, next) => {
       try {
@@ -467,9 +469,14 @@ export class ErrorOverlay extends HTMLElement {}
   // Bind HTTP port immediately so platform health checks pass without waiting on Vite/Python cold boot.
   server.listen(PORT, HOST, () => {
     console.log(`AlgoDesk server listening on http://${HOST}:${PORT}`);
-    setTimeout(() => {
+    // Wait for Vite warmup (capped at 2.5s) before auto-starting the Python Hub so cold boot has
+    // zero CPU contention; /api/* and /ws/* requests still launch Python immediately on demand.
+    const capTimer = new Promise<void>((resolve) => {
+      setTimeout(resolve, 2500).unref();
+    });
+    void Promise.race([viteWarmupPromise, capTimer]).then(() => {
       void startPythonHub();
-    }, 150).unref();
+    });
   });
 
   // Tunnel /ws/* WebSocket upgrades directly to the Python broker hub (FastAPI or stdlib WS)

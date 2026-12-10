@@ -706,7 +706,7 @@ class PortfolioBacktestEngine:
         charges_profile: str = "zerodha",
         segment: Optional[str] = None,
         charges_overrides: Optional[Dict[str, Any]] = None,
-        slippage_bps: float = 5.0,
+        slippage_bps: float = 0.0,
         spread_bps: float = 0.0,
         max_volume_participation_pct: float = 0.0,
         as_of_date: Optional[str] = None,
@@ -799,6 +799,7 @@ class PortfolioBacktestEngine:
         charges_cfg: ChargesConfig = charges_engine.resolve_config(
             profile=charges_profile or "zerodha",
             segment=eff_segment,
+            exchange=clean_exch,
             overrides=ov,
         )
 
@@ -930,7 +931,7 @@ class PortfolioBacktestEngine:
         charges_profile: str = "zerodha",
         segment: str = "equity_intraday",
         charges_overrides: Optional[Dict[str, Any]] = None,
-        slippage_bps: float = 5.0,
+        slippage_bps: float = 0.0,
         adjustment_mode: Optional[str] = None,
         param_warnings: Optional[List[str]] = None,
         provider: str = "yfinance",
