@@ -173,10 +173,10 @@ class RangeBreakoutVolumeSurgeStrategy(BacktestStrategy):
         return (sig_dir is not None, exit_sig)
 
     def get_indicator_series(self) -> Dict[str, List[Optional[float]]]:
+        # IndicatorToolkit.rolling_high/rolling_low already record RollingHigh(N) and RollingLow(N);
+        # returning only VolSMA avoids duplicating identical breakout channel lines on the chart.
         return {
             f"VolSMA_{self._v_p}": self._vol_sma,
-            f"RangeHigh_{self._hi_p}": self._range_high,
-            f"RangeLow_{self._lo_p}": self._range_low,
         }
 
 

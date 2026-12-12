@@ -641,6 +641,7 @@ export default function App() {
   const [histTo, setHistTo] = useState(todayIso);
   const [histProvider, setHistProvider] = useState('auto');
   const [downloadingHist, setDownloadingHist] = useState(false);
+  const [exportingHistCsv, setExportingHistCsv] = useState(false);
   const [downloadAudit, setDownloadAudit] = useState<DownloadResultPayload | null>(null);
   const [dataFeedback, setDataFeedback] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
 
@@ -648,6 +649,8 @@ export default function App() {
   const [dataRecords, setDataRecords] = useState<DataRecordsPayload | null>(null);
   const [loadingRecords, setLoadingRecords] = useState(false);
   const [catalog, setCatalog] = useState<CatalogDataset[]>([]);
+  const [catalogExpanded, setCatalogExpanded] = useState(false);
+  const [catalogFilter, setCatalogFilter] = useState('');
 
   // Phase 4: Hot-Standby Feed Failover, Preflight & Kill Switch state
   const [liveStatus, setLiveStatus] = useState<LiveStatusPayload | null>(null);
@@ -1208,6 +1211,50 @@ export default function App() {
       });
     } finally {
       setDownloadingHist(false);
+    }
+  };
+
+  const handleExportHistoricalCsv = async () => {
+    const cleanSym = histSymbol.trim().toUpperCase();
+    if (!cleanSym) {
+      setDataFeedback({ type: 'err', text: 'Select or enter a symbol before exporting CSV.' });
+      return;
+    }
+    setExportingHistCsv(true);
+    setDataFeedback(null);
+    try {
+      const qs = new URLSearchParams({
+        symbol: cleanSym,
+        exchange: histExchange,
+        timeframe: histTimeframe,
+      });
+      if (histFrom) qs.set('from_date', histFrom);
+      if (histTo) qs.set('to_date', histTo);
+      const res = await apiFetch(`/api/data/export.csv?${qs.toString()}`);
+      if (!res.ok) {
+        const errBody = await res.json().catch(() => ({}));
+        throw new Error(errBody.detail || `CSV export failed (HTTP ${res.status}).`);
+      }
+      const csvText = await res.text();
+      const cd = res.headers.get('content-disposition') || '';
+      const fnMatch = cd.match(/filename="?([^"]+)"?/i);
+      const filename = fnMatch?.[1] || `${cleanSym}_${histTimeframe}.csv`;
+      const blob = new Blob([csvText], { type: 'text/csv;charset=utf-8;' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = filename;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(url);
+    } catch (err) {
+      setDataFeedback({
+        type: 'err',
+        text: err instanceof Error ? err.message : 'Historical CSV export failed.',
+      });
+    } finally {
+      setExportingHistCsv(false);
     }
   };
 
@@ -2387,9 +2434,9 @@ export default function App() {
                 </div>
               )}
 
-              {instrResults.length > 0 && (
-                <div className="flex flex-wrap items-center gap-1.5 pt-1">
-                  {instrResults.slice(0, 10).map((item) => {
+              {instrResults.length > 0 && (instrQuery.trim().length > 0 || instrTypeFilter !== 'ALL') && (
+                <div className="flex max-h-[96px] flex-wrap items-center gap-1.5 overflow-y-auto pt-1">
+                  {instrResults.slice(0, 12).map((item) => {
                     const metaBits = [item.exchange];
                     if (item.instrument_type && item.instrument_type !== 'EQUITY') {
                       metaBits.push(item.instrument_type);
@@ -2401,7 +2448,7 @@ export default function App() {
                         key={`${item.broker_id}-${item.instrument_key}`}
                         type="button"
                         onClick={() => handleSelectInstrument(item)}
-                        className={`min-h-[32px] shrink-0 whitespace-nowrap rounded-md border px-2.5 py-1 font-mono text-xs tabular-nums transition-colors ${
+                        className={`min-h-[30px] shrink-0 whitespace-nowrap rounded-md border px-2.5 py-1 font-mono text-xs tabular-nums transition-colors ${
                           histSymbol === item.trading_symbol && histExchange === item.exchange
                             ? 'border-sky-400 bg-sky-400/15 text-sky-300'
                             : 'border-slate-700 bg-[#0b1120] text-slate-300 hover:border-slate-500'
@@ -2813,31 +2860,113 @@ export default function App() {
                 </div>
               )}
 
-              {/* Cached datasets quick switcher */}
-              {catalog.length > 0 && (
-                <div className="flex flex-wrap items-center gap-2 pt-1">
-                  <span className="text-xs font-semibold text-slate-400">Cached Datasets:</span>
-                  {catalog.map((ds) => (
-                    <button
-                      key={`${ds.symbol}-${ds.exchange}-${ds.timeframe}`}
-                      type="button"
-                      onClick={() => {
-                        setHistSymbol(ds.symbol);
-                        setHistExchange(ds.exchange);
-                        setHistInstrumentKey('');
-                        setHistContractType('');
-                        setHistTimeframe(ds.timeframe);
-                        setHistFrom(ds.start_date);
-                        setHistTo(ds.end_date);
-                        void fetchDataRecords(ds.symbol, ds.exchange, ds.timeframe, viewMode, ds.start_date, ds.end_date);
-                      }}
-                      className="min-h-[30px] shrink-0 whitespace-nowrap rounded-md border border-slate-700 bg-[#0b1120] px-2.5 py-1 font-mono text-xs tabular-nums text-slate-300 transition-colors hover:border-sky-400"
-                    >
-                      {ds.symbol} · {ds.exchange} · {ds.timeframe} ({ds.row_count} bars)
-                    </button>
-                  ))}
-                </div>
-              )}
+              {/* Compact collapsible Cached Datasets browser */}
+              {catalog.length > 0 && (() => {
+                const q = catalogFilter.trim().toLowerCase();
+                const filteredCatalog = q
+                  ? catalog.filter(
+                      (ds) =>
+                        ds.symbol.toLowerCase().includes(q) ||
+                        ds.exchange.toLowerCase().includes(q) ||
+                        ds.timeframe.toLowerCase().includes(q)
+                    )
+                  : catalog;
+                const previewItems = catalogExpanded ? filteredCatalog.slice(0, 200) : filteredCatalog.slice(0, 6);
+                return (
+                  <div className="space-y-2 rounded-lg border border-slate-800/90 bg-[#0b1120]/70 p-3">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex items-center gap-2">
+                        <span className="text-xs font-semibold text-slate-300">
+                          Cached Datasets ({catalog.length.toLocaleString()})
+                        </span>
+                        {q && (
+                          <span className="font-mono text-[11px] text-slate-500">
+                            · {filteredCatalog.length} matched
+                          </span>
+                        )}
+                      </div>
+                      <div className="flex items-center gap-2">
+                        {(catalogExpanded || catalog.length > 6) && (
+                          <input
+                            type="text"
+                            value={catalogFilter}
+                            onChange={(e) => {
+                              setCatalogFilter(e.target.value);
+                              if (e.target.value.trim() && !catalogExpanded) setCatalogExpanded(true);
+                            }}
+                            placeholder="Filter cached symbols..."
+                            aria-label="Filter cached datasets"
+                            className="h-7 w-44 rounded-md border border-slate-700 bg-[#111827] px-2.5 text-xs text-slate-200 placeholder-slate-500 focus:border-sky-400 focus:outline-none"
+                          />
+                        )}
+                        {catalog.length > 6 && (
+                          <button
+                            type="button"
+                            onClick={() => setCatalogExpanded((v) => !v)}
+                            className="h-7 shrink-0 whitespace-nowrap rounded-md border border-slate-700 bg-[#111827] px-2.5 text-xs font-semibold text-sky-300 transition-colors hover:border-sky-400"
+                          >
+                            {catalogExpanded ? 'Collapse' : `Show All (${catalog.length})`}
+                          </button>
+                        )}
+                      </div>
+                    </div>
+
+                    {previewItems.length === 0 ? (
+                      <div className="py-1 text-xs text-slate-500">
+                        No cached datasets match &ldquo;{catalogFilter}&rdquo;.
+                      </div>
+                    ) : (
+                      <div
+                        className={`flex flex-wrap items-center gap-1.5 ${
+                          catalogExpanded ? 'max-h-[190px] overflow-y-auto pr-1' : ''
+                        }`}
+                      >
+                        {previewItems.map((ds) => {
+                          const isActive =
+                            histSymbol.toUpperCase() === ds.symbol.toUpperCase() &&
+                            histExchange === ds.exchange &&
+                            histTimeframe === ds.timeframe;
+                          return (
+                            <button
+                              key={`${ds.symbol}-${ds.exchange}-${ds.timeframe}`}
+                              type="button"
+                              onClick={() => {
+                                setHistSymbol(ds.symbol);
+                                setHistExchange(ds.exchange);
+                                setHistInstrumentKey('');
+                                setHistContractType('');
+                                setHistTimeframe(ds.timeframe);
+                                setHistFrom(ds.start_date);
+                                setHistTo(ds.end_date);
+                                void fetchDataRecords(
+                                  ds.symbol,
+                                  ds.exchange,
+                                  ds.timeframe,
+                                  viewMode,
+                                  ds.start_date,
+                                  ds.end_date
+                                );
+                              }}
+                              className={`min-h-[28px] shrink-0 whitespace-nowrap rounded-md border px-2 py-0.5 font-mono text-[11px] tabular-nums transition-colors ${
+                                isActive
+                                  ? 'border-sky-400 bg-sky-400/15 text-sky-300'
+                                  : 'border-slate-700/80 bg-[#111827] text-slate-300 hover:border-sky-400'
+                              }`}
+                            >
+                              {ds.symbol} · {ds.exchange} · {ds.timeframe} ({ds.row_count.toLocaleString()})
+                            </button>
+                          );
+                        })}
+                        {catalogExpanded && filteredCatalog.length > 200 && (
+                          <span className="px-1.5 font-mono text-[11px] text-slate-500">
+                            Showing first 200 of {filteredCatalog.length} — type above to narrow.
+                          </span>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                );
+              })()}
             </div>
 
             {/* Snapshot vs Full Data Viewer */}
@@ -2888,17 +3017,15 @@ export default function App() {
                       )}
                     </span>
                   )}
-                  <a
-                    href={`/api/data/export.csv?symbol=${encodeURIComponent(histSymbol)}&exchange=${encodeURIComponent(
-                      histExchange
-                    )}&timeframe=${encodeURIComponent(histTimeframe)}&from_date=${encodeURIComponent(
-                      histFrom
-                    )}&to_date=${encodeURIComponent(histTo)}`}
-                    className="inline-flex min-h-[36px] shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg border border-slate-700 bg-[#0b1120] px-3 py-1.5 text-xs font-semibold text-slate-200 transition-colors hover:border-slate-500 hover:bg-slate-800"
+                  <button
+                    type="button"
+                    onClick={() => void handleExportHistoricalCsv()}
+                    disabled={exportingHistCsv}
+                    className="inline-flex min-h-[36px] shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg border border-slate-700 bg-[#0b1120] px-3 py-1.5 text-xs font-semibold text-slate-200 transition-colors hover:border-slate-500 hover:bg-slate-800 disabled:opacity-50"
                   >
                     <Download className="h-3.5 w-3.5" />
-                    <span>Export CSV</span>
-                  </a>
+                    <span>{exportingHistCsv ? 'Exporting...' : 'Export CSV'}</span>
+                  </button>
                 </div>
               </div>
 

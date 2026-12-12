@@ -309,24 +309,55 @@ def within_time_window(bar: Dict[str, Any], start_time: Optional[str], end_time:
     return True
 
 
+def _indicator_series_equal(
+    a: List[Optional[float]],
+    b: List[Optional[float]],
+    tol: float = 1e-9,
+) -> bool:
+    """Return True when two same-length indicator series have identical non-None numeric values."""
+    if a is b:
+        return True
+    if len(a) != len(b):
+        return False
+    has_numeric = False
+    for va, vb in zip(a, b):
+        if va is None and vb is None:
+            continue
+        if va is None or vb is None:
+            return False
+        try:
+            fa = float(va)
+            fb = float(vb)
+        except (TypeError, ValueError):
+            return False
+        if math.isnan(fa) and math.isnan(fb):
+            continue
+        if abs(fa - fb) > tol:
+            return False
+        has_numeric = True
+    return has_numeric
+
+
 def collect_strategy_indicators(
     strat_inst: Any,
     tk: IndicatorToolkit,
     n_bars: int,
 ) -> Dict[str, List[Optional[float]]]:
-    """Merge strategy-declared indicator series with IndicatorToolkit recorded series."""
+    """Merge strategy-declared indicator series with IndicatorToolkit recorded series (deduplicating identical series)."""
     merged: Dict[str, List[Optional[float]]] = {}
     if hasattr(strat_inst, "get_indicator_series"):
         try:
             custom = strat_inst.get_indicator_series() or {}
             for k, v in custom.items():
                 if isinstance(v, list) and len(v) == n_bars:
-                    merged[str(k)] = v
+                    if not any(_indicator_series_equal(v, existing) for existing in merged.values()):
+                        merged[str(k)] = v
         except Exception:
             pass
     for k, v in tk.get_recorded_series().items():
         if k not in merged and isinstance(v, list) and len(v) == n_bars:
-            merged[str(k)] = v
+            if not any(_indicator_series_equal(v, existing) for existing in merged.values()):
+                merged[str(k)] = v
     return merged
 
 

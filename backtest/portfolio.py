@@ -559,6 +559,7 @@ class PortfolioBacktestEngine:
         bars: List[Dict[str, Any]] = []
         closes: List[float] = []
         raw_series: Dict[str, List[Optional[float]]] = {c: [] for c in ind_cols}
+        order_markers: List[Dict[str, Any]] = []
 
         for rec in raw_rows:
             ts = str(rec.get("timestamp") or "").strip()
@@ -569,6 +570,7 @@ class PortfolioBacktestEngine:
             v_val = _parse_num(rec.get("volume")) or 0.0
             if o_val is None or h_val is None or l_val is None or c_val is None:
                 continue
+            bar_idx = len(bars)
             bars.append(
                 {
                     "ts_ist": ts,
@@ -584,12 +586,56 @@ class PortfolioBacktestEngine:
             for col in ind_cols:
                 raw_series[col].append(_parse_num(rec.get(col)))
 
+            act = str(rec.get("order_action") or "").strip().upper()
+            if act in {"BUY", "SELL"}:
+                px = _parse_num(rec.get("order_price")) or c_val
+                reason = str(rec.get("exit_reason") or "").strip()
+                if reason:
+                    ru = reason.upper()
+                    kind = "TP" if ("TARGET" in ru or "TP" in ru) else ("SL" if ("STOP" in ru or "SL" in ru) else "EX")
+                else:
+                    kind = "EN"
+                order_markers.append(
+                    {
+                        "bar_index": bar_idx,
+                        "ts_ist": ts,
+                        "kind": kind,
+                        "action": act,
+                        "price": px,
+                        "reason": reason,
+                    }
+                )
+
+        def _vals_match(a: List[Optional[float]], b: List[Optional[float]]) -> bool:
+            if len(a) != len(b):
+                return False
+            seen = False
+            for va, vb in zip(a, b):
+                if va is None and vb is None:
+                    continue
+                if va is None or vb is None:
+                    return False
+                if abs(va - vb) > 1e-6:
+                    return False
+                seen = True
+            return seen
+
         all_cols_lower = {re.sub(r"\s+", "", c).lower() for c in ind_cols}
         indicators: List[Dict[str, Any]] = []
         for col in ind_cols:
             vals = raw_series[col]
             meta_cls = self._classify_indicator_series(col, vals, closes, all_cols_lower)
             if meta_cls is None:
+                continue
+            # Prefer canonical toolkit names (e.g. RollingHigh(15)) over duplicate RangeHigh_15 aliases
+            dup_idx = next(
+                (idx for idx, existing in enumerate(indicators) if _vals_match(vals, existing["values"])),
+                None,
+            )
+            if dup_idx is not None:
+                if "(" in col and "(" not in indicators[dup_idx]["label"]:
+                    indicators[dup_idx]["id"] = col
+                    indicators[dup_idx]["label"] = col
                 continue
             indicators.append(
                 {
@@ -614,6 +660,7 @@ class PortfolioBacktestEngine:
             "indicators": indicators,
             "indicator_columns": [ind["id"] for ind in indicators],
             "sr_zones": sr_zones,
+            "order_markers": order_markers,
         }
 
     def _save_run_snapshot(self, result: Dict[str, Any]) -> None:
@@ -1158,7 +1205,7 @@ class PortfolioBacktestEngine:
             "short_trades": sum(1 for t in all_trades if str(t.get("side") or "").upper() == "SHORT"),
             "equity_curve": _downsample_curve(raw_curve),
             "per_symbol": per_symbol,
-            "trades": all_trades[-400:],
+            "trades": all_trades[-1500:],
             "errors": errors,
             "deploy_spec": {
                 "backtest_run_id": run_id,
@@ -1966,7 +2013,7 @@ class PortfolioBacktestEngine:
             "short_trades": sum(1 for t in trades if str(t.get("side") or "").upper() == "SHORT"),
             "equity_curve": _downsample_curve(raw_curve),
             "per_symbol": per_symbol_rows,
-            "trades": trades[-400:],
+            "trades": trades[-1500:],
             "errors": errors,
             "deploy_spec": {
                 "backtest_run_id": run_id,

@@ -373,7 +373,7 @@ class TestRangeBreakoutStrategyAndPaper(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmpdir:
             tmp = Path(tmpdir)
             hist = HistoricalDataManager(db_path=tmp / "hist.db", parquet_dir=tmp / "parquet")
-            p_engine = PortfolioBacktestEngine(hist_manager=hist)
+            p_engine = PortfolioBacktestEngine(hist_manager=hist, runs_file=tmp / "runs.json")
             res = p_engine.run(
                 mode="portfolio",
                 symbols=["S1", "S2", "S3"],
@@ -564,6 +564,60 @@ class TestRangeBreakoutStrategyAndPaper(unittest.TestCase):
             self.assertEqual(res_sq["actions"][0]["trade"]["reason"], "INTRADAY_1510_OPEN")
             self.assertEqual(mgr.get_deployment(did)["deployment"]["open_positions_count"], 0)
 
+    def test_chart_series_deduplicates_range_indicators_and_returns_order_markers(self) -> None:
+        t0 = datetime(2026, 4, 16, 9, 15, tzinfo=IST_TZ)
+        bars: List[Dict[str, Any]] = []
+        for i in range(16):
+            bars.append(_make_intraday_bar(t0 + timedelta(minutes=5 * i), 100.0, 100.5, 99.5, 100.0, 1000))
+        # Bar 16: bullish breakout with 6x volume -> entry on Bar 17 open
+        bars.append(_make_intraday_bar(t0 + timedelta(minutes=5 * 16), 100.1, 101.2, 100.0, 101.0, 6000))
+        bars.append(_make_intraday_bar(t0 + timedelta(minutes=5 * 17), 101.0, 101.2, 100.8, 101.1, 1000))
+        bars.append(_make_intraday_bar(datetime(2026, 4, 16, 15, 10, tzinfo=IST_TZ), 101.2, 101.3, 101.0, 101.2, 1000))
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            hist = HistoricalDataManager(db_path=tmp / "hist.db", parquet_dir=tmp / "parquet")
+            p_engine = PortfolioBacktestEngine(
+                hist_manager=hist,
+                runs_file=tmp / "runs.json",
+            )
+            res = p_engine.run(
+                mode="portfolio",
+                symbols=["SBIN"],
+                exchange="NSE",
+                strategy="range_breakout_volume_surge",
+                timeframe="5minute",
+                from_date="2026-04-16",
+                to_date="2026-04-16",
+                side="BOTH",
+                short_intraday_only=True,
+                initial_capital=100000.0,
+                max_open_positions=1,
+                stop_loss_pct=0.5,
+                take_profit_pct=5.0,
+                trail_trigger_pct=0.3,
+                trail_step_pct=0.1,
+                intraday_square_off_time="15:10",
+                charges_profile="zero",
+                slippage_bps=0.0,
+                fetcher=lambda *a, **kw: bars,
+            )
+            chart = p_engine.get_chart_series(res["run_id"], "SBIN")
+            self.assertIsNotNone(chart)
+            assert chart is not None
+            ind_names = {s["label"] for s in chart["indicators"]}
+            self.assertIn("RollingHigh(15)", ind_names)
+            self.assertIn("RollingLow(15)", ind_names)
+            self.assertIn("VolSMA_15", ind_names)
+            self.assertNotIn("RangeHigh_15", ind_names)
+            self.assertNotIn("RangeLow_15", ind_names)
+
+            markers = chart.get("order_markers") or []
+            actions = [m["action"] for m in markers]
+            self.assertIn("BUY", actions)
+            self.assertIn("SELL", actions)
+
 
 if __name__ == "__main__":
     unittest.main()
+

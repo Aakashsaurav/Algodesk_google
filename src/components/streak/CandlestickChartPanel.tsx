@@ -32,6 +32,15 @@ interface StrategyIndicatorSeries {
   values: Array<number | null>;
 }
 
+interface ChartOrderMarker {
+  bar_index: number;
+  ts_ist: string;
+  kind: 'EN' | 'TP' | 'SL' | 'EX';
+  action?: string;
+  price: number;
+  reason?: string;
+}
+
 interface CandlestickChartPanelProps {
   symbols: string[];
   activeSymbol: string;
@@ -106,11 +115,54 @@ function oscillatorGroupKey(label: string): string {
   return norm.split('(')[0] || norm;
 }
 
-function formatIndicatorVal(val: number): string {
+function formatIndicatorVal(val: number, label = ''): string {
   const abs = Math.abs(val);
+  const isVol = /vol/i.test(label);
+  if (isVol || abs >= 100_000) {
+    return Math.round(val).toLocaleString('en-IN');
+  }
   if (abs >= 1000) return val.toFixed(1);
   if (abs >= 10) return val.toFixed(2);
   return val.toFixed(3);
+}
+
+function formatCompactAxisVal(val: number): string {
+  const abs = Math.abs(val);
+  if (abs >= 10_000_000) return `${(val / 10_000_000).toFixed(2)}Cr`;
+  if (abs >= 100_000) return `${(val / 100_000).toFixed(2)}L`;
+  if (abs >= 10_000) return `${(val / 1_000).toFixed(1)}K`;
+  if (abs >= 1000) return val.toFixed(0);
+  if (abs >= 10) return val.toFixed(1);
+  return val.toFixed(2);
+}
+
+function dedupeIndicatorSeries(seriesList: StrategyIndicatorSeries[]): StrategyIndicatorSeries[] {
+  const out: StrategyIndicatorSeries[] = [];
+  const seriesEqual = (a: Array<number | null>, b: Array<number | null>) => {
+    if (a.length !== b.length) return false;
+    let seenNum = false;
+    for (let i = 0; i < a.length; i += 1) {
+      const va = a[i];
+      const vb = b[i];
+      if (va === null && vb === null) continue;
+      if (va === null || vb === null) return false;
+      if (Math.abs(va - vb) > 1e-6) return false;
+      seenNum = true;
+    }
+    return seenNum;
+  };
+  for (const ind of seriesList) {
+    const dupIdx = out.findIndex((existing) => seriesEqual(existing.values, ind.values));
+    if (dupIdx >= 0) {
+      // Prefer canonical toolkit names like RollingHigh(15) over RangeHigh_15 aliases
+      if (ind.label.includes('(') && !out[dupIdx].label.includes('(')) {
+        out[dupIdx] = { ...out[dupIdx], id: ind.id, label: ind.label };
+      }
+      continue;
+    }
+    out.push(ind);
+  }
+  return out;
 }
 
 export function CandlestickChartPanel({
@@ -130,6 +182,7 @@ export function CandlestickChartPanel({
 }: CandlestickChartPanelProps) {
   const [bars, setBars] = useState<OhlcvBar[]>([]);
   const [strategyIndicators, setStrategyIndicators] = useState<StrategyIndicatorSeries[]>([]);
+  const [chartOrderMarkers, setChartOrderMarkers] = useState<ChartOrderMarker[]>([]);
   const [srZones, setSrZones] = useState<SRZoneSpan[]>([]);
   const [showSupportZones, setShowSupportZones] = useState(true);
   const [showResistanceZones, setShowResistanceZones] = useState(true);
@@ -193,13 +246,17 @@ export function CandlestickChartPanel({
             if (Array.isArray(chartBody.bars) && chartBody.bars.length > 0) {
               const loadedBars: OhlcvBar[] = chartBody.bars;
               const loadedInds: StrategyIndicatorSeries[] = Array.isArray(chartBody.indicators)
-                ? chartBody.indicators
+                ? dedupeIndicatorSeries(chartBody.indicators)
                 : [];
               const loadedZones: SRZoneSpan[] = Array.isArray(chartBody.sr_zones)
                 ? chartBody.sr_zones
                 : [];
+              const loadedOrderMarkers: ChartOrderMarker[] = Array.isArray(chartBody.order_markers)
+                ? chartBody.order_markers
+                : [];
               setBars(loadedBars);
               setStrategyIndicators(loadedInds);
+              setChartOrderMarkers(loadedOrderMarkers);
               setSrZones(loadedZones);
               setUsingStrategyIndicators(true);
               setEnabledIndicators((prev) => {
@@ -221,6 +278,7 @@ export function CandlestickChartPanel({
 
         // Standalone chart (Create Strategy preview or pruned historical run fallback)
         setStrategyIndicators([]);
+        setChartOrderMarkers([]);
         setSrZones([]);
         setUsingStrategyIndicators(false);
 
@@ -444,7 +502,7 @@ export function CandlestickChartPanel({
   // SVG Layout Constants (dynamically extended when strategy uses oscillator sub-panes)
   const svgW = 760;
   const padL = 14;
-  const padR = 66;
+  const padR = 72;
   const padT = 16;
   const padB = 26;
   const volH = 48;
@@ -553,10 +611,19 @@ export function CandlestickChartPanel({
   const chg = activeBar && prevBar ? activeBar.close - prevBar.close : 0;
   const chgPct = activeBar && prevBar && prevBar.close > 0 ? (chg / prevBar.close) * 100 : 0;
 
-  // Map trades to full bar indices for EN / TP / SL / EX markers
+  // Map trades (plus complete backend per-bar order_markers) to full bar indices for EN / TP / SL / EX markers
   const markersByBar = useMemo(() => {
     const map = new Map<number, Array<{ kind: 'EN' | 'TP' | 'SL' | 'EX'; price: number }>>();
-    if (!trades.length || !bars.length) return map;
+    if (!bars.length) return map;
+    const addMarker = (idx: number, kind: 'EN' | 'TP' | 'SL' | 'EX', price: number) => {
+      if (idx < 0 || idx >= bars.length) return;
+      const arr = map.get(idx) || [];
+      if (!arr.some((m) => m.kind === kind)) {
+        arr.push({ kind, price });
+        map.set(idx, arr);
+      }
+    };
+
     const symTrades = trades.filter(
       (t) => !t.symbol || t.symbol.toUpperCase() === activeSymbol.toUpperCase()
     );
@@ -573,27 +640,28 @@ export function CandlestickChartPanel({
     };
     for (const tr of symTrades) {
       const eIdx = findIdx(tr.entry_date);
-      if (eIdx >= 0) {
-        const arr = map.get(eIdx) || [];
-        arr.push({ kind: 'EN', price: tr.entry_price });
-        map.set(eIdx, arr);
-      }
+      if (eIdx >= 0) addMarker(eIdx, 'EN', tr.entry_price);
       const xIdx = findIdx(tr.exit_date);
       if (xIdx >= 0) {
         const reason = (tr.exit_reason || '').toUpperCase();
-        const k =
+        const k: 'TP' | 'SL' | 'EX' =
           reason.includes('TARGET') || reason.includes('TP')
             ? 'TP'
             : reason.includes('STOP') || reason.includes('SL')
               ? 'SL'
               : 'EX';
-        const arr = map.get(xIdx) || [];
-        arr.push({ kind: k, price: tr.exit_price });
-        map.set(xIdx, arr);
+        addMarker(xIdx, k, tr.exit_price);
+      }
+    }
+    for (const om of chartOrderMarkers) {
+      if (om.bar_index >= 0 && om.bar_index < bars.length) {
+        addMarker(om.bar_index, om.kind, om.price);
+      } else if (om.ts_ist) {
+        addMarker(findIdx(om.ts_ist), om.kind, om.price);
       }
     }
     return map;
-  }, [trades, bars, activeSymbol, timeframe]);
+  }, [trades, chartOrderMarkers, bars, activeSymbol, timeframe]);
 
   // Dynamic Y-axis auto-scale based on visible bars AND active price overlays
   const { minP, maxP, maxVol } = useMemo(() => {
@@ -668,14 +736,42 @@ export function CandlestickChartPanel({
     return firstY !== lastY;
   }, [visibleBars]);
 
-  const formatXLabel = (b: OhlcvBar) => {
+  // Build evenly spaced, collision-free X-axis ticks with intraday timestamps
+  const xTicks = useMemo(() => {
+    const n = visibleBars.length;
+    if (n === 0) return [];
     const isIntraday = timeframe.includes('minute');
-    if (isIntraday && visibleBars.length <= 80 && b.ts_ist) {
-      return b.ts_ist.replace('T', ' ').slice(5, 16);
+    const uniqueDays = new Set(visibleBars.map((b) => (b.trade_date || b.ts_ist.slice(0, 10))));
+    const showTime = isIntraday && uniqueDays.size <= 15;
+    const maxTicks = showTime ? 6 : 7;
+    const stride = Math.max(1, Math.ceil((n - 1) / Math.max(1, maxTicks - 1)));
+    const indices: number[] = [];
+    for (let i = 0; i < n; i += stride) {
+      indices.push(i);
     }
-    const d = b.trade_date || b.ts_ist.slice(0, 10);
-    return spansMultiYear ? d.slice(2) : d.slice(5);
-  };
+    const lastIdx = n - 1;
+    if (indices.length > 0 && lastIdx - indices[indices.length - 1] >= Math.max(2, Math.floor(stride * 0.65))) {
+      indices.push(lastIdx);
+    }
+
+    let prevDate = '';
+    return indices.map((i) => {
+      const b = visibleBars[i];
+      const rawDate = (b.trade_date || b.ts_ist.slice(0, 10));
+      const cleanTs = (b.ts_ist || '').replace('T', ' ');
+      const hhmm = cleanTs.length >= 16 ? cleanTs.slice(11, 16) : '';
+      let label: string;
+      if (showTime && hhmm) {
+        label = rawDate !== prevDate ? `${rawDate.slice(5)} ${hhmm}` : hhmm;
+      } else {
+        label = spansMultiYear ? rawDate.slice(2) : rawDate.slice(5);
+      }
+      prevDate = rawDate;
+      const rawX = padL + i * stepX + stepX / 2;
+      const x = Math.max(padL + 30, Math.min(svgW - padR - 30, rawX));
+      return { key: `x-${clampedStart + i}`, x, label };
+    });
+  }, [visibleBars, timeframe, spansMultiYear, padL, padR, stepX, svgW, clampedStart]);
 
   // Visible S&R zone spans filtered by toggle buttons and current viewport
   const visibleSrZones = useMemo(() => {
@@ -1008,7 +1104,7 @@ export function CandlestickChartPanel({
               <span className="h-1.5 w-3 rounded-sm" style={{ backgroundColor: item.color }} />
               <span className="text-slate-400">{item.label}:</span>
               <strong style={{ color: item.color }}>
-                {item.value !== null && Number.isFinite(item.value) ? formatIndicatorVal(item.value) : '—'}
+                {item.value !== null && Number.isFinite(item.value) ? formatIndicatorVal(item.value, item.label) : '—'}
               </strong>
             </span>
           ))}
@@ -1266,22 +1362,36 @@ export function CandlestickChartPanel({
                       <line x1={cx} y1={yHigh} x2={cx} y2={yLow} stroke={color} strokeWidth="1.1" />
                       <rect x={x} y={bodyTop} width={candleW} height={bodyH} fill={color} rx="0.5" />
                       {barMarkers?.map((m, mi) => {
-                        const my = m.kind === 'EN' ? yLow + 12 + mi * 12 : yHigh - 8 - mi * 12;
-                        const fill =
-                          m.kind === 'EN' ? '#38bdf8' : m.kind === 'TP' ? '#10b981' : '#ef4444';
+                        const rawY = m.kind === 'EN' ? yLow + 14 + mi * 14 : yHigh - 10 - mi * 14;
+                        const cy = Math.max(padT + 10, Math.min(padT + priceH - 8, rawY));
+                        const stroke =
+                          m.kind === 'EN' ? '#38bdf8' : m.kind === 'TP' ? '#10b981' : '#f87171';
+                        const bg =
+                          m.kind === 'EN' ? 'rgba(12, 74, 110, 0.92)' : m.kind === 'TP' ? 'rgba(6, 78, 59, 0.92)' : 'rgba(127, 29, 29, 0.92)';
                         return (
-                          <text
-                            key={`m-${mi}`}
-                            x={cx}
-                            y={Math.max(padT + 10, Math.min(padT + priceH - 4, my))}
-                            textAnchor="middle"
-                            fill={fill}
-                            fontSize="9"
-                            fontWeight="700"
-                            fontFamily="IBM Plex Mono, monospace"
-                          >
-                            {m.kind}
-                          </text>
+                          <g key={`m-${mi}`}>
+                            <rect
+                              x={cx - 10}
+                              y={cy - 7}
+                              width={20}
+                              height={13}
+                              rx="3"
+                              fill={bg}
+                              stroke={stroke}
+                              strokeWidth="0.9"
+                            />
+                            <text
+                              x={cx}
+                              y={cy + 2.5}
+                              textAnchor="middle"
+                              fill={stroke}
+                              fontSize="8.5"
+                              fontWeight="700"
+                              fontFamily="IBM Plex Mono, monospace"
+                            >
+                              {m.kind}
+                            </text>
+                          </g>
                         );
                       })}
                     </g>
@@ -1384,7 +1494,7 @@ export function CandlestickChartPanel({
                           fontSize="9"
                           fontFamily="IBM Plex Mono, monospace"
                         >
-                          {formatIndicatorVal(tv)}
+                          {formatCompactAxisVal(tv)}
                         </text>
                       );
                     })}
@@ -1441,6 +1551,21 @@ export function CandlestickChartPanel({
                 );
               })}
 
+              {/* Bottom X-axis labels (rendered BEFORE hover crosshair badge so tooltip never bleeds through) */}
+              {xTicks.map((t) => (
+                <text
+                  key={t.key}
+                  x={t.x}
+                  y={svgH - 8}
+                  textAnchor="middle"
+                  fill="#64748b"
+                  fontSize="9.5"
+                  fontFamily="IBM Plex Mono, monospace"
+                >
+                  {t.label}
+                </text>
+              ))}
+
               {/* Hover crosshair (vertical across price + oscillators, horizontal price guide) */}
               {!isDragging && hoverIdx !== null && visibleBars[hoverIdx] && (
                 <g pointerEvents="none">
@@ -1467,7 +1592,7 @@ export function CandlestickChartPanel({
                       <rect
                         x={svgW - padR + 2}
                         y={hoverPriceY - 9}
-                        width={60}
+                        width={66}
                         height={18}
                         rx="3"
                         fill="#1e293b"
@@ -1486,19 +1611,22 @@ export function CandlestickChartPanel({
                     </>
                   )}
                   <rect
-                    x={Math.min(svgW - padR - 110, Math.max(padL, padL + hoverIdx * stepX - 50))}
+                    x={Math.min(svgW - padR - 114, Math.max(padL, padL + hoverIdx * stepX - 54))}
                     y={svgH - padB + 4}
-                    width={106}
+                    width={112}
                     height={18}
                     rx="3"
-                    fill="#1e293b"
+                    fill="#0f172a"
+                    stroke="#475569"
+                    strokeWidth="0.8"
                   />
                   <text
-                    x={Math.min(svgW - padR - 57, Math.max(padL + 53, padL + hoverIdx * stepX + 3))}
+                    x={Math.min(svgW - padR - 58, Math.max(padL + 56, padL + hoverIdx * stepX + 2))}
                     y={svgH - padB + 16}
                     textAnchor="middle"
-                    fill="#e2e8f0"
+                    fill="#f8fafc"
                     fontSize="9.5"
+                    fontWeight="600"
                     fontFamily="IBM Plex Mono, monospace"
                   >
                     {(visibleBars[hoverIdx].ts_ist || visibleBars[hoverIdx].trade_date)
@@ -1507,26 +1635,6 @@ export function CandlestickChartPanel({
                   </text>
                 </g>
               )}
-
-              {/* Bottom X-axis labels */}
-              {visibleBars.map((b, i) => {
-                const stride = Math.max(1, Math.floor(visibleBars.length / 6));
-                if (i % stride !== 0 && i !== visibleBars.length - 1) return null;
-                const x = padL + i * stepX + stepX / 2;
-                return (
-                  <text
-                    key={`x-${clampedStart + i}`}
-                    x={x}
-                    y={svgH - 8}
-                    textAnchor="middle"
-                    fill="#64748b"
-                    fontSize="9.5"
-                    fontFamily="IBM Plex Mono, monospace"
-                  >
-                    {formatXLabel(b)}
-                  </text>
-                );
-              })}
             </svg>
 
             {/* Interactive Timeline Scrubber / Pan Bar */}
