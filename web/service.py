@@ -118,6 +118,7 @@ class BrokerHubService:
         self._cached_snapshots: Dict[str, BrokerHealthSnapshot] = {}
         self._capture_sessions: Dict[str, _AutoCaptureSession] = {}
         self._boot_ws_timer: Optional[threading.Timer] = None
+        self._operator_services_started: bool = False
         try:
             scanner_alerts_manager.set_provider_fn(
                 lambda: str((self._store.load() or {}).get("data_connection") or config.ACTIVE_DATA_CONNECTION or "yfinance").strip().lower()
@@ -1303,14 +1304,50 @@ class BrokerHubService:
         bootstrap_code: Optional[str] = None,
         client_key: str = "local",
     ) -> Dict[str, Any]:
-        return security_manager.claim_passcode(
+        res = security_manager.claim_passcode(
             passcode,
             bootstrap_code=bootstrap_code,
             client_key=client_key,
         )
+        self.on_operator_authenticated()
+        return res
 
     def login_admin(self, passcode: str, *, client_key: str = "local") -> Dict[str, Any]:
-        return security_manager.login(passcode, client_key=client_key)
+        res = security_manager.login(passcode, client_key=client_key)
+        self.on_operator_authenticated()
+        return res
+
+    def on_operator_authenticated(self) -> None:
+        """Start deferred broker market-data services once an operator session is authenticated."""
+        if self._operator_services_started:
+            return
+        self._start_operator_market_services(delay_ws_sec=1.0)
+
+    def _start_operator_market_services(self, *, delay_ws_sec: float = 3.0) -> None:
+        """Start persisted scanner alert scheduler and intraday WS hub (idempotent)."""
+        with self._lock:
+            if self._operator_services_started:
+                return
+            self._operator_services_started = True
+
+        try:
+            scanner_alerts_manager._maybe_start_scheduler_if_active()
+        except Exception as exc:
+            logger.debug("Scanner alert scheduler startup note: %s", exc)
+
+        # Defer heavy Nifty 500 instrument/backfill boot slightly so initial page requests
+        # complete without CPU or SQLite I/O contention.
+        try:
+            with self._lock:
+                if self._boot_ws_timer is not None:
+                    self._boot_ws_timer.cancel()
+                timer = threading.Timer(max(0.0, float(delay_ws_sec)), self._maybe_boot_intraday_ws_hub)
+                timer.name = "algodesk-intraday-ws-boot"
+                timer.daemon = True
+                self._boot_ws_timer = timer
+            timer.start()
+        except Exception as exc:
+            logger.debug("Deferred intraday WS hub boot skipped: %s", exc)
 
     def get_telegram_settings(self) -> Dict[str, Any]:
         return {"ok": True, **telegram_notifier.get_status()}
@@ -1412,31 +1449,47 @@ class BrokerHubService:
         except Exception as exc:
             logger.warning("Startup reconciliation note: %s", exc)
 
-        # Resume persisted scanner alerts scheduler after HTTP server is already bound
+        # Do NOT open broker WebSockets or start scanner alert feeds before an operator logs in
+        # whenever authentication is enforced (prevents premature broker handshakes on boot).
+        auth_enforced = False
+        has_active_session = False
         try:
-            scanner_alerts_manager._maybe_start_scheduler_if_active()
+            auth_enforced = bool(security_manager.is_auth_enforced())
+            if auth_enforced:
+                has_active_session = int(security_manager.status().get("active_sessions") or 0) > 0
         except Exception as exc:
-            logger.debug("Scanner alert scheduler startup note: %s", exc)
+            logger.debug("Auth status check during background boot note: %s", exc)
 
-        # Defer heavy Nifty 500 instrument/backfill boot slightly so Vite and initial health checks
-        # complete without CPU or SQLite I/O contention on container cold start.
-        try:
-            if self._boot_ws_timer is not None:
-                self._boot_ws_timer.cancel()
-            timer = threading.Timer(3.0, self._maybe_boot_intraday_ws_hub)
-            timer.name = "algodesk-intraday-ws-boot"
-            timer.daemon = True
-            self._boot_ws_timer = timer
-            timer.start()
-        except Exception as exc:
-            logger.debug("Deferred intraday WS hub boot skipped: %s", exc)
+        if (not auth_enforced) or has_active_session:
+            self._start_operator_market_services(delay_ws_sec=3.0)
+        else:
+            logger.debug(
+                "Broker market-data feeds & scanner alerts deferred until operator signs in."
+            )
 
     def stop_background_services(self) -> None:
-        """Cleanly stop headless background threads on server shutdown."""
+        """Cleanly stop headless background threads and broker feeds on server shutdown."""
+        with self._lock:
+            self._operator_services_started = False
+            timer = self._boot_ws_timer
+            self._boot_ws_timer = None
         try:
-            if self._boot_ws_timer is not None:
-                self._boot_ws_timer.cancel()
-                self._boot_ws_timer = None
+            if timer is not None:
+                timer.cancel()
+        except Exception:
+            pass
+        try:
+            scanner_alerts_manager.stop_scheduler()
+        except Exception:
+            pass
+        try:
+            from core.intraday_ws_hub import intraday_ws_hub
+
+            intraday_ws_hub.stop()
+        except Exception:
+            pass
+        try:
+            feed_manager._broker_ws.stop_all()
         except Exception:
             pass
         try:

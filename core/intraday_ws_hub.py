@@ -42,6 +42,24 @@ logger = logging.getLogger(__name__)
 _MARKET_OPEN_MIN = 9 * 60 + 15   # 09:15 IST
 _MARKET_CLOSE_MIN = 15 * 60 + 30  # 15:30 IST (last 1m bar starts at 15:29)
 _LAST_1M_BAR_MIN = 15 * 60 + 29
+_WS_PREOPEN_MIN = 8 * 60          # 08:00 IST (subscribe live WS ready for 09:15 open)
+_WS_POSTCLOSE_MIN = 15 * 60 + 35  # 15:35 IST (flush & release live WS after NSE close)
+
+
+def _is_trading_day(d: date) -> bool:
+    return d.weekday() < 5 and not is_exchange_holiday(d, "NSE")
+
+
+def _should_subscribe_live_ws(now_ist: datetime) -> bool:
+    """
+    True only during the NSE live/pre-open WebSocket window (08:00..15:35 IST on
+    non-holiday weekdays). Avoids opening idle broker WebSockets on weekends,
+    exchange holidays, or overnight after market close.
+    """
+    if not _is_trading_day(now_ist.date()):
+        return False
+    cur_min = now_ist.hour * 60 + now_ist.minute
+    return _WS_PREOPEN_MIN <= cur_min <= _WS_POSTCLOSE_MIN
 
 
 def _now_ist() -> datetime:
@@ -166,6 +184,7 @@ class Nifty500IntradayWSHub:
 
         self._lock = threading.RLock()
         self._active = False
+        self._ws_subscribed = False
         self._broker_id: str = ""
         self._active_date: str = ""
         self._universe_symbols: List[str] = []
@@ -300,16 +319,32 @@ class Nifty500IntradayWSHub:
             # Cancel any previous backfill pass before starting a fresh gap check
             self._backfill_cancel.set()
 
-        # Subscribe ALL Nifty 500 stocks onto the persistent Broker WebSocket immediately
-        # so ticks arriving right after login are captured with zero missed minutes.
+        # Subscribe ALL Nifty 500 stocks onto the persistent Broker WebSocket ONLY during
+        # the NSE live/pre-open trading window (08:00-15:35 IST on trading weekdays).
+        # On weekends, exchange holidays, or after market close, do NOT open an idle WS.
         subs = [
             {"symbol": s, "exchange": "NSE", "instrument_type": "EQUITY"}
             for s in resolved_syms
         ]
-        try:
-            self._feed.ensure_nifty500_ws(bid, subs)
-        except Exception as exc:
-            logger.warning("Failed to subscribe Nifty 500 on %s WebSocket: %s", bid, exc)
+        should_ws = _should_subscribe_live_ws(now_dt)
+        if should_ws:
+            try:
+                subscribed = bool(self._feed.ensure_nifty500_ws(bid, subs))
+                with self._lock:
+                    self._ws_subscribed = subscribed
+            except Exception as exc:
+                with self._lock:
+                    self._ws_subscribed = False
+                logger.warning("Failed to subscribe Nifty 500 on %s WebSocket: %s", bid, exc)
+        else:
+            with self._lock:
+                was_sub = self._ws_subscribed
+                self._ws_subscribed = False
+            if was_sub:
+                try:
+                    self._feed.release_nifty500_ws(broker_id=bid)
+                except Exception as exc:
+                    logger.debug("release_nifty500_ws off-hours error: %s", exc)
 
         # Ensure background minute-rollover + disk-flusher thread is running
         self._start_background_loop()
@@ -361,6 +396,7 @@ class Nifty500IntradayWSHub:
                 return {"ok": True, "skipped": True}
             self._backfill_cancel.set()
             self._active = False
+            self._ws_subscribed = False
             self._last_logout_ist = now_dt.isoformat(timespec="seconds")
             # Finalize any elapsed forming bars before flushing, and clear partial forming bar
             # (on re-login, Step 2 will cleanly backfill the interrupted minute & gap!)
@@ -379,9 +415,19 @@ class Nifty500IntradayWSHub:
         return {"ok": True, **self.status()}
 
     def stop(self) -> None:
+        with self._lock:
+            bid = self._broker_id
+            was_sub = self._ws_subscribed
+            self._ws_subscribed = False
+            self._active = False
         self._stop_ev.set()
         self._backfill_cancel.set()
         self.flush_dirty_bars()
+        if was_sub:
+            try:
+                self._feed.release_nifty500_ws(broker_id=bid or None)
+            except Exception:
+                pass
 
     # ── Step 1 & Step 2 Gap Backfill Worker ───────────────────────────────
 
@@ -443,11 +489,24 @@ class Nifty500IntradayWSHub:
                 self._backfill_done = len(symbols)
                 self._backfill_running = False
                 self._last_backfill_finished_ist = _now_ist().isoformat(timespec="seconds")
-            logger.info(
-                "Nifty500IntradayWSHub (%s): login before 09:16 IST or non-trading day — 0 backfill API calls; %d symbols subscribed via WS.",
-                bid.upper(),
-                len(symbols),
-            )
+                ws_sub = self._ws_subscribed
+            if not _is_trading_day(today_d):
+                logger.info(
+                    "Nifty500IntradayWSHub (%s): non-trading day (%s) — 0 backfill API calls; live WS subscription skipped.",
+                    bid.upper(),
+                    today_iso,
+                )
+            elif ws_sub:
+                logger.info(
+                    "Nifty500IntradayWSHub (%s): pre-open login before 09:16 IST — 0 backfill API calls; %d symbols subscribed via WS.",
+                    bid.upper(),
+                    len(symbols),
+                )
+            else:
+                logger.info(
+                    "Nifty500IntradayWSHub (%s): off-hours login before 08:00 IST — 0 backfill API calls; live WS subscription deferred until pre-open.",
+                    bid.upper(),
+                )
             return
 
         # Ensure broker instrument master is loaded once before parallel workers start
@@ -915,11 +974,40 @@ class Nifty500IntradayWSHub:
     def _background_loop(self) -> None:
         while not self._stop_ev.wait(self._flush_interval_sec):
             try:
+                now_dt = _now_ist()
+                should_ws = _should_subscribe_live_ws(now_dt)
+                action: Optional[Tuple[str, str, List[Dict[str, str]]]] = None
                 with self._lock:
                     if not self._active:
                         continue
-                    self._rollover_elapsed_bars_locked(_now_ist())
+                    self._rollover_elapsed_bars_locked(now_dt)
+                    bid = self._broker_id
+                    if bid and self._universe_symbols:
+                        if should_ws and not self._ws_subscribed:
+                            subs = [
+                                {"symbol": s, "exchange": "NSE", "instrument_type": "EQUITY"}
+                                for s in self._universe_symbols
+                            ]
+                            action = ("subscribe", bid, subs)
+                        elif not should_ws and self._ws_subscribed:
+                            action = ("release", bid, [])
                 self.flush_dirty_bars()
+                if action is not None:
+                    kind, bid, subs = action
+                    if kind == "subscribe":
+                        try:
+                            ok = bool(self._feed.ensure_nifty500_ws(bid, subs))
+                            with self._lock:
+                                self._ws_subscribed = ok
+                        except Exception as exc:
+                            logger.debug("Nifty500IntradayWSHub auto-subscribe skipped (%s): %s", bid, exc)
+                    elif kind == "release":
+                        with self._lock:
+                            self._ws_subscribed = False
+                        try:
+                            self._feed.release_nifty500_ws(broker_id=bid)
+                        except Exception as exc:
+                            logger.debug("Nifty500IntradayWSHub post-close release note (%s): %s", bid, exc)
             except Exception as exc:
                 logger.debug("Nifty500IntradayWSHub background loop error: %s", exc)
 
@@ -1026,6 +1114,7 @@ class Nifty500IntradayWSHub:
         with self._lock:
             return {
                 "active": self._active,
+                "ws_subscribed": self._ws_subscribed,
                 "broker_id": self._broker_id,
                 "active_date": self._active_date,
                 "universe_count": len(self._universe_symbols),

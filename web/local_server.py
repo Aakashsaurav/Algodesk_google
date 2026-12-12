@@ -85,8 +85,10 @@ class _StdlibBrokerHandler(BaseHTTPRequestHandler):
         if not is_ws and not security_manager.is_protected_request(method, path):
             return True
         if is_ws and not security_manager.is_auth_enforced():
+            hub_service.on_operator_authenticated()
             return True
         if security_manager.verify_bearer(self.headers.get("Authorization")):
+            hub_service.on_operator_authenticated()
             return True
         if is_ws:
             raw_proto = self.headers.get("Sec-WebSocket-Protocol") or ""
@@ -95,10 +97,12 @@ class _StdlibBrokerHandler(BaseHTTPRequestHandler):
                 if part.startswith("bearer."):
                     tok = part[7:].strip()
                     if tok and security_manager.verify_raw_token(tok):
+                        hub_service.on_operator_authenticated()
                         return True
         if (is_ws or path == "/api/live/stream") and query:
             raw_tok = (query.get("token") or [""])[0]
             if raw_tok and security_manager.verify_raw_token(raw_tok):
+                hub_service.on_operator_authenticated()
                 return True
         self._send_json(
             401,

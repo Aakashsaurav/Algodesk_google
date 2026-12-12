@@ -826,5 +826,150 @@ padding:8px;
         self.assertEqual(stale_rest["status"], "stale")
 
 
+class TestBootAuthAndOffHoursWSHardening(unittest.TestCase):
+    def test_non_trading_day_weekend_skips_live_ws_and_backfill(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            hist = HistoricalDataManager(db_path=Path(tmpdir) / "hist.db")
+            feed = _FakeFeedForHub()
+            hub = Nifty500IntradayWSHub(hist_manager=hist, feed_manager=feed, flush_interval_sec=60.0)
+            sat_evening = datetime(2026, 12, 12, 19, 12, 15, tzinfo=IST_TZ)  # Saturday
+            sun_morning = datetime(2026, 12, 13, 10, 30, 0, tzinfo=IST_TZ)   # Sunday
+            api_calls = []
+
+            def fetcher(sym, exch, g_start, g_end):
+                api_calls.append((sym, g_start, g_end))
+                return []
+
+            try:
+                res_sat = hub.on_broker_login(
+                    "upstox",
+                    symbols=["RELIANCE", "TCS"],
+                    now_ist=sat_evening,
+                    blocking=True,
+                    intraday_fetcher=fetcher,
+                )
+                self.assertTrue(res_sat["ok"])
+                self.assertFalse(res_sat["ws_subscribed"])
+                self.assertEqual(feed.subscribed_symbols, [])
+                self.assertEqual(len(api_calls), 0)
+
+                res_sun = hub.on_broker_login(
+                    "upstox",
+                    symbols=["RELIANCE", "TCS"],
+                    now_ist=sun_morning,
+                    blocking=True,
+                    intraday_fetcher=fetcher,
+                )
+                self.assertTrue(res_sun["ok"])
+                self.assertFalse(res_sun["ws_subscribed"])
+                self.assertEqual(feed.subscribed_symbols, [])
+                self.assertEqual(len(api_calls), 0)
+            finally:
+                hub.stop()
+
+    def test_weekday_off_hours_skips_live_ws_subscription(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            hist = HistoricalDataManager(db_path=Path(tmpdir) / "hist.db")
+            feed = _FakeFeedForHub()
+            hub = Nifty500IntradayWSHub(hist_manager=hist, feed_manager=feed, flush_interval_sec=60.0)
+            fri_early = datetime(2026, 12, 11, 6, 30, 0, tzinfo=IST_TZ)   # Friday before 08:00
+            fri_night = datetime(2026, 12, 11, 19, 12, 0, tzinfo=IST_TZ)  # Friday after 15:35
+            api_calls = []
+
+            def fetcher(sym, exch, g_start, g_end):
+                api_calls.append((sym, g_start.strftime("%H:%M"), g_end.strftime("%H:%M")))
+                return []
+
+            try:
+                res_early = hub.on_broker_login(
+                    "upstox",
+                    symbols=["RELIANCE"],
+                    now_ist=fri_early,
+                    blocking=True,
+                    intraday_fetcher=fetcher,
+                )
+                self.assertFalse(res_early["ws_subscribed"])
+                self.assertEqual(feed.subscribed_symbols, [])
+                self.assertEqual(len(api_calls), 0)
+
+                res_night = hub.on_broker_login(
+                    "upstox",
+                    symbols=["RELIANCE"],
+                    now_ist=fri_night,
+                    blocking=True,
+                    intraday_fetcher=fetcher,
+                )
+                self.assertFalse(res_night["ws_subscribed"])
+                self.assertEqual(feed.subscribed_symbols, [])
+                # Post-close weekday still allows session backfill of 09:15..15:29 without opening idle live WS
+                self.assertEqual(len(api_calls), 1)
+                self.assertEqual(api_calls[0][1:], ("09:15", "15:29"))
+            finally:
+                hub.stop()
+
+    def test_scanner_alerts_off_hours_and_weekend_skip_broker_ws_and_polling(self) -> None:
+        import screener.alerts as alerts_mod
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            store = Path(tmpdir) / "alerts.json"
+            mgr = ScannerAlertsManager(store_file=store)
+            sat_evening = datetime(2026, 12, 12, 19, 12, 13, tzinfo=IST_TZ)
+
+            # _is_sub_due must NOT re-poll on a weekend once checked previously
+            sub = {
+                "id": "sa-test1",
+                "status": "ACTIVE",
+                "frequency_sec": 60,
+                "last_checked_ist": "2026-12-11T15:36:00+05:30",
+            }
+            self.assertFalse(mgr._is_sub_due(sub, sat_evening))
+
+            # _refresh_alerts_ws_scope must release (never subscribe) outside NSE WS window
+            fake_fm = MagicMock()
+            with (
+                patch("screener.alerts._is_nse_ws_window_ist", return_value=False),
+                patch("core.feed_manager.feed_manager", fake_fm),
+            ):
+                mgr._refresh_alerts_ws_scope(provider="upstox")
+                # Wait briefly for the daemon sync thread
+                deadline = time.time() + 2.0
+                while time.time() < deadline and not fake_fm.release_alerts_ws.called:
+                    time.sleep(0.02)
+                fake_fm.ensure_alerts_ws.assert_not_called()
+                fake_fm.release_alerts_ws.assert_called()
+
+            self.assertFalse(alerts_mod._is_nse_ws_window_ist(sat_evening))
+            self.assertTrue(alerts_mod._is_nse_ws_window_ist(datetime(2026, 12, 11, 8, 30, 0, tzinfo=IST_TZ)))
+            self.assertFalse(alerts_mod._is_nse_ws_window_ist(datetime(2026, 12, 11, 19, 12, 0, tzinfo=IST_TZ)))
+
+    def test_boot_defers_broker_ws_and_alerts_until_operator_login(self) -> None:
+        from web.service import BrokerHubService
+
+        svc = BrokerHubService()
+        try:
+            with (
+                patch("web.service.security_manager.is_auth_enforced", return_value=True),
+                patch("web.service.security_manager.ensure_bootstrap_code"),
+                patch("web.service.security_manager.status", return_value={"active_sessions": 0}),
+                patch("web.service.risk_watchdog.start"),
+                patch("web.service.deployment_manager.reconcile_startup"),
+                patch("web.service.scanner_alerts_manager._maybe_start_scheduler_if_active") as mock_alerts_start,
+                patch.object(svc, "_maybe_boot_intraday_ws_hub") as mock_boot_ws,
+            ):
+                svc.start_background_services()
+                self.assertFalse(svc._operator_services_started)
+                self.assertIsNone(svc._boot_ws_timer)
+                mock_alerts_start.assert_not_called()
+                mock_boot_ws.assert_not_called()
+
+                # Once the operator authenticates, deferred market services activate immediately
+                svc.on_operator_authenticated()
+                self.assertTrue(svc._operator_services_started)
+                mock_alerts_start.assert_called_once()
+                self.assertIsNotNone(svc._boot_ws_timer)
+        finally:
+            svc.stop_background_services()
+
+
 if __name__ == "__main__":
     unittest.main()

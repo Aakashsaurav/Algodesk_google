@@ -261,9 +261,11 @@ def create_app() -> FastAPI:
 
     def _ws_authorized(websocket: WebSocket) -> bool:
         if not security_manager.is_auth_enforced():
+            hub_service.on_operator_authenticated()
             return True
         auth_hdr = websocket.headers.get("authorization")
         if auth_hdr and security_manager.verify_bearer(auth_hdr):
+            hub_service.on_operator_authenticated()
             return True
         raw_proto = websocket.headers.get("sec-websocket-protocol") or ""
         for item in raw_proto.split(","):
@@ -271,9 +273,13 @@ def create_app() -> FastAPI:
             if part.startswith("bearer."):
                 tok = part[7:].strip()
                 if tok and security_manager.verify_raw_token(tok):
+                    hub_service.on_operator_authenticated()
                     return True
         q_tok = websocket.query_params.get("token")
-        return bool(q_tok and security_manager.verify_raw_token(q_tok))
+        if q_tok and security_manager.verify_raw_token(q_tok):
+            hub_service.on_operator_authenticated()
+            return True
+        return False
 
     @app.middleware("http")
     async def _bearer_auth_middleware(request: Request, call_next):
@@ -291,6 +297,7 @@ def create_app() -> FastAPI:
                         "auth_required": True,
                     },
                 )
+            hub_service.on_operator_authenticated()
         return await call_next(request)
 
     @app.get("/", response_class=HTMLResponse)

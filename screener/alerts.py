@@ -21,6 +21,7 @@ from typing import Any, Callable, Dict, List, Optional, Set
 
 from baskets.store import basket_store
 from config import IST_TZ, config
+from core.calendar import is_exchange_holiday
 from screener.engine import ScreenerEngine, screener_engine
 
 logger = logging.getLogger(__name__)
@@ -30,12 +31,27 @@ def _now_ist() -> str:
     return datetime.now(tz=IST_TZ).isoformat(timespec="seconds")
 
 
+def _is_nse_trading_day(now_dt: Optional[datetime] = None) -> bool:
+    dt = now_dt or datetime.now(tz=IST_TZ)
+    d = dt.date()
+    return d.weekday() < 5 and not is_exchange_holiday(d, "NSE")
+
+
 def _is_nse_market_hours_ist(now_dt: Optional[datetime] = None) -> bool:
     dt = now_dt or datetime.now(tz=IST_TZ)
-    if dt.weekday() >= 5:
+    if not _is_nse_trading_day(dt):
         return False
     mins = dt.hour * 60 + dt.minute
     return (9 * 60 + 15) <= mins <= (15 * 60 + 35)
+
+
+def _is_nse_ws_window_ist(now_dt: Optional[datetime] = None) -> bool:
+    """True only during NSE pre-open + live market hours (08:00..15:35 IST on trading weekdays)."""
+    dt = now_dt or datetime.now(tz=IST_TZ)
+    if not _is_nse_trading_day(dt):
+        return False
+    mins = dt.hour * 60 + dt.minute
+    return (8 * 60) <= mins <= (15 * 60 + 35)
 
 
 class ScannerAlertsManager:
@@ -57,6 +73,7 @@ class ScannerAlertsManager:
         self._sched_stop = threading.Event()
         self._sched_thread: Optional[threading.Thread] = None
         self._in_flight: Set[str] = set()
+        self._ws_window_active: Optional[bool] = None
         self._ensure_file()
 
     def set_provider_fn(self, fn: Optional[Callable[[], str]]) -> None:
@@ -86,11 +103,16 @@ class ScannerAlertsManager:
 
         def _sync() -> None:
             try:
+                from core.feed_manager import feed_manager
+
+                # Never open a live broker WebSocket on weekends, NSE holidays, or outside 08:00-15:35 IST
+                if not _is_nse_ws_window_ist():
+                    feed_manager.release_alerts_ws()
+                    return
+
                 with self._lock:
                     data = self._read_locked()
                     active_subs = [s for s in data["subscriptions"] if s.get("status") == "ACTIVE"]
-
-                from core.feed_manager import feed_manager
 
                 if not active_subs:
                     feed_manager.release_alerts_ws()
@@ -159,8 +181,16 @@ class ScannerAlertsManager:
             self._sched_stop.set()
             t = self._sched_thread
             self._sched_thread = None
+            self._ws_window_active = None
         if t is not None and t.is_alive() and t is not threading.current_thread():
             t.join(timeout=2.0)
+        if self._scan_runner is None:
+            try:
+                from core.feed_manager import feed_manager
+
+                feed_manager.release_alerts_ws()
+            except Exception:
+                pass
 
     def _maybe_start_scheduler_if_active(self) -> None:
         with self._lock:
@@ -186,12 +216,15 @@ class ScannerAlertsManager:
         if elapsed < freq:
             return False
 
-        # Outside unit tests (when real market data is queried), avoid polling every 60s overnight/weekends
-        # once a post-close check has already been performed for the session.
+        # Outside unit tests (when real market data is queried), avoid polling overnight or on
+        # weekends/exchange holidays once a check has already been performed.
         if self._scan_runner is None and not _is_nse_market_hours_ist(now_dt):
+            if not _is_nse_trading_day(now_dt):
+                # Weekend or NSE holiday: never re-poll repeatedly once last_checked_ist exists
+                return False
             if last_dt.date() == now_dt.date() and (last_dt.hour > 15 or (last_dt.hour == 15 and last_dt.minute >= 35)):
                 return False
-            # Allow at most one off-hours refresh every 15 minutes if no post-close check yet
+            # Allow at most one off-hours refresh every 15 minutes on a trading weekday if no post-close check yet
             if elapsed < 900:
                 return False
         return True
@@ -200,6 +233,11 @@ class ScannerAlertsManager:
         while not stop_ev.is_set():
             try:
                 now_dt = datetime.now(tz=IST_TZ)
+                in_ws_window = _is_nse_ws_window_ist(now_dt)
+                if self._ws_window_active is not None and in_ws_window != self._ws_window_active:
+                    self._refresh_alerts_ws_scope()
+                self._ws_window_active = in_ws_window
+
                 with self._lock:
                     data = self._read_locked()
                     subs = list(data["subscriptions"])
