@@ -1,6 +1,11 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { apiFetch, createAuthenticatedWebSocket } from '../utils/authClient';
 import {
+  DEFAULT_RISK_LIMITS_POLICY,
+  type RiskEvaluationResponse,
+  type RiskLimitsUpdateRequest,
+} from '../types/riskPolicy.generated';
+import {
   Activity,
   AlertCircle,
   BarChart3,
@@ -226,7 +231,18 @@ interface ScreenerResultPayload {
   minor_count?: number;
   missing_data_count?: number;
   missing_data?: MissingDataEntry[];
+  adjustment_mode?: string;
   price_adjustment_note?: string;
+  data_adjustment?: {
+    mode: string;
+    mode_label?: string;
+    status: string;
+    status_label?: string;
+    as_of_date?: string | null;
+    corporate_actions_as_of?: string | null;
+    actions_applied_count?: number;
+    dataset_hash?: string;
+  };
   api_calls_made: number;
   existing_days_skipped: number;
   generated_at_ist: string;
@@ -261,6 +277,19 @@ interface BacktestResultPayload {
   storage_backend?: string;
   from_date: string;
   to_date: string;
+  as_of_date?: string;
+  adjustment_mode?: string;
+  dataset_hash?: string;
+  data_adjustment?: {
+    mode: string;
+    mode_label?: string;
+    status: string;
+    status_label?: string;
+    as_of_date?: string | null;
+    corporate_actions_as_of?: string | null;
+    actions_applied_count?: number;
+    dataset_hash?: string;
+  };
   bars_evaluated: number;
   api_calls_made: number;
   existing_days_skipped: number;
@@ -270,47 +299,12 @@ interface BacktestResultPayload {
   total_return_pct: number;
   cagr_pct: number | null;
   max_drawdown_pct: number;
-  sharpe_ratio: number;
+  sharpe_ratio: number | null;
   total_trades: number;
   win_rate_pct: number;
   profit_factor: number;
   equity_curve: EquityCurvePoint[];
   trades: BacktestTrade[];
-}
-
-interface RiskLimitsConfig {
-  total_capital_inr: number;
-  max_capital_per_trade_pct: number;
-  max_daily_loss_inr: number;
-  max_open_positions: number;
-  max_gross_exposure_inr: number;
-  auto_engage_kill_switch: boolean;
-  updated_at_ist: string | null;
-}
-
-interface RiskEvaluationPayload {
-  ok: boolean;
-  trading_broker: string;
-  broker_connected: boolean;
-  broker_note: string;
-  limits: RiskLimitsConfig;
-  telemetry: {
-    capital_base_inr: number;
-    available_margin_inr: number;
-    used_margin_inr: number;
-    open_positions_count: number;
-    open_orders_count: number;
-    gross_exposure_inr: number;
-    exposure_utilization_pct: number;
-    daily_pnl_inr: number;
-    daily_loss_inr: number;
-    daily_loss_utilization_pct: number;
-    max_single_position_pct: number;
-  };
-  breaches: Array<{ rule: string; severity: string; message: string }>;
-  status: 'HEALTHY' | 'STANDBY' | 'BREACHED';
-  kill_switch_auto_triggered: boolean;
-  evaluated_at_ist: string;
 }
 
 interface AsyncJobStatus {
@@ -616,15 +610,16 @@ export function AnalyticsConsole({
   const [btResult, setBtResult] = useState<BacktestResultPayload | null>(null);
 
   // Risk Console state
-  const [riskData, setRiskData] = useState<RiskEvaluationPayload | null>(null);
+  const [riskData, setRiskData] = useState<RiskEvaluationResponse | null>(null);
   const [riskBusy, setRiskBusy] = useState<boolean>(false);
   const [riskFeedback, setRiskFeedback] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
-  const [limTotalCap, setLimTotalCap] = useState<string>('500000');
-  const [limPerTradePct, setLimPerTradePct] = useState<string>('15');
-  const [limDailyLoss, setLimDailyLoss] = useState<string>('15000');
-  const [limMaxPos, setLimMaxPos] = useState<string>('5');
-  const [limMaxExp, setLimMaxExp] = useState<string>('400000');
-  const [limAutoKill, setLimAutoKill] = useState<boolean>(true);
+  const [limTotalCap, setLimTotalCap] = useState<string>(String(DEFAULT_RISK_LIMITS_POLICY.total_capital_inr));
+  const [limPerTradePct, setLimPerTradePct] = useState<string>(String(DEFAULT_RISK_LIMITS_POLICY.max_capital_per_trade_pct));
+  const [limDailyLoss, setLimDailyLoss] = useState<string>(String(DEFAULT_RISK_LIMITS_POLICY.max_daily_loss_inr));
+  const [limMaxPos, setLimMaxPos] = useState<string>(String(DEFAULT_RISK_LIMITS_POLICY.max_open_positions));
+  const [limMaxExp, setLimMaxExp] = useState<string>(String(DEFAULT_RISK_LIMITS_POLICY.max_gross_exposure_inr));
+  const [limMarginBuffer, setLimMarginBuffer] = useState<string>(String(DEFAULT_RISK_LIMITS_POLICY.min_margin_buffer_pct));
+  const [limAutoKill, setLimAutoKill] = useState<boolean>(DEFAULT_RISK_LIMITS_POLICY.auto_engage_kill_switch);
 
   const fetchAnalyticsMeta = useCallback(async (forceReload = false) => {
     setMetaLoading(true);
@@ -939,7 +934,7 @@ export function AnalyticsConsole({
     try {
       const res = await apiFetch('/api/analytics/risk');
       if (!res.ok) return;
-      const body = (await res.json()) as RiskEvaluationPayload;
+      const body = (await res.json()) as RiskEvaluationResponse;
       setRiskData(body);
       if (body.limits) {
         setLimTotalCap(String(body.limits.total_capital_inr));
@@ -947,6 +942,7 @@ export function AnalyticsConsole({
         setLimDailyLoss(String(body.limits.max_daily_loss_inr));
         setLimMaxPos(String(body.limits.max_open_positions));
         setLimMaxExp(String(body.limits.max_gross_exposure_inr));
+        setLimMarginBuffer(String(body.limits.min_margin_buffer_pct));
         setLimAutoKill(Boolean(body.limits.auto_engage_kill_switch));
       }
     } catch {
@@ -1100,23 +1096,34 @@ export function AnalyticsConsole({
     setRiskBusy(true);
     setRiskFeedback(null);
     try {
+      const payload: RiskLimitsUpdateRequest = {
+        total_capital_inr: Number(limTotalCap),
+        max_capital_per_trade_pct: Number(limPerTradePct),
+        max_daily_loss_inr: Number(limDailyLoss),
+        max_open_positions: Number(limMaxPos),
+        max_gross_exposure_inr: Number(limMaxExp),
+        min_margin_buffer_pct: Number(limMarginBuffer),
+        auto_engage_kill_switch: limAutoKill,
+      };
       const res = await apiFetch('/api/analytics/risk', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          total_capital_inr: Number(limTotalCap),
-          max_capital_per_trade_pct: Number(limPerTradePct),
-          max_daily_loss_inr: Number(limDailyLoss),
-          max_open_positions: Number(limMaxPos),
-          max_gross_exposure_inr: Number(limMaxExp),
-          auto_engage_kill_switch: limAutoKill,
-        }),
+        body: JSON.stringify(payload),
       });
-      const body = (await res.json().catch(() => ({}))) as RiskEvaluationPayload & { detail?: string };
+      const body = (await res.json().catch(() => ({}))) as RiskEvaluationResponse & { detail?: string };
       if (!res.ok) {
         throw new Error(body.detail || 'Failed to update risk limits.');
       }
       setRiskData(body);
+      if (body.limits) {
+        setLimTotalCap(String(body.limits.total_capital_inr));
+        setLimPerTradePct(String(body.limits.max_capital_per_trade_pct));
+        setLimDailyLoss(String(body.limits.max_daily_loss_inr));
+        setLimMaxPos(String(body.limits.max_open_positions));
+        setLimMaxExp(String(body.limits.max_gross_exposure_inr));
+        setLimMarginBuffer(String(body.limits.min_margin_buffer_pct));
+        setLimAutoKill(Boolean(body.limits.auto_engage_kill_switch));
+      }
       setRiskFeedback({
         type: body.breaches.length > 0 ? 'err' : 'ok',
         text:
@@ -1989,6 +1996,14 @@ export function AnalyticsConsole({
                       {scResult.resampled && scResult.base_timeframe
                         ? ` · ${scResult.timeframe} resampled from ${scResult.base_timeframe}`
                         : ` · ${scResult.timeframe}`}
+                      {scResult.data_adjustment
+                        ? ` · Data: ${scResult.data_adjustment.status_label || scResult.data_adjustment.mode}`
+                        : scResult.adjustment_mode
+                          ? ` · Data: ${scResult.adjustment_mode}`
+                          : ''}
+                      {scResult.data_adjustment?.corporate_actions_as_of
+                        ? ` (CA as of ${scResult.data_adjustment.corporate_actions_as_of})`
+                        : ''}
                       {' · '}API Calls: {scResult.api_calls_made} · Cached Days Skipped: {scResult.existing_days_skipped}
                     </span>
                   </div>
@@ -2907,6 +2922,42 @@ export function AnalyticsConsole({
 
           {btResult && (
             <div className="space-y-4 border-t border-slate-800 pt-4">
+              <div className="flex flex-wrap items-center justify-between gap-2 font-mono text-[11px] text-slate-400">
+                <div className="flex flex-wrap items-center gap-2">
+                  <span
+                    className={`rounded border px-2 py-0.5 font-semibold ${
+                      btResult.data_adjustment?.status === 'ADJUSTED_VERIFIED' ||
+                      btResult.data_adjustment?.status === 'ADJUSTED_NO_ACTIONS_IN_RANGE'
+                        ? 'border-emerald-700/60 bg-emerald-950/30 text-emerald-300'
+                        : btResult.data_adjustment?.status === 'ADJUSTED_UNVERIFIED_DISCONTINUITY'
+                          ? 'border-red-700/70 bg-red-950/35 text-red-300'
+                          : 'border-amber-700/60 bg-amber-950/30 text-amber-300'
+                    }`}
+                  >
+                    Data:{' '}
+                    {btResult.data_adjustment?.status_label ||
+                      btResult.adjustment_mode ||
+                      'split_adjusted'}
+                  </span>
+                  <span>
+                    As of <strong className="text-slate-200">{btResult.data_adjustment?.as_of_date || btResult.as_of_date || btResult.to_date}</strong>
+                    {btResult.data_adjustment?.corporate_actions_as_of
+                      ? ` · CA sync ${btResult.data_adjustment.corporate_actions_as_of}`
+                      : ''}
+                    {(btResult.data_adjustment?.actions_applied_count ?? 0) > 0
+                      ? ` · ${btResult.data_adjustment?.actions_applied_count} CA applied`
+                      : ''}
+                  </span>
+                </div>
+                {(btResult.data_adjustment?.dataset_hash || btResult.dataset_hash) && (
+                  <span>
+                    Dataset Hash:{' '}
+                    <strong className="text-slate-300">
+                      {(btResult.data_adjustment?.dataset_hash || btResult.dataset_hash || '').slice(0, 12)}
+                    </strong>
+                  </span>
+                )}
+              </div>
               <div className="grid grid-cols-2 gap-3 rounded-lg border border-slate-800 bg-[#0b1120] p-4 font-mono text-xs tabular-nums sm:grid-cols-4 lg:grid-cols-8">
                 <div>
                   <div className="text-slate-500">Net P&amp;L</div>
@@ -2936,7 +2987,9 @@ export function AnalyticsConsole({
                 </div>
                 <div>
                   <div className="text-slate-500">Sharpe</div>
-                  <div className="mt-1 text-sm font-semibold text-slate-100">{btResult.sharpe_ratio}</div>
+                  <div className="mt-1 text-sm font-semibold text-slate-100">
+                    {btResult.sharpe_ratio !== null && btResult.sharpe_ratio !== undefined ? btResult.sharpe_ratio : 'N/A (<30d)'}
+                  </div>
                 </div>
                 <div>
                   <div className="text-slate-500">Trades</div>
@@ -3142,7 +3195,23 @@ export function AnalyticsConsole({
               />
             </div>
 
-            <div className="flex items-end">
+            <div>
+              <label htmlFor="rk-buf" className="mb-1.5 block text-xs font-semibold text-slate-300">
+                Min Margin Buffer (%)
+              </label>
+              <input
+                id="rk-buf"
+                type="number"
+                min={0}
+                max={95}
+                step="0.5"
+                value={limMarginBuffer}
+                onChange={(e) => setLimMarginBuffer(e.target.value)}
+                className="min-h-[40px] w-full rounded-lg border border-slate-700 bg-[#0b1120] px-3 py-2 font-mono text-xs text-slate-100 focus:border-sky-400 focus:outline-none"
+              />
+            </div>
+
+            <div className="flex items-end sm:col-span-2 lg:col-span-3">
               <label className="flex min-h-[40px] w-full cursor-pointer items-center gap-2.5 rounded-lg border border-slate-700 bg-[#0b1120] px-3 py-2 text-xs text-slate-200">
                 <input
                   type="checkbox"

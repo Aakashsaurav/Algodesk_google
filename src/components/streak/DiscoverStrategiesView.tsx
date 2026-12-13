@@ -13,7 +13,7 @@ import {
   Trash2,
   X,
 } from 'lucide-react';
-import { BacktestResultsView, computeTradeAnalytics } from './BacktestResultsView';
+import { BacktestResultsView, selectBacktestViewMetrics } from './BacktestResultsView';
 import type { QuickOrderTarget } from './QuickOrderModal';
 import type {
   BacktestFullResult,
@@ -237,15 +237,17 @@ export function DiscoverStrategiesView({
 
   const activeResult = selected ? resultsByKey[selected.key] || null : null;
 
-  const activeTrades = useMemo(() => {
-    if (!activeResult) return [];
-    if (previewSymbol === 'COMBINED') return activeResult.trades || [];
-    return (activeResult.trades || []).filter(
-      (t) => (t.symbol || '').toUpperCase() === previewSymbol.toUpperCase()
-    );
-  }, [activeResult, previewSymbol]);
+  const stats = useMemo(
+    () => selectBacktestViewMetrics(activeResult, previewSymbol, true),
+    [activeResult, previewSymbol]
+  );
 
-  const stats = useMemo(() => computeTradeAnalytics(activeTrades, true), [activeTrades]);
+  const displayedMonthly = useMemo(() => {
+    if (stats.availableYears.length === 1 && stats.monthlyByYear[stats.availableYears[0]]) {
+      return stats.monthlyByYear[stats.availableYears[0]];
+    }
+    return stats.monthlyChronological;
+  }, [stats.availableYears, stats.monthlyByYear, stats.monthlyChronological]);
 
   const handleDeleteRule = async (ruleIdToDelete: string) => {
     setDeletingId(ruleIdToDelete);
@@ -597,7 +599,7 @@ export function DiscoverStrategiesView({
                       <div>
                         <div className="text-[11px] text-slate-400">Max DD</div>
                         <div className="mt-1 font-mono text-sm font-semibold text-amber-300">
-                          {activeResult.max_drawdown_pct.toFixed(2)}%
+                          {stats.maxDdPct.toFixed(2)}%
                         </div>
                       </div>
                     </div>
@@ -632,13 +634,20 @@ export function DiscoverStrategiesView({
                       </div>
 
                       <div className="rounded-lg border border-slate-800 bg-[#0b1120] p-3.5">
-                        <h4 className="mb-2.5 text-xs font-semibold text-slate-300">Hypothetical Monthly Performance</h4>
+                        <div className="mb-2.5 flex items-center justify-between gap-2">
+                          <h4 className="text-xs font-semibold text-slate-300">Monthly Equity Performance</h4>
+                          <span className="font-mono text-[10px] text-slate-500">
+                            {stats.availableYears.length > 1
+                              ? `${stats.availableYears[0]}–${stats.availableYears[stats.availableYears.length - 1]}`
+                              : stats.availableYears[0] || ''}
+                          </span>
+                        </div>
                         <div className="grid grid-cols-6 gap-2">
-                          {stats.monthlySummary.map((m) => {
-                            const has = m.count > 0;
+                          {displayedMonthly.map((m) => {
+                            const has = m.hasEquity;
                             const pos = m.retPct >= 0;
                             return (
-                              <div key={m.label} className="flex flex-col items-center gap-1">
+                              <div key={m.monthKey} className="flex flex-col items-center gap-1">
                                 <div
                                   className={`flex h-11 w-full items-center justify-center rounded border font-mono text-[10px] font-bold ${
                                     !has
@@ -647,6 +656,7 @@ export function DiscoverStrategiesView({
                                         ? 'border-emerald-700/70 bg-emerald-600/25 text-emerald-300'
                                         : 'border-red-800/70 bg-red-600/25 text-red-300'
                                   }`}
+                                  title={`${m.monthKey}: ${m.count} trades, ₹${m.pnl.toFixed(2)}`}
                                 >
                                   {has ? `${pos ? '+' : ''}${m.retPct.toFixed(1)}%` : '—'}
                                 </div>

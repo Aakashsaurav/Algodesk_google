@@ -19,6 +19,7 @@ import { ScannerResultsTable } from './ScannerResultsTable';
 import { SRValidationLab } from './SRValidationLab';
 import { StreakConditionBuilder, type BuilderEngineMode } from './StreakConditionBuilder';
 import type {
+  DataAdjustmentSummary,
   ScannerColumnSpec,
   ScannerDraftPreset,
   ScannerResultRow,
@@ -82,7 +83,7 @@ export function CreateScannerView({
     new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Kolkata' }).format(new Date())
   );
   const [asOfTime, setAsOfTime] = useState('');
-  const [indicatorBackend, setIndicatorBackend] = useState('auto');
+  const [indicatorBackend, setIndicatorBackend] = useState('builtin');
 
   // Visual conditions state
   const [group, setGroup] = useState<VisualConditionGroup>(DEFAULT_GROUP);
@@ -108,6 +109,7 @@ export function CreateScannerView({
   const [scannedAt, setScannedAt] = useState('');
   const [evaluatedBarTs, setEvaluatedBarTs] = useState('');
   const [totalScanned, setTotalScanned] = useState<number | undefined>(undefined);
+  const [dataAdjustment, setDataAdjustment] = useState<DataAdjustmentSummary | null>(null);
   const scanSeqRef = useRef(0);
 
   // Live WS state
@@ -288,6 +290,7 @@ export function CreateScannerView({
       setEvaluatedBarTs(String(body.evaluated_bar_ts_ist || ''));
       setScannedAt(body.generated_at_ist || body.as_of_datetime || body.as_of_date || new Date().toISOString());
       setTotalScanned(body.total_scanned ?? body.symbols_scanned ?? body.scanned_count);
+      setDataAdjustment(body.data_adjustment || null);
       setOptionsNotice(typeof body.options_excluded_notice === 'string' ? body.options_excluded_notice : '');
     } catch (err) {
       if (reqSeq !== scanSeqRef.current) return;
@@ -547,8 +550,16 @@ export function CreateScannerView({
 
   const backendOptions = useMemo(() => {
     const raw = meta.indicator_backends;
-    const keys = Array.isArray(raw) ? raw : raw && typeof raw === 'object' ? Object.keys(raw) : ['builtin'];
-    return ['auto', ...keys].filter((v, i, arr) => arr.indexOf(v) === i);
+    const allowedExternal = new Set(['talib', 'pandas_ta', 'ta']);
+    let extra: string[] = [];
+    if (Array.isArray(raw)) {
+      extra = raw.filter((k) => allowedExternal.has(k));
+    } else if (raw && typeof raw === 'object') {
+      extra = Object.entries(raw)
+        .filter(([k, info]) => allowedExternal.has(k) && info && info.available !== false)
+        .map(([k]) => k);
+    }
+    return ['builtin', ...extra].filter((v, i, arr) => arr.indexOf(v) === i);
   }, [meta.indicator_backends]);
 
   const mySavedScanners = useMemo(
@@ -761,7 +772,9 @@ export function CreateScannerView({
                 >
                   {backendOptions.map((b) => (
                     <option key={b} value={b}>
-                      {b === 'auto' ? 'Auto (TA-Lib -> pandas-ta -> O(N))' : b}
+                      {b === 'builtin'
+                        ? 'Builtin (Canonical TA-Lib Parity)'
+                        : `${b} (Optional Opt-In)`}
                     </option>
                   ))}
                 </select>
@@ -930,6 +943,7 @@ export function CreateScannerView({
             timeframeLabel={TIMEFRAME_OPTIONS.find((t) => t.id === timeframe)?.label || timeframe}
             asOfDate={scanDateMode === 'as_of' ? asOfDate : undefined}
             asOfTime={scanDateMode === 'as_of' && asOfTime ? asOfTime : undefined}
+            dataAdjustment={dataAdjustment}
             isLive={Boolean(liveSessionId)}
             liveTickCount={liveTickCount}
             liveStatusText={liveStatusText}

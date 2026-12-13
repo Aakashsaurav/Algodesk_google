@@ -25,7 +25,13 @@ from core.historical import (
     normalize_timeframe,
     resolve_base_timeframe,
 )
-from indicators.toolkit import IndicatorToolkit
+from indicators.toolkit import (
+    CANONICAL_INDICATOR_BACKEND,
+    IndicatorToolkit,
+    available_backends,
+    build_indicator_backend_manifest,
+    resolve_indicator_backend,
+)
 from screener.sr_engine import analyze_single_timeframe
 
 
@@ -82,9 +88,12 @@ class TechnicalsAnalyzer:
         exchange: str = "NSE",
         timeframe: str = "1day",
         provider: Optional[str] = None,
-        backend: str = "auto",
+        backend: str = CANONICAL_INDICATOR_BACKEND,
         fetcher: Optional[Callable[..., List[Dict[str, Any]]]] = None,
     ) -> Dict[str, Any]:
+        resolved_backend, req_backend, explicit_opt_in = resolve_indicator_backend(
+            backend, strict_opt_in=True
+        )
         clean_sym = (symbol or "").strip().upper()
         if not clean_sym:
             raise ValueError("symbol is required for technicals analysis.")
@@ -119,7 +128,7 @@ class TechnicalsAnalyzer:
         if len(rows) < 20:
             raise ValueError(f"Insufficient historical bars ({len(rows)}) for technicals on {clean_sym} ({tf}).")
 
-        tk = IndicatorToolkit(rows, backend=backend)
+        tk = IndicatorToolkit(rows, backend=resolved_backend, strict_opt_in=True)
         last = rows[-1]
         prev = rows[-2]
         ltp = float(last["close"])
@@ -289,7 +298,10 @@ class TechnicalsAnalyzer:
         osc_rating = _sentiment_label(osc_buy, osc_sell, osc_buy + osc_sell + osc_neutral)
         last_ts = str(last.get("ts_ist") or "")
 
-        from indicators.toolkit import available_backends
+        tech_manifest = build_indicator_backend_manifest(
+            requested=req_backend,
+            resolved=resolved_backend,
+        )
 
         return {
             "ok": True,
@@ -298,6 +310,10 @@ class TechnicalsAnalyzer:
             "timeframe": tf,
             "base_timeframe": base_tf,
             "provider": str(provider or dl_meta.get("provider") or "cache"),
+            "indicator_backend": resolved_backend,
+            "indicator_backend_requested": req_backend,
+            "indicator_backend_explicit_opt_in": explicit_opt_in,
+            "indicator_library_versions": tech_manifest["library_versions"],
             "ta_backends": available_backends(),
             "bars_analyzed": len(rows),
             "ltp": round(ltp, 2),

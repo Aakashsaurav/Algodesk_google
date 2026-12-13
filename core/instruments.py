@@ -1070,6 +1070,145 @@ class InstrumentIndex:
             option_type=opt_type,
         )
 
+    def get_option_expiries(
+        self,
+        underlying: str,
+        *,
+        exchange: Optional[str] = None,
+        broker_id: Optional[str] = None,
+    ) -> List[str]:
+        """Return sorted upcoming option expiry dates (YYYY-MM-DD) from local instrument master."""
+        u = (underlying or "NIFTY").strip().upper()
+        exch_filter = (exchange or "").strip().upper()
+        if not exch_filter:
+            exch_filter = "BFO" if u in {"SENSEX", "BANKEX"} else "NFO"
+        today_iso = datetime.now(tz=IST_TZ).date().isoformat()
+        clauses = [
+            "instrument_type IN ('CE', 'PE')",
+            "UPPER(asset_symbol) = ?",
+            "expiry IS NOT NULL AND expiry != ''",
+            "expiry >= ?",
+        ]
+        params: List[Any] = [u, today_iso]
+        if exch_filter:
+            clauses.append("exchange = ?")
+            params.append(exch_filter)
+        if broker_id:
+            clauses.append("broker_id = ?")
+            params.append(broker_id.strip().lower())
+        sql = f"SELECT DISTINCT expiry FROM instruments WHERE {' AND '.join(clauses)} ORDER BY expiry ASC LIMIT 24;"
+        with self._connect() as conn:
+            rows = conn.execute(sql, params).fetchall()
+            if not rows:
+                # Fallback without today_iso filter in case synced master is historical/offline snapshot
+                clauses_all = [c for c in clauses if c != "expiry >= ?"]
+                params_all = [p for p in params if p != today_iso]
+                sql_all = f"SELECT DISTINCT expiry FROM instruments WHERE {' AND '.join(clauses_all)} ORDER BY expiry DESC LIMIT 12;"
+                rows = conn.execute(sql_all, params_all).fetchall()
+                return sorted({str(r["expiry"])[:10] for r in rows if r["expiry"]})
+            return [str(r["expiry"])[:10] for r in rows if r["expiry"]]
+
+    def get_option_lot_size(
+        self,
+        underlying: str,
+        *,
+        expiry: Optional[str] = None,
+        exchange: Optional[str] = None,
+        broker_id: Optional[str] = None,
+    ) -> Tuple[Optional[int], str, Optional[str]]:
+        """
+        Look up authoritative option lot size by (underlying, expiry) from local instrument master.
+        Returns `(lot_size, source, resolved_expiry)` where `lot_size` is None if master is not synced.
+        """
+        u = (underlying or "NIFTY").strip().upper()
+        exch_filter = (exchange or "").strip().upper()
+        if not exch_filter:
+            exch_filter = "BFO" if u in {"SENSEX", "BANKEX"} else "NFO"
+        clauses = [
+            "instrument_type IN ('CE', 'PE', 'FUT')",
+            "UPPER(asset_symbol) = ?",
+            "lot_size > 1",
+        ]
+        params: List[Any] = [u]
+        if exch_filter:
+            clauses.append("exchange = ?")
+            params.append(exch_filter)
+        if broker_id:
+            clauses.append("broker_id = ?")
+            params.append(broker_id.strip().lower())
+        if expiry:
+            clauses.append("expiry = ?")
+            params.append(str(expiry)[:10])
+        else:
+            today_iso = datetime.now(tz=IST_TZ).date().isoformat()
+            clauses.append("(expiry IS NULL OR expiry >= ?)")
+            params.append(today_iso)
+
+        sql = (
+            f"SELECT lot_size, expiry FROM instruments WHERE {' AND '.join(clauses)} "
+            "ORDER BY CASE WHEN expiry IS NULL THEN 1 ELSE 0 END, expiry ASC LIMIT 1;"
+        )
+        with self._connect() as conn:
+            row = conn.execute(sql, params).fetchone()
+            if row and int(row["lot_size"] or 0) > 1:
+                return int(row["lot_size"]), "instrument_master", (str(row["expiry"])[:10] if row["expiry"] else None)
+            if not expiry:
+                # Retry without date filter if DB has an older snapshot
+                row_any = conn.execute(
+                    """
+                    SELECT lot_size, expiry FROM instruments
+                    WHERE instrument_type IN ('CE', 'PE', 'FUT')
+                      AND UPPER(asset_symbol) = ?
+                      AND lot_size > 1
+                    ORDER BY expiry DESC LIMIT 1;
+                    """,
+                    (u,),
+                ).fetchone()
+                if row_any and int(row_any["lot_size"] or 0) > 1:
+                    return int(row_any["lot_size"]), "instrument_master", (str(row_any["expiry"])[:10] if row_any["expiry"] else None)
+        return None, "not_synced", expiry
+
+    def get_option_chain_contracts(
+        self,
+        underlying: str,
+        *,
+        expiry: Optional[str] = None,
+        exchange: Optional[str] = None,
+        broker_id: Optional[str] = None,
+    ) -> List[Dict[str, Any]]:
+        """Return option contracts (CE/PE strikes, lot_size, tick_size, broker keys) for an underlying & expiry."""
+        u = (underlying or "NIFTY").strip().upper()
+        exch_filter = (exchange or "").strip().upper()
+        if not exch_filter:
+            exch_filter = "BFO" if u in {"SENSEX", "BANKEX"} else "NFO"
+        target_exp = str(expiry)[:10] if expiry else None
+        if not target_exp:
+            expiries = self.get_option_expiries(u, exchange=exch_filter, broker_id=broker_id)
+            target_exp = expiries[0] if expiries else None
+        if not target_exp:
+            return []
+
+        clauses = [
+            "instrument_type IN ('CE', 'PE')",
+            "UPPER(asset_symbol) = ?",
+            "expiry = ?",
+        ]
+        params: List[Any] = [u, target_exp]
+        if exch_filter:
+            clauses.append("exchange = ?")
+            params.append(exch_filter)
+        if broker_id:
+            clauses.append("broker_id = ?")
+            params.append(broker_id.strip().lower())
+        sql = (
+            f"SELECT broker_id, exchange, segment, trading_symbol, asset_symbol, instrument_type, "
+            f"instrument_key, instrument_token, expiry, strike, lot_size, tick_size "
+            f"FROM instruments WHERE {' AND '.join(clauses)} ORDER BY strike ASC, instrument_type ASC;"
+        )
+        with self._connect() as conn:
+            rows = conn.execute(sql, params).fetchall()
+            return [dict(r) for r in rows]
+
 
 instrument_index = InstrumentIndex()
 

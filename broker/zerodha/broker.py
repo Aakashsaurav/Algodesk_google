@@ -302,6 +302,7 @@ class ZerodhaBroker(BrokerBase):
         *,
         method: str = "GET",
         form_data: Optional[Dict[str, Any]] = None,
+        json_body: Optional[Any] = None,
         timeout: float = 6.0,
     ) -> Dict[str, Any]:
         import urllib.parse
@@ -326,13 +327,17 @@ class ZerodhaBroker(BrokerBase):
         for attempt in range(max_attempts):
             self._rate_limiter.acquire(timeout=3.0)
             if requests is not None and not urlopen_mocked:
-                resp = requests.request(
-                    method=method_u,
-                    url=url,
-                    headers=headers,
-                    data=clean_form,
-                    timeout=timeout,
-                )
+                req_kwargs: Dict[str, Any] = {
+                    "method": method_u,
+                    "url": url,
+                    "headers": headers,
+                    "timeout": timeout,
+                }
+                if json_body is not None:
+                    req_kwargs["json"] = json_body
+                elif clean_form is not None:
+                    req_kwargs["data"] = clean_form
+                resp = requests.request(**req_kwargs)
                 if resp.status_code >= 400:
                     detail = f"HTTP {resp.status_code}"
                     try:
@@ -349,7 +354,10 @@ class ZerodhaBroker(BrokerBase):
 
             req_headers = dict(headers)
             data_bytes = None
-            if clean_form is not None:
+            if json_body is not None:
+                data_bytes = json.dumps(json_body).encode("utf-8")
+                req_headers["Content-Type"] = "application/json"
+            elif clean_form is not None:
                 data_bytes = urllib.parse.urlencode(clean_form).encode("utf-8")
                 req_headers["Content-Type"] = "application/x-www-form-urlencoded"
             req = urllib.request.Request(url, data=data_bytes, headers=req_headers, method=method_u)
@@ -421,24 +429,35 @@ class ZerodhaBroker(BrokerBase):
         if kite_tag:
             order.tag = kite_tag
 
+        mp_val = (
+            order.market_protection
+            if order.market_protection is not None
+            else (order.metadata or {}).get("market_protection")
+        )
+
         if self._kite is not None:
             self._rate_limiter.acquire(timeout=3.0)
             try:
-                oid = str(
-                    self._kite.place_order(
-                        variety=self._kite.VARIETY_REGULAR,
-                        exchange=exchange,
-                        tradingsymbol=order.symbol,
-                        transaction_type=txn_type,
-                        quantity=int(order.quantity),
-                        product=normalized_product,
-                        order_type=order.order_type,
-                        price=float(order.price) if order.price is not None else None,
-                        trigger_price=float(order.trigger_price) if order.trigger_price is not None else None,
-                        validity=order.validity,
-                        tag=kite_tag,
-                    )
-                )
+                sdk_kwargs: Dict[str, Any] = {
+                    "variety": self._kite.VARIETY_REGULAR,
+                    "exchange": exchange,
+                    "tradingsymbol": order.symbol,
+                    "transaction_type": txn_type,
+                    "quantity": int(order.quantity),
+                    "product": normalized_product,
+                    "order_type": order.order_type,
+                    "price": float(order.price) if order.price is not None else None,
+                    "trigger_price": float(order.trigger_price) if order.trigger_price is not None else None,
+                    "validity": order.validity,
+                    "tag": kite_tag,
+                }
+                if mp_val is not None:
+                    sdk_kwargs["market_protection"] = float(mp_val)
+                try:
+                    oid = str(self._kite.place_order(**sdk_kwargs))
+                except TypeError:
+                    sdk_kwargs.pop("market_protection", None)
+                    oid = str(self._kite.place_order(**sdk_kwargs))
                 placed = BrokerOrder(
                     order_id=oid,
                     request=order,
@@ -448,6 +467,7 @@ class ZerodhaBroker(BrokerBase):
                         "transaction_type": txn_type,
                         "product": normalized_product,
                         "tag": kite_tag,
+                        "market_protection": float(mp_val) if mp_val is not None else None,
                     },
                 )
                 self._orders.append(placed)
@@ -465,7 +485,7 @@ class ZerodhaBroker(BrokerBase):
                 )
 
         # Direct Kite REST v3 fallback when optional kiteconnect SDK is absent
-        form_payload = {
+        form_payload: Dict[str, Any] = {
             "exchange": exchange,
             "tradingsymbol": order.symbol,
             "transaction_type": txn_type,
@@ -477,6 +497,8 @@ class ZerodhaBroker(BrokerBase):
             "validity": order.validity,
             "tag": kite_tag,
         }
+        if mp_val is not None:
+            form_payload["market_protection"] = float(mp_val)
         try:
             raw_resp = self._rest_request_json(
                 f"{config.ZERODHA_BASE_URL}/orders/regular",
@@ -505,15 +527,87 @@ class ZerodhaBroker(BrokerBase):
                 rejection_reason=str(exc),
             )
 
+    def modify_order(
+        self,
+        order_id: str,
+        *,
+        quantity: Optional[int] = None,
+        price: Optional[float] = None,
+        trigger_price: Optional[float] = None,
+        order_type: Optional[str] = None,
+        validity: Optional[str] = None,
+    ) -> bool:
+        """Modify an open Zerodha Kite order via SDK or REST v3."""
+        if not order_id:
+            logger.warning("Zerodha modify_order rejected: empty order_id")
+            return False
+        if not self._connected and not self.access_token and not self.connect():
+            logger.warning("Zerodha modify_order failed for order_id=%s: broker not connected", order_id)
+            return False
+        form_payload: Dict[str, Any] = {}
+        if quantity is not None:
+            form_payload["quantity"] = int(quantity)
+        if price is not None:
+            form_payload["price"] = float(price)
+        if trigger_price is not None:
+            form_payload["trigger_price"] = float(trigger_price)
+        if order_type is not None:
+            form_payload["order_type"] = order_type
+        if validity is not None:
+            form_payload["validity"] = validity
+
+        if self._kite is not None:
+            try:
+                self._kite.modify_order(
+                    variety=self._kite.VARIETY_REGULAR,
+                    order_id=order_id,
+                    **form_payload,
+                )
+                return True
+            except Exception as exc:
+                logger.error(
+                    "Zerodha SDK modify_order failed for order_id=%s (payload=%s): %s",
+                    order_id,
+                    form_payload,
+                    exc,
+                    exc_info=True,
+                )
+                return False
+
+        try:
+            self._rest_request_json(
+                f"{config.ZERODHA_BASE_URL}/orders/regular/{order_id}",
+                method="PUT",
+                form_data=form_payload,
+                timeout=6.0,
+            )
+            return True
+        except Exception as exc:
+            logger.error(
+                "Zerodha REST modify_order failed for order_id=%s (payload=%s): %s",
+                order_id,
+                form_payload,
+                exc,
+                exc_info=True,
+            )
+            return False
+
     def cancel_order(self, order_id: str) -> bool:
         if not order_id:
+            logger.warning("Zerodha cancel_order rejected: empty order_id")
             return False
         cancelled = False
         if self._kite is not None:
             try:
                 self._kite.cancel_order(variety=self._kite.VARIETY_REGULAR, order_id=order_id)
                 cancelled = True
-            except Exception:
+            except Exception as exc:
+                logger.error(
+                    "Zerodha SDK cancel_order failed for order_id=%s: %s",
+                    order_id,
+                    exc,
+                    exc_info=True,
+                )
                 cancelled = False
         elif self._connected or self.access_token:
             try:
@@ -523,12 +617,18 @@ class ZerodhaBroker(BrokerBase):
                     timeout=6.0,
                 )
                 cancelled = True
-            except Exception:
+            except Exception as exc:
+                logger.error(
+                    "Zerodha REST cancel_order failed for order_id=%s: %s",
+                    order_id,
+                    exc,
+                    exc_info=True,
+                )
                 cancelled = False
         if cancelled:
             for o in self._orders:
-                if o.order_id == order_id:
-                    o.status = OrderStatus.CANCELLED
+                if o.order_id == order_id and o.status.is_active:
+                    o.status = OrderStatus.CANCEL_PENDING
         return cancelled
 
     def get_funds(self, segment: str = "equity") -> Dict[str, float]:
@@ -795,6 +895,134 @@ class ZerodhaBroker(BrokerBase):
             on_tick=on_tick,
             on_status=on_status,
         )
+
+    def fetch_option_quotes(
+        self,
+        symbols: List[str],
+        *,
+        exchange: str = "NFO",
+        timeout: float = 6.0,
+    ) -> Dict[str, Dict[str, Any]]:
+        """Fetch live option quotes (LTP, bid, ask, OI, volume) from Zerodha Kite `/quote`."""
+        from urllib.parse import quote as url_quote
+
+        if not symbols or not self.is_authenticated():
+            return {}
+        exch = (exchange or "NFO").strip().upper()
+        keys = [f"{exch}:{s.strip().upper()}" for s in symbols if s and s.strip()][:80]
+        if not keys:
+            return {}
+        try:
+            if self._kite is not None and hasattr(self._kite, "quote"):
+                data_map = self._kite.quote(keys) or {}
+            else:
+                q_str = "&".join(f"i={url_quote(k, safe=':')}" for k in keys)
+                raw = self._rest_request_json(
+                    f"{config.ZERODHA_BASE_URL}/quote?{q_str}",
+                    method="GET",
+                    timeout=timeout,
+                )
+                data_map = raw.get("data") or {}
+            out: Dict[str, Dict[str, Any]] = {}
+            for k, item in data_map.items():
+                if not isinstance(item, dict):
+                    continue
+                sym = k.split(":", 1)[-1].upper()
+                depth = item.get("depth") or {}
+                buys = depth.get("buy") or []
+                sells = depth.get("sell") or []
+                out[sym] = {
+                    "ltp": round(float(item.get("last_price") or 0.0), 2),
+                    "bid": round(float(buys[0].get("price") or 0.0), 2) if buys else 0.0,
+                    "ask": round(float(sells[0].get("price") or 0.0), 2) if sells else 0.0,
+                    "oi": int(item.get("oi") or 0),
+                    "volume": int(item.get("volume") or 0),
+                }
+            return out
+        except Exception as exc:
+            self._log_read_warning("option_quotes", "Zerodha live option quotes fetch failed", exc)
+            return {}
+
+    def calculate_margin(
+        self,
+        orders: List[Dict[str, Any]],
+        *,
+        timeout: float = 6.0,
+    ) -> Optional[Dict[str, Any]]:
+        """
+        Compute live SPAN + Exposure margin via Zerodha Kite `/margins/basket` (or `/margins/orders`).
+        Each item should include: exchange, tradingsymbol, transaction_type, variety, product, order_type, quantity.
+        """
+        if not orders or not self.is_authenticated():
+            return None
+        kite_orders: List[Dict[str, Any]] = []
+        for o in orders:
+            sym = str(o.get("tradingsymbol") or o.get("trading_symbol") or "").strip().upper()
+            qty = int(o.get("quantity") or 0)
+            if not sym or qty <= 0:
+                continue
+            kite_orders.append(
+                {
+                    "exchange": str(o.get("exchange") or "NFO").strip().upper(),
+                    "tradingsymbol": sym,
+                    "transaction_type": str(o.get("transaction_type") or o.get("side") or "BUY").strip().upper(),
+                    "variety": str(o.get("variety") or "regular").strip().lower(),
+                    "product": _normalize_kite_product(str(o.get("product") or "NRML")),
+                    "order_type": str(o.get("order_type") or "MARKET").strip().upper(),
+                    "quantity": qty,
+                    "price": float(o.get("price") or 0.0),
+                    "trigger_price": float(o.get("trigger_price") or 0.0),
+                }
+            )
+        if not kite_orders:
+            return None
+        try:
+            use_basket = len(kite_orders) > 1
+            if self._kite is not None and use_basket and hasattr(self._kite, "basket_order_margins"):
+                data = self._kite.basket_order_margins(kite_orders, consider_positions=True) or {}
+            elif self._kite is not None and not use_basket and hasattr(self._kite, "order_margins"):
+                data = self._kite.order_margins(kite_orders) or []
+            else:
+                endpoint = (
+                    f"{config.ZERODHA_BASE_URL}/margins/basket?consider_positions=true"
+                    if use_basket
+                    else f"{config.ZERODHA_BASE_URL}/margins/orders"
+                )
+                raw = self._rest_request_json(endpoint, method="POST", json_body=kite_orders, timeout=timeout)
+                data = raw.get("data")
+            if isinstance(data, dict):
+                init_block = data.get("initial") or {}
+                final_block = data.get("final") or init_block
+                span = float(final_block.get("span") or init_block.get("span") or 0.0)
+                exposure = float(final_block.get("exposure") or init_block.get("exposure") or 0.0)
+                total = float(init_block.get("total") or final_block.get("total") or (span + exposure))
+                final_m = float(final_block.get("total") or total)
+                return {
+                    "source": "broker_span_api",
+                    "broker": "zerodha",
+                    "total_margin": round(total, 2),
+                    "final_margin": round(final_m, 2),
+                    "span_margin": round(span, 2),
+                    "exposure_margin": round(exposure, 2),
+                    "raw": data,
+                }
+            if isinstance(data, list) and data:
+                span = sum(float(item.get("span") or 0.0) for item in data if isinstance(item, dict))
+                exposure = sum(float(item.get("exposure") or 0.0) for item in data if isinstance(item, dict))
+                total = sum(float(item.get("total") or 0.0) for item in data if isinstance(item, dict))
+                return {
+                    "source": "broker_span_api",
+                    "broker": "zerodha",
+                    "total_margin": round(total, 2),
+                    "final_margin": round(total, 2),
+                    "span_margin": round(span, 2),
+                    "exposure_margin": round(exposure, 2),
+                    "raw": data,
+                }
+            return None
+        except Exception as exc:
+            self._log_read_warning("margin", "Zerodha margin API call failed", exc)
+            return None
 
     def sync_instruments(self, store: Any, **kwargs: Any) -> Optional[Dict[str, Any]]:
         if hasattr(store, "sync_zerodha"):

@@ -1,25 +1,105 @@
 """
 options/payoff.py
 =================
-Zero-Dependency Options Strategy Builder, Black-Scholes Greeks & Payoff Engine.
-
-Features:
-- Analytical Black-Scholes pricing & Greeks (`Delta`, `Gamma`, `Theta`, `Vega`)
-  using Python stdlib `math.erf` (no SciPy required).
-- Multi-leg builder supporting absolute strikes or dynamic ATM offsets
-  (`ATM`, `ATM+200`, `ATM-200`), CE/PE, BUY/SELL, custom lot sizes & IV.
-- Computes Expiry Payoff curve, T+0 (mark-to-market) Payoff curve, exact
-  breakeven prices, Max Profit, Max Loss, Net Credit/Debit, estimated span
-  margin, and real 2026 Indian options charges (via `charges.calculator`).
+Options Strategy Builder & Multi-Leg Payoff Engine tailored for NSE/BSE index & stock options:
+- Forward-adjusted Black-Scholes-Merton / Black-76 pricing & Greeks (Delta, Gamma, Theta/day, Vega/1% IV)
+  incorporating canonical Indian risk-free rate (`config.RISK_FREE_RATE_PCT`, default 6.5%) and index
+  continuous dividend yield `q` (or explicit front futures forward price `F`).
+- Dynamic lot-size resolution from local Instrument Master by `(underlying, expiry)` with updated
+  2026 SEBI fallbacks (NIFTY 65, BANKNIFTY 30, FINNIFTY 60, MIDCPNIFTY 120, SENSEX 20, BANKEX 30).
+- Live option-chain pricing integration (`pricing_source`: `live_chain` vs `theoretical_bsm_fallback`).
+- Broker SPAN + Exposure margin API integration (`margin_source`: `broker_span_api` vs `estimated_heuristic`).
+- Exact 2026 Indian options charges (STT on sell leg, flat ₹20/leg brokerage, NSE/BSE options txn fee, GST, SEBI, stamp).
 """
 
 from __future__ import annotations
 
 import math
-from dataclasses import asdict, dataclass
+from dataclasses import dataclass
 from typing import Any, Dict, List, Optional
 
-from charges.calculator import charges_engine
+from charges.calculator import ChargeBreakdown, charges_engine
+from config import config
+
+# Updated SEBI 2026 index option lot sizes — used ONLY when local instrument master is not synced yet.
+SEBI_2026_FALLBACK_LOT_SIZES: Dict[str, int] = {
+    "NIFTY": 65,
+    "BANKNIFTY": 30,
+    "FINNIFTY": 60,
+    "MIDCPNIFTY": 120,
+    "NIFTYNXT50": 25,
+    "SENSEX": 20,
+    "BANKEX": 30,
+}
+
+# Typical index dividend yields (%) for forward-adjusted index option BSM pricing (F = S * exp((r - q) * T))
+INDEX_DIVIDEND_YIELD_PCT: Dict[str, float] = {
+    "NIFTY": 1.2,
+    "BANKNIFTY": 0.8,
+    "FINNIFTY": 0.9,
+    "MIDCPNIFTY": 0.7,
+    "NIFTYNXT50": 1.0,
+    "SENSEX": 1.1,
+    "BANKEX": 0.8,
+}
+
+UNDERLYING_STRIKE_STEP: Dict[str, float] = {
+    "NIFTY": 50.0,
+    "BANKNIFTY": 100.0,
+    "FINNIFTY": 50.0,
+    "MIDCPNIFTY": 25.0,
+    "NIFTYNXT50": 100.0,
+    "SENSEX": 100.0,
+    "BANKEX": 100.0,
+}
+
+UNDERLYING_UPSTOX_INDEX_KEY: Dict[str, str] = {
+    "NIFTY": "NSE_INDEX|Nifty 50",
+    "BANKNIFTY": "NSE_INDEX|Nifty Bank",
+    "FINNIFTY": "NSE_INDEX|Nifty Fin Service",
+    "MIDCPNIFTY": "NSE_INDEX|NIFTY MID SELECT",
+    "SENSEX": "BSE_INDEX|SENSEX",
+    "BANKEX": "BSE_INDEX|BANKEX",
+}
+
+
+def resolve_option_lot_size(
+    underlying: str = "NIFTY",
+    *,
+    expiry: Optional[str] = None,
+    exchange: Optional[str] = None,
+) -> Dict[str, Any]:
+    """
+    Resolve option lot size for `(underlying, expiry)` from the synced instrument master first.
+    Falls back to 2026 SEBI index lot sizes only when the master has not been synced locally,
+    always tagging `lot_size_source` transparently.
+    """
+    u = (underlying or "NIFTY").strip().upper()
+    try:
+        from core.instruments import instrument_index
+
+        master_lot, src, resolved_exp = instrument_index.get_option_lot_size(
+            u, expiry=expiry, exchange=exchange
+        )
+        if master_lot is not None and master_lot > 1:
+            return {
+                "underlying": u,
+                "lot_size": int(master_lot),
+                "lot_size_source": src,
+                "expiry": resolved_exp or expiry,
+                "strike_step": UNDERLYING_STRIKE_STEP.get(u, 50.0),
+            }
+    except Exception:
+        pass
+
+    fallback_lot = SEBI_2026_FALLBACK_LOT_SIZES.get(u, 65)
+    return {
+        "underlying": u,
+        "lot_size": int(fallback_lot),
+        "lot_size_source": "sebi_2026_fallback",
+        "expiry": expiry,
+        "strike_step": UNDERLYING_STRIKE_STEP.get(u, 50.0),
+    }
 
 
 def _norm_cdf(x: float) -> float:
@@ -34,39 +114,67 @@ def black_scholes_greeks(
     *,
     spot: float,
     strike: float,
-    days_to_expiry: float,
+    t_years: Optional[float] = None,
+    days_to_expiry: Optional[float] = None,
     iv_pct: float = 15.0,
-    rate_pct: float = 6.5,
     option_type: str = "CE",
+    rate_pct: Optional[float] = None,
+    dividend_yield_pct: float = 0.0,
+    forward_price: Optional[float] = None,
 ) -> Dict[str, float]:
-    """Compute theoretical option price and Greeks (`delta`, `gamma`, `theta`/day, `vega`/1% IV)."""
-    s = max(0.01, float(spot))
-    k = max(0.01, float(strike))
-    t = max(1e-6, float(days_to_expiry) / 365.0)
-    sigma = max(0.005, float(iv_pct) / 100.0)
-    r = float(rate_pct) / 100.0
-    is_call = (option_type or "CE").strip().upper() in {"CE", "CALL", "C"}
+    """
+    Forward-adjusted Black-Scholes-Merton / Black-76 price & Greeks for European NSE/BSE index options.
+    - When `forward_price` (> 0) is supplied (e.g. front futures LTP), prices off `F = forward_price`.
+    - Otherwise computes forward `F = S * exp((r - q) * T)` using continuous dividend yield `q`
+      and canonical Indian risk-free rate `r = config.RISK_FREE_RATE_PCT` (default 6.5%).
+    """
+    s = max(1e-6, float(spot))
+    k = max(1e-6, float(strike))
+    if t_years is None:
+        dte_val = float(days_to_expiry if days_to_expiry is not None else 7.0)
+        t = max(1e-6, dte_val / 365.0)
+    else:
+        t = max(1e-6, float(t_years))
+    sigma = max(0.01, float(iv_pct) / 100.0)
+    eff_rate_pct = float(config.RISK_FREE_RATE_PCT if rate_pct is None else rate_pct)
+    r = eff_rate_pct / 100.0
+    q = max(0.0, float(dividend_yield_pct or 0.0)) / 100.0
+    opt = (option_type or "CE").strip().upper()
+
+    df = math.exp(-r * t)
+    if forward_price is not None and float(forward_price) > 0.0:
+        fwd = float(forward_price)
+        # Implied continuous carry yield q_eff from forward vs spot for delta scaling
+        q_eff = max(-0.25, min(0.25, r - (math.log(fwd / s) / t))) if t > 1e-6 else q
+    else:
+        fwd = s * math.exp((r - q) * t)
+        q_eff = q
 
     sqrt_t = math.sqrt(t)
-    d1 = (math.log(s / k) + (r + 0.5 * sigma * sigma) * t) / (sigma * sqrt_t)
+    d1 = (math.log(fwd / k) + 0.5 * sigma * sigma * t) / (sigma * sqrt_t)
     d2 = d1 - sigma * sqrt_t
-
-    nd1 = _norm_cdf(d1)
-    nd2 = _norm_cdf(d2)
     pdf_d1 = _norm_pdf(d1)
-    disc = math.exp(-r * t)
+    disc_q = math.exp(-q_eff * t)
 
-    if is_call:
-        price = s * nd1 - k * disc * nd2
-        delta = nd1
-        theta_annual = -(s * pdf_d1 * sigma) / (2.0 * sqrt_t) - r * k * disc * nd2
+    if opt == "CE":
+        price = df * (fwd * _norm_cdf(d1) - k * _norm_cdf(d2))
+        delta = disc_q * _norm_cdf(d1)
+        theta_annual = (
+            -(df * fwd * pdf_d1 * sigma) / (2.0 * sqrt_t)
+            + q_eff * df * fwd * _norm_cdf(d1)
+            - r * k * df * _norm_cdf(d2)
+        )
     else:
-        price = k * disc * _norm_cdf(-d2) - s * _norm_cdf(-d1)
-        delta = nd1 - 1.0
-        theta_annual = -(s * pdf_d1 * sigma) / (2.0 * sqrt_t) + r * k * disc * _norm_cdf(-d2)
+        price = df * (k * _norm_cdf(-d2) - fwd * _norm_cdf(-d1))
+        delta = disc_q * (_norm_cdf(d1) - 1.0)
+        theta_annual = (
+            -(df * fwd * pdf_d1 * sigma) / (2.0 * sqrt_t)
+            - q_eff * df * fwd * _norm_cdf(-d1)
+            + r * k * df * _norm_cdf(-d2)
+        )
 
-    gamma = pdf_d1 / (s * sigma * sqrt_t)
-    vega = (s * pdf_d1 * sqrt_t) / 100.0  # per 1% IV move
+    gamma = (disc_q * pdf_d1) / (s * sigma * sqrt_t)
+    vega_per_1pct = (df * fwd * pdf_d1 * sqrt_t) / 100.0
     theta_day = theta_annual / 365.0
 
     return {
@@ -74,349 +182,550 @@ def black_scholes_greeks(
         "delta": round(delta, 4),
         "gamma": round(gamma, 6),
         "theta": round(theta_day, 4),
-        "vega": round(vega, 4),
+        "theta_day": round(theta_day, 4),
+        "vega": round(vega_per_1pct, 4),
+        "forward_price": round(fwd, 2),
+        "risk_free_rate_pct": round(eff_rate_pct, 4),
+        "dividend_yield_pct": round(q_eff * 100.0, 4),
     }
 
 
-@dataclass
+@dataclass(frozen=True)
 class OptionLeg:
-    option_type: str  # "CE" or "PE"
-    action: str       # "BUY" or "SELL"
+    side: str          # "BUY" | "SELL"
+    option_type: str   # "CE" | "PE"
     strike: float
     lots: int = 1
-    lot_size: int = 75
-    premium: Optional[float] = None
-    iv_pct: float = 15.0
-    expiry: str = ""
+    lot_size: int = 65
+    premium: float = 0.0
+    iv_pct: float = 16.0
+    pricing_source: str = "theoretical_bsm_fallback"
+    instrument_key: str = ""
     trading_symbol: str = ""
 
-    def to_dict(self) -> Dict[str, Any]:
-        return asdict(self)
+    @property
+    def quantity(self) -> int:
+        return max(1, int(self.lots)) * max(1, int(self.lot_size))
 
 
-OPTIONS_TEMPLATES: Dict[str, Dict[str, Any]] = {
-    "iron_condor": {
-        "id": "iron_condor",
-        "name": "Iron Condor (Defined Risk)",
-        "description": "Sell OTM Call & Put and buy further OTM protection wings.",
-        "legs": [
-            {"option_type": "CE", "action": "SELL", "offset_steps": 2, "lots": 1},
-            {"option_type": "CE", "action": "BUY", "offset_steps": 4, "lots": 1},
-            {"option_type": "PE", "action": "SELL", "offset_steps": -2, "lots": 1},
-            {"option_type": "PE", "action": "BUY", "offset_steps": -4, "lots": 1},
-        ],
-    },
-    "short_straddle": {
-        "id": "short_straddle",
-        "name": "Short Straddle (ATM Theta)",
-        "description": "Sell ATM Call and ATM Put to harvest time decay on rangebound sessions.",
-        "legs": [
-            {"option_type": "CE", "action": "SELL", "offset_steps": 0, "lots": 1},
-            {"option_type": "PE", "action": "SELL", "offset_steps": 0, "lots": 1},
-        ],
-    },
-    "short_strangle": {
-        "id": "short_strangle",
-        "name": "Short Strangle (Wide Range)",
-        "description": "Sell OTM Call (+2 steps) and OTM Put (-2 steps) for wider breakevens.",
-        "legs": [
-            {"option_type": "CE", "action": "SELL", "offset_steps": 2, "lots": 1},
-            {"option_type": "PE", "action": "SELL", "offset_steps": -2, "lots": 1},
-        ],
-    },
-    "bull_call_spread": {
-        "id": "bull_call_spread",
-        "name": "Bull Call Spread",
-        "description": "Buy ATM Call and sell OTM Call (+2 steps) for capped directional upside.",
-        "legs": [
-            {"option_type": "CE", "action": "BUY", "offset_steps": 0, "lots": 1},
-            {"option_type": "CE", "action": "SELL", "offset_steps": 2, "lots": 1},
-        ],
-    },
-    "bear_put_spread": {
-        "id": "bear_put_spread",
-        "name": "Bear Put Spread",
-        "description": "Buy ATM Put and sell OTM Put (-2 steps) for defined-risk bearish view.",
-        "legs": [
-            {"option_type": "PE", "action": "BUY", "offset_steps": 0, "lots": 1},
-            {"option_type": "PE", "action": "SELL", "offset_steps": -2, "lots": 1},
-        ],
-    },
-    "long_straddle": {
-        "id": "long_straddle",
-        "name": "Long Straddle (Volatility Breakout)",
-        "description": "Buy ATM Call and ATM Put ahead of event volatility or breakout moves.",
-        "legs": [
-            {"option_type": "CE", "action": "BUY", "offset_steps": 0, "lots": 1},
-            {"option_type": "PE", "action": "BUY", "offset_steps": 0, "lots": 1},
-        ],
-    },
-}
+STRATEGY_TEMPLATES: List[Dict[str, Any]] = [
+    {"id": "bull_call_spread", "name": "Bull Call Spread", "outlook": "Moderately Bullish", "description": "Buy ATM Call + Sell OTM Call for capped upside & defined risk."},
+    {"id": "bear_put_spread", "name": "Bear Put Spread", "outlook": "Moderately Bearish", "description": "Buy ATM Put + Sell OTM Put for defined-risk downside capture."},
+    {"id": "iron_condor", "name": "Iron Condor", "outlook": "Rangebound / Neutral", "description": "Sell OTM Call & Put + Buy further OTM wings for high POP income."},
+    {"id": "short_straddle", "name": "Short Straddle", "outlook": "Low Volatility / Theta", "description": "Sell ATM Call + ATM Put to capture maximum time decay near spot."},
+    {"id": "short_strangle", "name": "Short Strangle", "outlook": "Neutral Range", "description": "Sell OTM Call + OTM Put for wider breakeven cushion."},
+    {"id": "long_straddle", "name": "Long Straddle", "outlook": "Event / Breakout", "description": "Buy ATM Call + ATM Put to profit from large directional moves."},
+    {"id": "iron_butterfly", "name": "Iron Butterfly", "outlook": "Pinned Expiry", "description": "Sell ATM Straddle + Buy protective OTM Call & Put wings."},
+]
+
+
+def _lookup_live_chain_leg(
+    live_chain: Optional[List[Dict[str, Any]]],
+    strike: float,
+    opt_type: str,
+) -> Optional[Dict[str, Any]]:
+    if not live_chain:
+        return None
+    want_opt = (opt_type or "CE").strip().upper()
+    best_side: Optional[Dict[str, Any]] = None
+    best_strike = 0.0
+    best_diff = float("inf")
+    for row in live_chain:
+        if not isinstance(row, dict):
+            continue
+        st = float(row.get("strike") or 0.0)
+        if st <= 0.0:
+            continue
+        diff = abs(st - strike)
+        if diff > 1.0 or diff >= best_diff:
+            continue
+        # Format A: grouped row {"strike": K, "CE": {...}, "PE": {...}}
+        if isinstance(row.get(want_opt), dict):
+            best_side = row[want_opt]
+            best_strike = st
+            best_diff = diff
+        # Format B: flat row {"strike": K, "option_type": "CE"|"PE", "ltp": ...}
+        elif str(row.get("option_type") or "").strip().upper() == want_opt:
+            best_side = row
+            best_strike = st
+            best_diff = diff
+
+    if best_side is None:
+        return None
+    ltp = float(best_side.get("ltp") or 0.0)
+    bid = float(best_side.get("bid") or 0.0)
+    ask = float(best_side.get("ask") or 0.0)
+    if ltp <= 0 and bid > 0 and ask > 0:
+        ltp = (bid + ask) / 2.0
+    if ltp <= 0:
+        return None
+    return {
+        "strike": best_strike,
+        "ltp": round(ltp, 2),
+        "bid": round(bid, 2),
+        "ask": round(ask, 2),
+        "iv_pct": best_side.get("iv_pct"),
+        "instrument_key": str(best_side.get("instrument_key") or ""),
+        "trading_symbol": str(best_side.get("trading_symbol") or best_side.get("tradingsymbol") or ""),
+        "lot_size": best_side.get("lot_size"),
+    }
 
 
 def build_template_legs(
     template_id: str,
-    *,
     spot: float,
-    strike_step: Optional[float] = None,
     step: Optional[float] = None,
-    lot_size: int = 75,
-    days_to_expiry: Optional[float] = None,
-    dte_days: Optional[float] = None,
-    iv_pct: float = 15.0,
+    lot_size: Optional[int] = None,
+    dte_days: float = 7.0,
+    iv_pct: float = 16.0,
+    *,
+    underlying: str = "NIFTY",
+    expiry: Optional[str] = None,
+    live_chain: Optional[List[Dict[str, Any]]] = None,
+    rate_pct: Optional[float] = None,
+    dividend_yield_pct: Optional[float] = None,
+    forward_price: Optional[float] = None,
 ) -> List[Dict[str, Any]]:
-    tpl = OPTIONS_TEMPLATES.get((template_id or "").strip().lower())
-    if tpl is None:
-        raise ValueError(f"Unknown options template '{template_id}'.")
-    eff_step = max(1.0, float(step if step is not None else (strike_step if strike_step is not None else 50.0)))
-    eff_dte = max(0.25, float(dte_days if dte_days is not None else (days_to_expiry if days_to_expiry is not None else 7.0)))
+    """
+    Generate multi-leg template strikes.
+    Uses live option-chain LTP & IV whenever `live_chain` matches a strike; otherwise falls back to
+    forward-adjusted Black-Scholes-Merton theoretical pricing and marks each leg's `pricing_source`.
+    """
+    u = (underlying or "NIFTY").strip().upper()
+    lot_meta = resolve_option_lot_size(u, expiry=expiry)
+    eff_lot = max(1, int(lot_size)) if (lot_size is not None and int(lot_size) > 0) else int(lot_meta["lot_size"])
+    eff_step = max(1.0, float(step)) if (step is not None and float(step) > 0) else float(lot_meta["strike_step"])
     atm = round(float(spot) / eff_step) * eff_step
-    legs: List[Dict[str, Any]] = []
-    for raw in tpl["legs"]:
-        strike = atm + int(raw["offset_steps"]) * eff_step
-        g = black_scholes_greeks(
+    t_yr = max(1.0, float(dte_days)) / 365.0
+    eff_div = (
+        float(dividend_yield_pct)
+        if dividend_yield_pct is not None
+        else float(INDEX_DIVIDEND_YIELD_PCT.get(u, 0.0))
+    )
+
+    def _leg(side: str, opt: str, strike: float, lots: int = 1) -> Dict[str, Any]:
+        live_match = _lookup_live_chain_leg(live_chain, strike, opt)
+        if live_match is not None:
+            leg_iv = float(live_match["iv_pct"]) if live_match.get("iv_pct") else float(iv_pct)
+            leg_lot = int(live_match["lot_size"]) if live_match.get("lot_size") else eff_lot
+            return {
+                "side": side,
+                "option_type": opt,
+                "strike": live_match["strike"],
+                "lots": lots,
+                "lot_size": leg_lot,
+                "premium": live_match["ltp"],
+                "bid": live_match["bid"],
+                "ask": live_match["ask"],
+                "iv_pct": round(leg_iv, 2),
+                "pricing_source": "live_chain",
+                "instrument_key": live_match["instrument_key"],
+                "trading_symbol": live_match["trading_symbol"],
+            }
+
+        bs = black_scholes_greeks(
             spot=spot,
             strike=strike,
-            days_to_expiry=eff_dte,
+            t_years=t_yr,
             iv_pct=iv_pct,
-            option_type=raw["option_type"],
+            option_type=opt,
+            rate_pct=rate_pct,
+            dividend_yield_pct=eff_div,
+            forward_price=forward_price,
         )
-        side = str(raw["action"]).upper()
-        legs.append(
-            {
-                "option_type": raw["option_type"],
-                "side": side,
-                "action": side,
-                "strike": round(strike, 2),
-                "lots": int(raw.get("lots", 1)),
-                "lot_size": int(lot_size),
-                "premium": g["price"],
-                "iv_pct": iv_pct,
-            }
-        )
-    return legs
-
-
-_TEMPLATE_OUTLOOK = {
-    "iron_condor": "Neutral / Rangebound",
-    "short_straddle": "Neutral / High Theta",
-    "short_strangle": "Neutral / Wide Range",
-    "bull_call_spread": "Moderately Bullish",
-    "bear_put_spread": "Moderately Bearish",
-    "long_straddle": "High Volatility / Breakout",
-}
-
-
-def list_options_templates() -> List[Dict[str, Any]]:
-    return [
-        {
-            "id": t["id"],
-            "name": t["name"],
-            "outlook": _TEMPLATE_OUTLOOK.get(t["id"], "Multi-Leg"),
-            "description": t["description"],
-            "leg_count": len(t["legs"]),
+        return {
+            "side": side,
+            "option_type": opt,
+            "strike": strike,
+            "lots": lots,
+            "lot_size": eff_lot,
+            "premium": max(1.0, bs["price"]),
+            "iv_pct": iv_pct,
+            "pricing_source": "theoretical_bsm_fallback",
+            "instrument_key": "",
+            "trading_symbol": "",
         }
-        for t in OPTIONS_TEMPLATES.values()
+
+    tid = (template_id or "iron_condor").strip().lower()
+    if tid == "bull_call_spread":
+        return [_leg("BUY", "CE", atm), _leg("SELL", "CE", atm + 2 * eff_step)]
+    if tid == "bear_put_spread":
+        return [_leg("BUY", "PE", atm), _leg("SELL", "PE", atm - 2 * eff_step)]
+    if tid == "short_straddle":
+        return [_leg("SELL", "CE", atm), _leg("SELL", "PE", atm)]
+    if tid == "long_straddle":
+        return [_leg("BUY", "CE", atm), _leg("BUY", "PE", atm)]
+    if tid == "short_strangle":
+        return [_leg("SELL", "CE", atm + 3 * eff_step), _leg("SELL", "PE", atm - 3 * eff_step)]
+    if tid == "iron_butterfly":
+        return [
+            _leg("BUY", "PE", atm - 4 * eff_step),
+            _leg("SELL", "PE", atm),
+            _leg("SELL", "CE", atm),
+            _leg("BUY", "CE", atm + 4 * eff_step),
+        ]
+    # Default: iron_condor
+    return [
+        _leg("BUY", "PE", atm - 5 * eff_step),
+        _leg("SELL", "PE", atm - 2 * eff_step),
+        _leg("SELL", "CE", atm + 2 * eff_step),
+        _leg("BUY", "CE", atm + 5 * eff_step),
     ]
+
+
+def _leg_expiry_pnl(leg: OptionLeg, spot_exp: float) -> float:
+    intrinsic = max(0.0, spot_exp - leg.strike) if leg.option_type == "CE" else max(0.0, leg.strike - spot_exp)
+    if leg.side == "BUY":
+        return (intrinsic - leg.premium) * leg.quantity
+    return (leg.premium - intrinsic) * leg.quantity
+
+
+def _leg_t0_pnl(
+    leg: OptionLeg,
+    spot_now: float,
+    t_years: float,
+    rate_pct: float,
+    dividend_yield_pct: float = 0.0,
+    forward_price: Optional[float] = None,
+) -> float:
+    bs = black_scholes_greeks(
+        spot=spot_now,
+        strike=leg.strike,
+        t_years=t_years,
+        iv_pct=leg.iv_pct,
+        option_type=leg.option_type,
+        rate_pct=rate_pct,
+        dividend_yield_pct=dividend_yield_pct,
+        forward_price=forward_price,
+    )
+    theo = bs["price"]
+    if leg.side == "BUY":
+        return (theo - leg.premium) * leg.quantity
+    return (leg.premium - theo) * leg.quantity
 
 
 def analyze_options_strategy(
     *,
     spot: float,
     legs: List[Dict[str, Any]],
+    dte_days: float = 7.0,
     underlying: str = "NIFTY",
-    days_to_expiry: Optional[float] = None,
-    dte_days: Optional[float] = None,
+    expiry: Optional[str] = None,
     rate_pct: Optional[float] = None,
     risk_free_rate: Optional[float] = None,
+    dividend_yield_pct: Optional[float] = None,
+    forward_price: Optional[float] = None,
+    broker_margin: Optional[Dict[str, Any]] = None,
     charges_profile: str = "zerodha",
     charges_overrides: Optional[Dict[str, Any]] = None,
-    range_pct: float = 8.0,
+    exchange: str = "NSE",
     points: int = 81,
 ) -> Dict[str, Any]:
     """
-    Compute full multi-leg options payoff curve (Expiry + T+0), breakevens,
-    net Greeks, estimated margin, and real Indian options trading charges.
+    Compute full multi-leg expiry & T+0 payoff curves, net Greeks, breakevens, POP,
+    SPAN+Exposure or heuristic margin, and exact 2026 Indian options charges.
     """
-    from charges.calculator import ChargeBreakdown
-
     s0 = max(1.0, float(spot))
-    dte = max(0.25, float(dte_days if dte_days is not None else (days_to_expiry if days_to_expiry is not None else 7.0)))
+    u = (underlying or "NIFTY").strip().upper()
+    dte = max(0.25, float(dte_days or 7.0))
+    t_yr = dte / 365.0
     if rate_pct is not None:
-        eff_rate_pct = float(rate_pct)
+        r_pct = float(rate_pct)
     elif risk_free_rate is not None:
         r_val = float(risk_free_rate)
-        eff_rate_pct = r_val * 100.0 if r_val < 1.0 else r_val
+        r_pct = r_val * 100.0 if r_val <= 1.0 else r_val
     else:
-        eff_rate_pct = 6.5
+        r_pct = float(config.RISK_FREE_RATE_PCT)
 
-    if not legs:
-        raise ValueError("At least one option leg is required.")
-
-    cfg = charges_engine.resolve_config(
-        profile=charges_profile,
-        segment="equity_options",
-        overrides=charges_overrides,
+    eff_div = (
+        float(dividend_yield_pct)
+        if dividend_yield_pct is not None
+        else float(INDEX_DIVIDEND_YIELD_PCT.get(u, 0.0))
     )
+    lot_meta = resolve_option_lot_size(u, expiry=expiry)
+    default_lot = int(lot_meta["lot_size"])
 
-    normalized_legs: List[Dict[str, Any]] = []
-    net_delta = net_gamma = net_theta = net_vega = 0.0
-    net_credit = 0.0
-    total_charges_bd = ChargeBreakdown()
-    sell_notional = 0.0
-    buy_debit = 0.0
-
-    for raw in legs:
-        otype = str(raw.get("option_type") or "CE").strip().upper()
-        action = str(raw.get("side") or raw.get("action") or "BUY").strip().upper()
+    parsed: List[OptionLeg] = []
+    for raw in legs or []:
+        side = str(raw.get("side") or "BUY").strip().upper()
+        if side not in {"BUY", "SELL"}:
+            side = "BUY"
+        opt = str(raw.get("option_type") or "CE").strip().upper()
+        if opt not in {"CE", "PE"}:
+            opt = "CE"
         strike = float(raw.get("strike") or s0)
         lots = max(1, int(raw.get("lots") or 1))
-        lot_size = max(1, int(raw.get("lot_size") or 75))
-        qty = lots * lot_size
-        iv_pct = max(1.0, float(raw.get("iv_pct") or 15.0))
+        lot_size = max(1, int(raw.get("lot_size") or default_lot))
+        iv = max(2.0, float(raw.get("iv_pct") or 16.0))
+        prem = raw.get("premium")
+        src = str(raw.get("pricing_source") or "").strip()
+        if prem in (None, ""):
+            prem_val = black_scholes_greeks(
+                spot=s0,
+                strike=strike,
+                t_years=t_yr,
+                iv_pct=iv,
+                option_type=opt,
+                rate_pct=r_pct,
+                dividend_yield_pct=eff_div,
+                forward_price=forward_price,
+            )["price"]
+            src = src or "theoretical_bsm_fallback"
+        else:
+            prem_val = max(0.0, float(prem))
+            src = src or "theoretical_bsm_fallback"
+        parsed.append(
+            OptionLeg(
+                side=side,
+                option_type=opt,
+                strike=strike,
+                lots=lots,
+                lot_size=lot_size,
+                premium=round(prem_val, 2),
+                iv_pct=iv,
+                pricing_source=src,
+                instrument_key=str(raw.get("instrument_key") or ""),
+                trading_symbol=str(raw.get("trading_symbol") or ""),
+            )
+        )
 
+    if not parsed:
+        raise ValueError("At least one option leg is required.")
+
+    # Pricing source classification
+    leg_sources = {lg.pricing_source for lg in parsed}
+    if leg_sources == {"live_chain"}:
+        overall_pricing_source = "live_chain"
+        pricing_warning: Optional[str] = None
+    elif "live_chain" in leg_sources:
+        overall_pricing_source = "mixed_live_and_bsm"
+        pricing_warning = "Some legs use live chain quotes while others use theoretical BSM estimates."
+    else:
+        overall_pricing_source = "theoretical_bsm_fallback"
+        pricing_warning = (
+            f"Premiums are theoretical forward-adjusted BSM estimates (r={r_pct:.2f}%, q={eff_div:.2f}%), "
+            "not live option-chain market quotes."
+        )
+
+    # Exact 2026 Indian options charges (entry + estimated square-off exit)
+    chg_cfg = charges_engine.resolve_config(
+        profile=charges_profile or "zerodha",
+        segment="equity_options",
+        exchange=exchange,
+        overrides=charges_overrides,
+    )
+    total_chg = ChargeBreakdown()
+    net_delta = 0.0
+    net_gamma = 0.0
+    net_theta = 0.0
+    net_vega = 0.0
+    net_premium_flow = 0.0  # +ve = net credit received, -ve = net debit paid
+    leg_details: List[Dict[str, Any]] = []
+    resolved_fwd = None
+
+    for lg in parsed:
+        sign = 1.0 if lg.side == "BUY" else -1.0
         g = black_scholes_greeks(
             spot=s0,
-            strike=strike,
-            days_to_expiry=dte,
-            iv_pct=iv_pct,
-            rate_pct=eff_rate_pct,
-            option_type=otype,
+            strike=lg.strike,
+            t_years=t_yr,
+            iv_pct=lg.iv_pct,
+            option_type=lg.option_type,
+            rate_pct=r_pct,
+            dividend_yield_pct=eff_div,
+            forward_price=forward_price,
         )
-        prem = float(raw["premium"]) if raw.get("premium") not in (None, "") else g["price"]
-        sign = 1.0 if action == "BUY" else -1.0
+        resolved_fwd = g["forward_price"]
+        net_delta += sign * g["delta"] * lg.quantity
+        net_gamma += sign * g["gamma"] * lg.quantity
+        net_theta += sign * g["theta_day"] * lg.quantity
+        net_vega += sign * g["vega"] * lg.quantity
+        net_premium_flow += (-sign) * lg.premium * lg.quantity
 
-        net_delta += sign * g["delta"] * qty
-        net_gamma += sign * g["gamma"] * qty
-        net_theta += sign * g["theta"] * qty
-        net_vega += sign * g["vega"] * qty
-        net_credit += (-sign) * prem * qty
+        open_leg = charges_engine.calculate_leg(
+            side=lg.side, price=lg.premium, quantity=lg.quantity, cfg=chg_cfg, include_slippage=True
+        )
+        close_side = "SELL" if lg.side == "BUY" else "BUY"
+        close_leg = charges_engine.calculate_leg(
+            side=close_side, price=lg.premium, quantity=lg.quantity, cfg=chg_cfg, include_slippage=False
+        )
+        leg_chg = ChargeBreakdown()
+        leg_chg.add(open_leg)
+        leg_chg.add(close_leg)
+        total_chg.add(leg_chg)
 
-        if action == "SELL":
-            sell_notional += s0 * qty
-        else:
-            buy_debit += prem * qty
-
-        leg_chg = charges_engine.calculate_leg(side=action, price=prem, quantity=qty, cfg=cfg, include_slippage=True)
-        total_charges_bd.add(leg_chg)
-
-        normalized_legs.append(
+        leg_details.append(
             {
-                "option_type": otype,
-                "side": action,
-                "action": action,
-                "strike": round(strike, 2),
-                "lots": lots,
-                "lot_size": lot_size,
-                "qty": qty,
-                "premium": round(prem, 2),
-                "bs_price": round(g["price"], 2),
-                "iv_pct": round(iv_pct, 2),
-                "expiry": str(raw.get("expiry") or ""),
-                "trading_symbol": str(raw.get("trading_symbol") or f"{underlying.upper()} {int(strike)} {otype}"),
+                "side": lg.side,
+                "option_type": lg.option_type,
+                "strike": lg.strike,
+                "lots": lg.lots,
+                "lot_size": lg.lot_size,
+                "qty": lg.quantity,
+                "quantity": lg.quantity,
+                "premium": lg.premium,
+                "iv_pct": lg.iv_pct,
+                "pricing_source": lg.pricing_source,
+                "instrument_key": lg.instrument_key,
+                "trading_symbol": lg.trading_symbol,
+                "tradingsymbol": lg.trading_symbol,
+                "bs_price": g["price"],
+                "theoretical_price": g["price"],
                 "delta": round(sign * g["delta"], 4),
                 "gamma": round(sign * g["gamma"], 6),
                 "theta": round(sign * g["theta"], 4),
-                "vega": round(sign * g["vega"], 4),
-                "greeks": g,
-                "entry_charges": round(leg_chg.total_charges, 2),
+                "theta_day": round(sign * g["theta_day"] * lg.quantity, 4),
+                "vega": round(sign * g["vega"] * lg.quantity, 4),
+                "estimated_charges": round(leg_chg.total_charges, 2),
             }
         )
 
-    total_entry_charges = total_charges_bd.total_charges
+    charges_inr = round(total_chg.total_charges, 2)
 
-    strikes = [l["strike"] for l in normalized_legs]
-    span = max(s0 * (float(range_pct or 8.0) / 100.0), (max(strikes) - min(strikes)) * 1.35, s0 * 0.04)
-    lo = max(1.0, min(s0, min(strikes)) - span * 0.5)
-    hi = max(s0, max(strikes)) + span * 0.5
-    n_pts = max(25, min(161, int(points or 81)))
+    # Spot range spanning +/- 12% around spot & all strikes, ensuring all exact strikes are sampled
+    strikes = [lg.strike for lg in parsed]
+    low_s = min(s0 * 0.88, min(strikes) * 0.94)
+    high_s = max(s0 * 1.12, max(strikes) * 1.06)
+    n_pts = max(41, int(points))
+    step_s = (high_s - low_s) / float(n_pts - 1)
+    grid_spots = sorted(
+        {round(low_s + idx * step_s, 4) for idx in range(n_pts)}
+        | {round(float(k), 4) for k in strikes}
+        | {round(s0, 4)}
+    )
 
-    payoff_curve: List[Dict[str, float]] = []
-    for i in range(n_pts):
-        px = lo + (hi - lo) * (i / float(n_pts - 1))
-        exp_pnl = 0.0
-        t0_pnl = 0.0
-        for l in normalized_legs:
-            sign = 1.0 if l["action"] == "BUY" else -1.0
-            intrinsic = max(0.0, px - l["strike"]) if l["option_type"] == "CE" else max(0.0, l["strike"] - px)
-            exp_pnl += sign * (intrinsic - l["premium"]) * l["qty"]
-            now_g = black_scholes_greeks(
-                spot=px,
-                strike=l["strike"],
-                days_to_expiry=dte,
-                iv_pct=l["iv_pct"],
-                rate_pct=eff_rate_pct,
-                option_type=l["option_type"],
-            )
-            t0_pnl += sign * (now_g["price"] - l["premium"]) * l["qty"]
-        payoff_curve.append(
+    curve: List[Dict[str, Any]] = []
+    breakevens_net: List[float] = []
+    breakevens_gross: List[float] = []
+    prev_net = None
+    prev_gross = None
+    prev_x = None
+
+    for x in grid_spots:
+        exp_gross = sum(_leg_expiry_pnl(lg, x) for lg in parsed)
+        exp_net = exp_gross - charges_inr
+        # For T+0 curve, scale forward proportionally with hypothetical spot x if forward_price was supplied
+        x_fwd = (forward_price * (x / s0)) if (forward_price is not None and forward_price > 0) else None
+        t0_gross = sum(
+            _leg_t0_pnl(lg, x, t_yr, r_pct, dividend_yield_pct=eff_div, forward_price=x_fwd)
+            for lg in parsed
+        )
+        t0_net = t0_gross - (charges_inr * 0.5)
+        curve.append(
             {
-                "spot": round(px, 2),
-                "expiry_pnl": round(exp_pnl - total_entry_charges, 2),
-                "expiry_gross_pnl": round(exp_pnl, 2),
-                "t0_pnl": round(t0_pnl - total_entry_charges, 2),
+                "spot": round(x, 2),
+                "expiry_pnl": round(exp_net, 2),
+                "expiry_gross_pnl": round(exp_gross, 2),
+                "expiry_net_pnl": round(exp_net, 2),
+                "t0_pnl": round(t0_net, 2),
+                "t0_net_pnl": round(t0_net, 2),
             }
         )
+        if prev_net is not None and prev_x is not None:
+            if (prev_net < 0 <= exp_net) or (prev_net > 0 >= exp_net):
+                frac = abs(prev_net) / max(1e-9, abs(exp_net - prev_net))
+                be = prev_x + frac * (x - prev_x)
+                breakevens_net.append(round(be, 2))
+        if prev_gross is not None and prev_x is not None:
+            if (prev_gross < 0 <= exp_gross) or (prev_gross > 0 >= exp_gross):
+                frac = abs(prev_gross) / max(1e-9, abs(exp_gross - prev_gross))
+                be_g = prev_x + frac * (x - prev_x)
+                breakevens_gross.append(round(be_g, 2))
+        prev_net = exp_net
+        prev_gross = exp_gross
+        prev_x = x
 
-    def _find_breakevens(field: str) -> List[float]:
-        found: List[float] = []
-        for i in range(1, len(payoff_curve)):
-            y1 = payoff_curve[i - 1][field]
-            y2 = payoff_curve[i][field]
-            if y1 == 0:
-                found.append(payoff_curve[i - 1]["spot"])
-            elif (y1 < 0 and y2 > 0) or (y1 > 0 and y2 < 0):
-                x1, x2 = payoff_curve[i - 1]["spot"], payoff_curve[i]["spot"]
-                frac = abs(y1) / (abs(y1) + abs(y2))
-                found.append(round(x1 + frac * (x2 - x1), 2))
-        return found[:4]
+    # Detect unlimited tail risk from asymptotic slopes beyond extreme strikes
+    far_high_slope = sum((1 if lg.side == "BUY" else -1) * lg.quantity for lg in parsed if lg.option_type == "CE")
+    far_low_slope = sum((1 if lg.side == "BUY" else -1) * lg.quantity for lg in parsed if lg.option_type == "PE")
+    unlimited_profit = far_high_slope > 0 or far_low_slope > 0
+    unlimited_loss = far_high_slope < 0 or far_low_slope < 0
 
-    breakevens_net = _find_breakevens("expiry_pnl")
-    breakevens_gross = _find_breakevens("expiry_gross_pnl")
+    max_profit_net = max(pt["expiry_net_pnl"] for pt in curve)
+    max_loss_net = min(pt["expiry_net_pnl"] for pt in curve)
+    max_profit_gross = max(pt["expiry_gross_pnl"] for pt in curve)
+    max_loss_gross = min(pt["expiry_gross_pnl"] for pt in curve)
 
-    exp_vals_net = [p["expiry_pnl"] for p in payoff_curve]
-    exp_vals_gross = [p["expiry_gross_pnl"] for p in payoff_curve]
-    max_profit_net = max(exp_vals_net)
-    max_loss_net = min(exp_vals_net)
-    max_profit_gross = max(exp_vals_gross)
-    max_loss_gross = min(exp_vals_gross)
-
-    # Check tail slopes to identify theoretically unlimited profit/loss
-    right_slope = payoff_curve[-1]["expiry_gross_pnl"] - payoff_curve[-2]["expiry_gross_pnl"]
-    unlimited_profit = right_slope > 1e-3
-    unlimited_loss = right_slope < -1e-3
-
-    # Practical NSE SPAN+Exposure hedge margin estimate
-    if sell_notional > 0:
-        est_margin = max(abs(max_loss_net), sell_notional * (0.045 if not unlimited_loss else 0.11)) + buy_debit
-    else:
-        est_margin = buy_debit
-
-    risk_reward_net = (
+    rr_net = (
         round(abs(max_profit_net / max_loss_net), 2)
-        if (not unlimited_profit and not unlimited_loss and max_loss_net < 0)
+        if (not unlimited_profit and not unlimited_loss and max_loss_net < -1e-6)
         else None
     )
-    risk_reward_gross = (
+    rr_gross = (
         round(abs(max_profit_gross / max_loss_gross), 2)
-        if (not unlimited_profit and not unlimited_loss and max_loss_gross < 0)
+        if (not unlimited_profit and not unlimited_loss and max_loss_gross < -1e-6)
         else None
     )
-    net_greeks = {
-        "delta": round(net_delta, 4),
-        "gamma": round(net_gamma, 6),
-        "theta": round(net_theta, 4),
-        "vega": round(net_vega, 4),
-    }
+
+    # Approximate POP using log-normal forward distribution at expiry
+    avg_iv = sum(lg.iv_pct for lg in parsed) / float(len(parsed))
+    sigma_t = max(0.005, (avg_iv / 100.0) * math.sqrt(t_yr))
+    mu = math.log(max(1e-6, resolved_fwd or s0)) - 0.5 * sigma_t * sigma_t
+    profit_weight = 0.0
+    total_weight = 0.0
+    for pt in curve:
+        x = max(1.0, pt["spot"])
+        z = (math.log(x) - mu) / sigma_t
+        w = _norm_pdf(z) / x
+        total_weight += w
+        if pt["expiry_net_pnl"] > 0:
+            profit_weight += w
+    pop_pct = (profit_weight / total_weight) * 100.0 if total_weight > 0 else 0.0
+
+    # Margin: prefer authoritative broker SPAN + Exposure API; otherwise explicitly tag heuristic estimate
+    sell_notional = sum(lg.strike * lg.quantity for lg in parsed if lg.side == "SELL")
+    buy_debit = sum(lg.premium * lg.quantity for lg in parsed if lg.side == "BUY")
+    heuristic_margin = round(
+        max(abs(max_loss_net), sell_notional * (0.045 if not unlimited_loss else 0.11)) + buy_debit,
+        2,
+    )
+
+    if isinstance(broker_margin, dict) and float(broker_margin.get("total_margin") or 0.0) > 0:
+        est_margin = round(float(broker_margin["total_margin"]), 2)
+        final_margin = round(float(broker_margin.get("final_margin") or est_margin), 2)
+        span_margin = round(float(broker_margin.get("span_margin") or 0.0), 2)
+        exposure_margin = round(float(broker_margin.get("exposure_margin") or 0.0), 2)
+        margin_source = "broker_span_api"
+        margin_broker = str(broker_margin.get("broker") or "")
+        margin_warning: Optional[str] = None
+    else:
+        est_margin = heuristic_margin
+        final_margin = heuristic_margin
+        span_margin = 0.0
+        exposure_margin = 0.0
+        margin_source = "estimated_heuristic"
+        margin_broker = ""
+        margin_warning = (
+            "Margin is a rough heuristic estimate (no active broker SPAN/Exposure API connected). "
+            "Do not use for live position sizing."
+        )
+
+    charges_dict = total_chg.to_dict()
+    net_prem_label = "Net Credit" if net_premium_flow >= 0 else "Net Debit"
 
     return {
         "ok": True,
-        "underlying": underlying.strip().upper(),
+        "underlying": u,
+        "expiry": expiry or lot_meta.get("expiry"),
         "spot": round(s0, 2),
-        "days_to_expiry": round(dte, 2),
-        "dte_days": round(dte, 2),
-        "net_premium": round(net_credit, 2),
-        "net_premium_label": "Net Credit" if net_credit >= 0 else "Net Debit",
+        "forward_price": resolved_fwd,
+        "dte_days": dte,
+        "risk_free_rate_pct": round(r_pct, 4),
+        "dividend_yield_pct": round(eff_div, 4),
+        "lot_size_default": default_lot,
+        "lot_size_source": lot_meta["lot_size_source"],
+        "pricing_source": overall_pricing_source,
+        "pricing_warning": pricing_warning,
+        "margin_source": margin_source,
+        "margin_broker": margin_broker,
+        "margin_warning": margin_warning,
+        "span_margin_inr": span_margin,
+        "exposure_margin_inr": exposure_margin,
+        "final_margin_inr": final_margin,
+        "charges_profile": chg_cfg.profile,
+        # Top-level fields consumed by OptionsStudio and API contracts
+        "net_premium": round(net_premium_flow, 2),
+        "net_premium_label": net_prem_label,
         "max_profit": round(max_profit_net, 2),
         "max_profit_net": round(max_profit_net, 2),
         "max_profit_gross": round(max_profit_gross, 2),
@@ -425,45 +734,70 @@ def analyze_options_strategy(
         "max_loss_net": round(max_loss_net, 2),
         "max_loss_gross": round(max_loss_gross, 2),
         "max_loss_unlimited": unlimited_loss,
-        "risk_reward": risk_reward_net,
-        "risk_reward_net": risk_reward_net,
-        "risk_reward_gross": risk_reward_gross,
+        "risk_reward": rr_net,
+        "risk_reward_net": rr_net,
+        "risk_reward_gross": rr_gross,
         "breakevens": breakevens_net,
         "breakevens_net": breakevens_net,
         "breakevens_gross": breakevens_gross,
-        "estimated_margin_inr": round(est_margin, 2),
-        "charges": total_charges_bd.to_dict(),
-        "net_greeks": net_greeks,
-        "legs": normalized_legs,
+        "estimated_margin_inr": est_margin,
+        "charges": charges_dict,
+        "charges_breakdown": charges_dict,
+        "net_greeks": {
+            "delta": round(net_delta, 4),
+            "gamma": round(net_gamma, 6),
+            "theta": round(net_theta, 4),
+            "vega": round(net_vega, 4),
+        },
+        "legs": leg_details,
         "summary": {
-            "net_credit": round(net_credit, 2),
-            "entry_charges": round(total_entry_charges, 2),
-            "max_profit": None if unlimited_profit else round(max_profit_net, 2),
+            "net_premium_flow": round(net_premium_flow, 2),
+            "estimated_charges": charges_inr,
             "max_profit_net": None if unlimited_profit else round(max_profit_net, 2),
-            "max_profit_gross": None if unlimited_profit else round(max_profit_gross, 2),
-            "max_loss": None if unlimited_loss else round(max_loss_net, 2),
             "max_loss_net": None if unlimited_loss else round(max_loss_net, 2),
+            "max_profit_gross": None if unlimited_profit else round(max_profit_gross, 2),
             "max_loss_gross": None if unlimited_loss else round(max_loss_gross, 2),
             "unlimited_profit": unlimited_profit,
             "unlimited_loss": unlimited_loss,
             "breakevens": breakevens_net,
-            "breakevens_net": breakevens_net,
             "breakevens_gross": breakevens_gross,
-            "estimated_margin": round(est_margin, 2),
-            "risk_reward": risk_reward_net,
-            "risk_reward_net": risk_reward_net,
-            "risk_reward_gross": risk_reward_gross,
+            "probability_of_profit_pct": round(pop_pct, 1),
+            "estimated_margin_inr": est_margin,
+            "final_margin_inr": final_margin,
+            "span_margin_inr": span_margin,
+            "exposure_margin_inr": exposure_margin,
+            "margin_source": margin_source,
+            "pricing_source": overall_pricing_source,
+            "risk_reward_ratio": rr_net,
         },
-        "greeks": net_greeks,
-        "payoff_curve": payoff_curve,
+        "greeks": {
+            "net_delta": round(net_delta, 4),
+            "net_gamma": round(net_gamma, 6),
+            "net_theta_day": round(net_theta, 4),
+            "net_vega": round(net_vega, 4),
+        },
+        "payoff_curve": curve,
     }
 
 
+OPTIONS_TEMPLATES = STRATEGY_TEMPLATES
+
+
+def list_options_templates() -> List[Dict[str, Any]]:
+    return [dict(item) for item in STRATEGY_TEMPLATES]
+
+
 __all__ = [
+    "INDEX_DIVIDEND_YIELD_PCT",
     "OPTIONS_TEMPLATES",
     "OptionLeg",
+    "SEBI_2026_FALLBACK_LOT_SIZES",
+    "STRATEGY_TEMPLATES",
+    "UNDERLYING_STRIKE_STEP",
+    "UNDERLYING_UPSTOX_INDEX_KEY",
     "analyze_options_strategy",
     "black_scholes_greeks",
     "build_template_legs",
     "list_options_templates",
+    "resolve_option_lot_size",
 ]

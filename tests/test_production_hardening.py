@@ -695,11 +695,12 @@ class SafeStrat(BacktestStrategy):
 
     # ── Test 10: Backtest Sharpe Consistency, Short Gap-Stop & Completed-Bar
     def test_10_backtest_sharpe_short_gap_stop_and_completed_bar_cache(self) -> None:
-        # Build identical daily equity trajectory sampled at 1day vs 5minute
+        # Build identical daily equity trajectory sampled at 1day vs 5minute (>= 30 trading days for valid Sharpe)
         daily_curve = []
         five_min_curve = []
         eq = 100000.0
-        daily_changes = [0.008, -0.003, 0.011, -0.002, 0.009, 0.005, -0.004, 0.007, 0.006, 0.003]
+        base_pattern = [0.008, -0.003, 0.011, -0.002, 0.009, 0.005, -0.004, 0.007, 0.006, 0.003]
+        daily_changes = (base_pattern * 4)[:35]
         start_day = date(2026, 7, 6)
         for i, chg in enumerate(daily_changes):
             d_str = (start_day + timedelta(days=i)).isoformat()
@@ -715,8 +716,14 @@ class SafeStrat(BacktestStrategy):
 
         s_day = compute_sharpe_metrics(daily_curve, initial_capital=100000.0, timeframe="1day", exchange="NSE")
         s_5m = compute_sharpe_metrics(five_min_curve, initial_capital=100000.0, timeframe="5minute", exchange="NSE")
+        self.assertIsNotNone(s_day["sharpe_ratio"])
         self.assertAlmostEqual(s_day["sharpe_ratio"], s_5m["sharpe_ratio"], places=2)
         self.assertEqual(s_5m["sharpe_method"], "daily_resampled_sqrt252")
+
+        # Short sample (< 30 trading days) must suppress Sharpe ratio
+        s_short = compute_sharpe_metrics(daily_curve[:10], initial_capital=100000.0, timeframe="1day", exchange="NSE")
+        self.assertIsNone(s_short["sharpe_ratio"])
+        self.assertTrue(s_short["sharpe_suppressed"])
 
         # Short gap-through-stop fills at bar_open (not optimistic sl_px)
         bars = []
@@ -817,7 +824,7 @@ class SafeStrat(BacktestStrategy):
                 provider="upstox",
                 fetcher=minute_fetcher,
             )
-            jan_file = tmp / "parquet" / "upstox" / "raw" / "NSE" / "1minute" / "RELIANCE" / "2026-01.parquet"
+            jan_file = tmp / "parquet" / "upstox" / "split_adjusted" / "NSE" / "1minute" / "RELIANCE" / "2026-01.parquet"
             self.assertTrue(jan_file.exists(), f"Expected monthly parquet at {jan_file}")
             jan_mtime_before = jan_file.stat().st_mtime_ns
             writes_before = len(pio.write_log)
@@ -835,7 +842,7 @@ class SafeStrat(BacktestStrategy):
                 provider="upstox",
                 fetcher=minute_fetcher,
             )
-            feb_file = tmp / "parquet" / "upstox" / "raw" / "NSE" / "1minute" / "RELIANCE" / "2026-02.parquet"
+            feb_file = tmp / "parquet" / "upstox" / "split_adjusted" / "NSE" / "1minute" / "RELIANCE" / "2026-02.parquet"
             self.assertTrue(feb_file.exists(), f"Expected monthly parquet at {feb_file}")
 
             # Jan file MUST NOT have been rewritten when adding Feb data
@@ -1642,8 +1649,8 @@ class SafeStrat(BacktestStrategy):
         # Verify actual backtest engine produces zero SL/TP/TSL exits even on +/-25% swings
         from backtest.engine import BacktestEngine
 
-        # Build 70 bars with big swings that would definitely trip 3% SL or 7% TP
-        prices = [100.0] * 30 + [102.0, 105.0, 110.0, 128.0, 88.0, 130.0, 85.0, 125.0, 120.0, 115.0] + [90.0] * 30
+        # Build 120 bars with big swings (past 5x EMA(15)=75 warm-up) that would definitely trip 3% SL or 7% TP
+        prices = [100.0] * 80 + [102.0, 105.0, 110.0, 128.0, 88.0, 130.0, 85.0, 125.0, 120.0, 115.0] + [90.0] * 30
         candles = []
         d0 = date(2025, 1, 1)
         for i, c in enumerate(prices):
@@ -1671,10 +1678,11 @@ class SafeStrat(BacktestStrategy):
                 params={"fast_period": 5, "slow_period": 15},
                 timeframe="1day",
                 from_date="2025-01-01",
-                to_date="2025-03-31",
+                to_date="2025-05-31",
                 stop_loss_pct=0.0,
                 take_profit_pct=0.0,
                 trailing_sl_pct=0.0,
+                adjustment_mode="raw",
                 fetcher=lambda *a, **k: candles,
             )
             self.assertGreaterEqual(len(res["trades"]), 1)

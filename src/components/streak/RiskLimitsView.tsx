@@ -12,30 +12,14 @@ import {
   ShieldOff,
 } from 'lucide-react';
 
-interface RiskLimitsState {
-  capital: number;
-  max_order_value: number;
-  max_total_exposure: number;
-  max_daily_loss: number;
-  max_open_positions: number;
-  max_symbol_exposure_pct: number;
-  max_orders_per_minute: number;
-}
-
-interface RiskApiPayload {
-  ok?: boolean;
-  limits?: Partial<RiskLimitsState>;
-  policy?: Partial<RiskLimitsState>;
-  metrics?: {
-    total_exposure?: number;
-    open_positions?: number;
-    realized_pnl?: number;
-    daily_loss?: number;
-    exposure_pct?: number;
-  };
-  breaches?: string[];
-  kill_switch?: { engaged: boolean; reason?: string; updated_at_ist?: string };
-}
+import {
+  DEFAULT_RISK_LIMITS_POLICY,
+  type RiskBreach,
+  type RiskEvaluationResponse,
+  type RiskLimitsPolicy,
+  type RiskLimitsUpdateRequest,
+  type RiskTelemetry,
+} from '../../types/riskPolicy.generated';
 
 interface PreflightCheck {
   gate?: string;
@@ -73,20 +57,12 @@ interface TelegramStatus {
   notify_scanner_alerts: boolean;
 }
 
-const DEFAULT_LIMITS: RiskLimitsState = {
-  capital: 500000,
-  max_order_value: 100000,
-  max_total_exposure: 400000,
-  max_daily_loss: 15000,
-  max_open_positions: 8,
-  max_symbol_exposure_pct: 25,
-  max_orders_per_minute: 20,
-};
-
 export function RiskLimitsView() {
-  const [limits, setLimits] = useState<RiskLimitsState>(DEFAULT_LIMITS);
-  const [metrics, setMetrics] = useState<RiskApiPayload['metrics']>({});
-  const [breaches, setBreaches] = useState<string[]>([]);
+  const [limits, setLimits] = useState<RiskLimitsPolicy>(DEFAULT_RISK_LIMITS_POLICY);
+  const [policyLoaded, setPolicyLoaded] = useState(false);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [telemetry, setTelemetry] = useState<Partial<RiskTelemetry>>({});
+  const [breaches, setBreaches] = useState<RiskBreach[]>([]);
   const [killSwitch, setKillSwitch] = useState<{ engaged: boolean; reason?: string }>({ engaged: false });
   const [watchdog, setWatchdog] = useState<WatchdogStatus | null>(null);
   const [killReason, setKillReason] = useState('Manual operator halt');
@@ -123,45 +99,93 @@ export function RiskLimitsView() {
     null
   );
 
+  const applyEvaluationPayload = useCallback((riskBody: Partial<RiskEvaluationResponse>) => {
+    if (riskBody.limits) {
+      const src = riskBody.limits;
+      const cap = Number(src.total_capital_inr ?? DEFAULT_RISK_LIMITS_POLICY.total_capital_inr);
+      const pct = Number(src.max_capital_per_trade_pct ?? DEFAULT_RISK_LIMITS_POLICY.max_capital_per_trade_pct);
+      setLimits({
+        total_capital_inr: cap,
+        max_capital_per_trade_pct: pct,
+        max_gross_exposure_inr: Number(src.max_gross_exposure_inr ?? DEFAULT_RISK_LIMITS_POLICY.max_gross_exposure_inr),
+        max_daily_loss_inr: Number(src.max_daily_loss_inr ?? DEFAULT_RISK_LIMITS_POLICY.max_daily_loss_inr),
+        max_open_positions: Number(src.max_open_positions ?? DEFAULT_RISK_LIMITS_POLICY.max_open_positions),
+        min_margin_buffer_pct: Number(src.min_margin_buffer_pct ?? DEFAULT_RISK_LIMITS_POLICY.min_margin_buffer_pct),
+        auto_engage_kill_switch: Boolean(
+          src.auto_engage_kill_switch ?? DEFAULT_RISK_LIMITS_POLICY.auto_engage_kill_switch
+        ),
+        flatten_on_kill_switch: Boolean(
+          src.flatten_on_kill_switch ?? DEFAULT_RISK_LIMITS_POLICY.flatten_on_kill_switch
+        ),
+        effective_max_order_value_inr: Number(
+          src.effective_max_order_value_inr ?? Math.round(cap * (pct / 100) * 100) / 100
+        ),
+        updated_at_ist: src.updated_at_ist ?? null,
+      });
+      setPolicyLoaded(true);
+    }
+    if (riskBody.telemetry) {
+      setTelemetry(riskBody.telemetry);
+    }
+    if (Array.isArray(riskBody.breaches)) {
+      setBreaches(
+        riskBody.breaches.map((b) =>
+          typeof b === 'string'
+            ? { rule: 'policy', severity: 'WARNING', message: b }
+            : {
+                rule: String(b.rule || 'policy'),
+                severity: String(b.severity || 'WARNING'),
+                message: String(b.message || ''),
+              }
+        )
+      );
+    }
+    if (riskBody.kill_switch) {
+      setKillSwitch({
+        engaged: Boolean(riskBody.kill_switch.engaged),
+        reason: riskBody.kill_switch.reason,
+      });
+    }
+  }, []);
+
   const loadRisk = useCallback(async () => {
     setLoading(true);
+    setLoadError(null);
     try {
       const [riskRes, ksRes, tgRes] = await Promise.all([
         apiFetch('/api/analytics/risk'),
         apiFetch('/api/live/status'),
         apiFetch('/api/notifications/telegram'),
       ]);
-      const riskBody = (await riskRes.json().catch(() => ({}))) as RiskApiPayload;
+      const riskBody = (await riskRes.json().catch(() => ({}))) as Partial<RiskEvaluationResponse> & {
+        detail?: string;
+        watchdog?: WatchdogStatus;
+      };
       const ksBody = await ksRes.json().catch(() => ({}));
       const tgBody = await tgRes.json().catch(() => null);
-      const src = riskBody.limits || riskBody.policy || {};
-      setLimits((prev) => ({
-        capital: Number(src.capital ?? prev.capital),
-        max_order_value: Number(src.max_order_value ?? prev.max_order_value),
-        max_total_exposure: Number(src.max_total_exposure ?? prev.max_total_exposure),
-        max_daily_loss: Number(src.max_daily_loss ?? prev.max_daily_loss),
-        max_open_positions: Number(src.max_open_positions ?? prev.max_open_positions),
-        max_symbol_exposure_pct: Number(src.max_symbol_exposure_pct ?? prev.max_symbol_exposure_pct),
-        max_orders_per_minute: Number(src.max_orders_per_minute ?? prev.max_orders_per_minute),
-      }));
-      setMetrics(riskBody.metrics || {});
-      setBreaches(Array.isArray(riskBody.breaches) ? riskBody.breaches : []);
-      const ks = ksBody.kill_switch || (typeof ksBody.engaged === 'boolean' ? ksBody : null);
+
+      if (!riskRes.ok) {
+        setLoadError(riskBody.detail || `Could not load effective risk policy (HTTP ${riskRes.status}).`);
+      } else {
+        applyEvaluationPayload(riskBody);
+      }
+
+      const ks = riskBody.kill_switch || ksBody.kill_switch || (typeof ksBody.engaged === 'boolean' ? ksBody : null);
       if (ks) {
         setKillSwitch({ engaged: Boolean(ks.engaged), reason: ks.reason });
       }
-      if (ksBody.watchdog) {
-        setWatchdog(ksBody.watchdog as WatchdogStatus);
+      if (ksBody.watchdog || riskBody.watchdog) {
+        setWatchdog((ksBody.watchdog || riskBody.watchdog) as WatchdogStatus);
       }
       if (tgBody && typeof tgBody === 'object' && typeof tgBody.enabled === 'boolean') {
         setTg(tgBody as TelegramStatus);
       }
-    } catch {
-      // keep defaults
+    } catch (err) {
+      setLoadError(err instanceof Error ? err.message : 'Failed to reach risk policy endpoint.');
     } finally {
       setLoading(false);
     }
-  }, []);
+  }, [applyEvaluationPayload]);
 
   useEffect(() => {
     void loadRisk();
@@ -224,15 +248,36 @@ export function RiskLimitsView() {
     setSaving(true);
     setFeedback(null);
     try {
+      // Strictly construct the canonical RiskLimitsUpdateRequest (extra fields are forbidden by the API)
+      const payload: RiskLimitsUpdateRequest = {
+        total_capital_inr: Number(limits.total_capital_inr),
+        max_capital_per_trade_pct: Number(limits.max_capital_per_trade_pct),
+        max_gross_exposure_inr: Number(limits.max_gross_exposure_inr),
+        max_daily_loss_inr: Number(limits.max_daily_loss_inr),
+        max_open_positions: Math.trunc(Number(limits.max_open_positions)),
+        min_margin_buffer_pct: Number(limits.min_margin_buffer_pct),
+        auto_engage_kill_switch: Boolean(limits.auto_engage_kill_switch),
+        flatten_on_kill_switch: Boolean(limits.flatten_on_kill_switch),
+      };
       const res = await apiFetch('/api/analytics/risk', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(limits),
+        body: JSON.stringify(payload),
       });
-      const body = await res.json().catch(() => ({}));
-      if (!res.ok) throw new Error(body.detail || 'Could not update risk limits.');
-      setFeedback({ type: 'ok', text: 'Risk policy saved and enforced across quick orders and live deployments.' });
-      await loadRisk();
+      const body = (await res.json().catch(() => ({}))) as Partial<RiskEvaluationResponse> & {
+        detail?: string | Array<{ loc?: unknown[]; msg?: string }>;
+      };
+      if (!res.ok) {
+        const errDetail = Array.isArray(body.detail)
+          ? body.detail.map((d) => d.msg || JSON.stringify(d)).join('; ')
+          : body.detail;
+        throw new Error(errDetail || 'Could not update risk limits.');
+      }
+      applyEvaluationPayload(body);
+      setFeedback({
+        type: 'ok',
+        text: 'Risk policy saved and verified against backend pre-trade & watchdog guardrails.',
+      });
     } catch (err) {
       setFeedback({ type: 'err', text: err instanceof Error ? err.message : 'Save failed.' });
     } finally {
@@ -247,14 +292,23 @@ export function RiskLimitsView() {
       const res = await apiFetch('/api/live/kill-switch', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ engaged: engage, reason: engage ? killReason : 'Operator resumed trading' }),
+        body: JSON.stringify({
+          engaged: engage,
+          reason: engage ? killReason : 'Operator resumed trading',
+          cancel_open_orders: engage,
+          flatten_positions: engage ? Boolean(limits.flatten_on_kill_switch) : false,
+        }),
       });
       const body = await res.json().catch(() => ({}));
       if (!res.ok) throw new Error(body.detail || 'Kill switch toggle failed.');
       setKillSwitch({ engaged: engage, reason: engage ? killReason : undefined });
       setFeedback({
         type: 'ok',
-        text: engage ? 'Emergency Kill Switch ENGAGED — all live order routing halted.' : 'Kill Switch released.',
+        text: engage
+          ? limits.flatten_on_kill_switch
+            ? 'Emergency Kill Switch ENGAGED — working orders cancelled and open positions flattened.'
+            : 'Emergency Kill Switch ENGAGED — working orders cancelled and remaining positions kept on SL/TP protection.'
+          : 'Kill Switch released.',
       });
     } catch (err) {
       setFeedback({ type: 'err', text: err instanceof Error ? err.message : 'Toggle failed.' });
@@ -296,10 +350,18 @@ export function RiskLimitsView() {
     }
   };
 
-  const exposureUsed = Number(metrics?.total_exposure ?? 0);
-  const exposurePct = limits.max_total_exposure > 0 ? Math.min(100, (exposureUsed / limits.max_total_exposure) * 100) : 0;
-  const dailyLoss = Math.abs(Math.min(0, Number(metrics?.realized_pnl ?? 0)));
-  const lossPct = limits.max_daily_loss > 0 ? Math.min(100, (dailyLoss / limits.max_daily_loss) * 100) : 0;
+  const effectiveMaxOrderValue =
+    Math.round(limits.total_capital_inr * (limits.max_capital_per_trade_pct / 100) * 100) / 100;
+  const exposureUsed = Number(telemetry.gross_exposure_inr ?? 0);
+  const exposurePct =
+    limits.max_gross_exposure_inr > 0
+      ? Math.min(100, (exposureUsed / limits.max_gross_exposure_inr) * 100)
+      : 0;
+  const dailyLoss = Number(telemetry.daily_loss_inr ?? 0);
+  const lossPct =
+    limits.max_daily_loss_inr > 0
+      ? Math.min(100, (dailyLoss / limits.max_daily_loss_inr) * 100)
+      : 0;
 
   return (
     <div className="space-y-5">
@@ -321,6 +383,17 @@ export function RiskLimitsView() {
         </button>
       </div>
 
+      {/* Load Failure Warning (never silently mask failed GET with local defaults) */}
+      {loadError && (
+        <div className="rounded-xl border border-amber-800/80 bg-amber-950/40 p-4 text-xs text-amber-200">
+          <div className="flex items-center gap-2 font-semibold text-amber-300">
+            <AlertTriangle className="h-4 w-4" />
+            <span>Could Not Load Active Server Risk Policy</span>
+          </div>
+          <p className="mt-1 text-amber-200/90">{loadError}</p>
+        </div>
+      )}
+
       {/* Active Breaches Banner */}
       {(breaches.length > 0 || killSwitch.engaged) && (
         <div className="rounded-xl border border-red-800/80 bg-red-950/40 p-4 text-xs text-red-200">
@@ -332,7 +405,9 @@ export function RiskLimitsView() {
           {breaches.length > 0 && (
             <ul className="mt-2 list-disc space-y-1 pl-5">
               {breaches.map((b, i) => (
-                <li key={i}>{b}</li>
+                <li key={`${b.rule}-${i}`}>
+                  <span className="font-mono font-semibold text-red-300">[{b.severity}]</span> {b.message}
+                </li>
               ))}
             </ul>
           )}
@@ -344,20 +419,22 @@ export function RiskLimitsView() {
         <div className="rounded-xl border border-slate-800 bg-[#111827] p-4">
           <div className="text-xs font-medium text-slate-400">Account Risk Capital</div>
           <div className="mt-1.5 font-mono text-xl font-bold text-slate-100 tabular-nums">
-            ₹{limits.capital.toLocaleString('en-IN')}
+            ₹{limits.total_capital_inr.toLocaleString('en-IN')}
           </div>
-          <div className="mt-1 font-mono text-[11px] text-slate-500">
-            Max Single Order: ₹{limits.max_order_value.toLocaleString('en-IN')}
+          <div className="mt-1 font-mono text-[11px] text-slate-400 tabular-nums">
+            Max Single Order ({limits.max_capital_per_trade_pct}%): ₹
+            {effectiveMaxOrderValue.toLocaleString('en-IN', { maximumFractionDigits: 2 })}
           </div>
         </div>
 
         <div className="rounded-xl border border-slate-800 bg-[#111827] p-4">
           <div className="flex items-center justify-between text-xs font-medium text-slate-400">
-            <span>Total Exposure</span>
-            <span className="font-mono text-slate-300">{exposurePct.toFixed(1)}%</span>
+            <span>Gross Exposure</span>
+            <span className="font-mono text-slate-300 tabular-nums">{exposurePct.toFixed(1)}%</span>
           </div>
           <div className="mt-1.5 font-mono text-xl font-bold text-slate-100 tabular-nums">
-            ₹{exposureUsed.toLocaleString('en-IN', { maximumFractionDigits: 0 })}
+            ₹{exposureUsed.toLocaleString('en-IN', { maximumFractionDigits: 0 })} / ₹
+            {limits.max_gross_exposure_inr.toLocaleString('en-IN', { maximumFractionDigits: 0 })}
           </div>
           <div className="mt-2 h-1.5 w-full overflow-hidden rounded-full bg-slate-800">
             <div className="h-full bg-sky-500" style={{ width: `${exposurePct}%` }} />
@@ -367,10 +444,11 @@ export function RiskLimitsView() {
         <div className="rounded-xl border border-slate-800 bg-[#111827] p-4">
           <div className="flex items-center justify-between text-xs font-medium text-slate-400">
             <span>Daily Loss Utilization</span>
-            <span className="font-mono text-slate-300">{lossPct.toFixed(1)}%</span>
+            <span className="font-mono text-slate-300 tabular-nums">{lossPct.toFixed(1)}%</span>
           </div>
           <div className="mt-1.5 font-mono text-xl font-bold text-slate-100 tabular-nums">
-            ₹{dailyLoss.toLocaleString('en-IN', { maximumFractionDigits: 0 })} / ₹{limits.max_daily_loss.toLocaleString('en-IN')}
+            ₹{dailyLoss.toLocaleString('en-IN', { maximumFractionDigits: 0 })} / ₹
+            {limits.max_daily_loss_inr.toLocaleString('en-IN', { maximumFractionDigits: 0 })}
           </div>
           <div className="mt-2 h-1.5 w-full overflow-hidden rounded-full bg-slate-800">
             <div
@@ -390,8 +468,9 @@ export function RiskLimitsView() {
             {killSwitch.engaged ? <ShieldOff className="h-5 w-5" /> : <ShieldCheck className="h-5 w-5" />}
             <span>{killSwitch.engaged ? 'HALTED' : 'ARMED & READY'}</span>
           </div>
-          <div className="mt-1 font-mono text-[11px] text-slate-500">
-            Max Open Positions: {metrics?.open_positions ?? 0} / {limits.max_open_positions}
+          <div className="mt-1 font-mono text-[11px] text-slate-400 tabular-nums">
+            Open Positions: {telemetry.open_positions_count ?? 0} / {limits.max_open_positions} · Buffer{' '}
+            {limits.min_margin_buffer_pct}%
           </div>
         </div>
       </div>
@@ -400,38 +479,142 @@ export function RiskLimitsView() {
       <div className="grid grid-cols-1 gap-4 xl:grid-cols-12">
         {/* Editable Risk Policy Form */}
         <div className="overflow-hidden rounded-xl border border-slate-800 bg-[#111827] xl:col-span-7">
-          <div className="border-b border-slate-800 px-5 py-3.5">
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800 px-5 py-3.5">
             <h3 className="text-sm font-semibold text-slate-100">Capital &amp; Exposure Risk Policy</h3>
+            {limits.updated_at_ist && (
+              <span className="font-mono text-[11px] text-slate-500 tabular-nums">
+                Active policy saved: {limits.updated_at_ist}
+              </span>
+            )}
           </div>
           <div className="space-y-4 p-5">
             <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
-              {[
-                { key: 'capital' as const, label: 'Allocated Capital (₹)', step: 25000 },
-                { key: 'max_order_value' as const, label: 'Max Single Order Value (₹)', step: 10000 },
-                { key: 'max_total_exposure' as const, label: 'Max Portfolio Exposure (₹)', step: 25000 },
-                { key: 'max_daily_loss' as const, label: 'Max Daily Loss Stop (₹)', step: 2500 },
-                { key: 'max_open_positions' as const, label: 'Max Open Positions', step: 1 },
-                { key: 'max_symbol_exposure_pct' as const, label: 'Max Per-Symbol Exposure (%)', step: 1 },
-                { key: 'max_orders_per_minute' as const, label: 'Order Rate Limit (Orders / Min)', step: 1 },
-              ].map((field) => (
+              {(
+                [
+                  {
+                    key: 'total_capital_inr',
+                    label: 'Allocated Capital (₹)',
+                    min: 1,
+                    step: 25000,
+                    helper: 'Total capital envelope used for per-trade sizing caps.',
+                  },
+                  {
+                    key: 'max_capital_per_trade_pct',
+                    label: 'Max Capital Per Trade (%)',
+                    min: 0.1,
+                    max: 100,
+                    step: 0.5,
+                    helper: `Effective max single order: ₹${effectiveMaxOrderValue.toLocaleString('en-IN', { maximumFractionDigits: 2 })}`,
+                  },
+                  {
+                    key: 'max_gross_exposure_inr',
+                    label: 'Max Gross Portfolio Exposure (₹)',
+                    min: 1,
+                    step: 25000,
+                    helper: 'Combined open positions + pending order notional cap.',
+                  },
+                  {
+                    key: 'max_daily_loss_inr',
+                    label: 'Max Daily Loss Stop (₹)',
+                    min: 1,
+                    step: 2500,
+                    helper: 'Blocks new entries once daily loss reaches this cap.',
+                  },
+                  {
+                    key: 'max_open_positions',
+                    label: 'Max Open Positions',
+                    min: 1,
+                    step: 1,
+                    integer: true,
+                    helper: 'Maximum concurrent open positions across the account.',
+                  },
+                  {
+                    key: 'min_margin_buffer_pct',
+                    label: 'Min Broker Margin Buffer (%)',
+                    min: 0,
+                    max: 95,
+                    step: 1,
+                    helper: 'Reserve % of available broker margin kept unused.',
+                  },
+                ] as Array<{
+                  key:
+                    | 'total_capital_inr'
+                    | 'max_capital_per_trade_pct'
+                    | 'max_gross_exposure_inr'
+                    | 'max_daily_loss_inr'
+                    | 'max_open_positions'
+                    | 'min_margin_buffer_pct';
+                  label: string;
+                  min: number;
+                  max?: number;
+                  step: number;
+                  integer?: boolean;
+                  helper: string;
+                }>
+              ).map((field) => (
                 <div key={field.key}>
                   <label className="mb-1.5 block text-xs font-medium text-slate-300">{field.label}</label>
                   <input
                     type="number"
-                    min={0}
+                    min={field.min}
+                    max={field.max}
                     step={field.step}
                     value={limits[field.key]}
-                    onChange={(e) =>
+                    onChange={(e) => {
+                      const raw = Number(e.target.value);
+                      const nextVal = Number.isFinite(raw) ? (field.integer ? Math.trunc(raw) : raw) : 0;
                       setLimits((prev) => ({
                         ...prev,
-                        [field.key]: Math.max(0, Number(e.target.value) || 0),
-                      }))
-                    }
+                        [field.key]: Math.max(0, nextVal),
+                      }));
+                    }}
                     className="min-h-[40px] w-full rounded-lg border border-slate-700 bg-[#0b1120] px-3 font-mono text-sm text-slate-100 tabular-nums focus:border-sky-400 focus:outline-none"
                   />
+                  <div className="mt-1 text-[11px] text-slate-500">{field.helper}</div>
                 </div>
               ))}
             </div>
+
+            <label className="flex cursor-pointer items-start gap-2.5 rounded-lg border border-slate-800 bg-[#0b1120] px-3.5 py-3 text-xs text-slate-200">
+              <input
+                type="checkbox"
+                checked={limits.auto_engage_kill_switch}
+                onChange={(e) =>
+                  setLimits((prev) => ({
+                    ...prev,
+                    auto_engage_kill_switch: e.target.checked,
+                  }))
+                }
+                className="mt-0.5 h-4 w-4 rounded border-slate-600 bg-[#111827] accent-sky-500"
+              />
+              <span>
+                <span className="font-semibold text-slate-100">Auto-Engage Kill Switch on Daily Loss Breach</span>
+                <span className="mt-0.5 block text-[11px] text-slate-400">
+                  Automatically halts new entries and cancels open orders if broker MTM loss hits ₹
+                  {limits.max_daily_loss_inr.toLocaleString('en-IN')}.
+                </span>
+              </span>
+            </label>
+
+            <label className="flex cursor-pointer items-start gap-2.5 rounded-lg border border-slate-800 bg-[#0b1120] px-3.5 py-3 text-xs text-slate-200">
+              <input
+                type="checkbox"
+                checked={limits.flatten_on_kill_switch}
+                onChange={(e) =>
+                  setLimits((prev) => ({
+                    ...prev,
+                    flatten_on_kill_switch: e.target.checked,
+                  }))
+                }
+                className="mt-0.5 h-4 w-4 rounded border-slate-600 bg-[#111827] accent-red-500"
+              />
+              <span>
+                <span className="font-semibold text-slate-100">Flatten Open Positions When Kill Switch Engages</span>
+                <span className="mt-0.5 block text-[11px] text-slate-400">
+                  When enabled, engaging the Kill Switch cancels all working orders and immediately squares off open positions. When disabled, working orders are cancelled while remaining positions stay on active SL/TP protection.
+                </span>
+              </span>
+            </label>
 
             {feedback && (
               <div
@@ -446,11 +629,14 @@ export function RiskLimitsView() {
               </div>
             )}
 
-            <div className="flex justify-end pt-1">
+            <div className="flex items-center justify-between pt-1">
+              <span className="font-mono text-[11px] text-slate-500">
+                {policyLoaded ? 'Synced with server policy' : loading ? 'Loading server policy...' : 'Policy not loaded'}
+              </span>
               <button
                 type="button"
                 onClick={() => void handleSaveLimits()}
-                disabled={saving}
+                disabled={saving || loading}
                 className="inline-flex min-h-[40px] items-center gap-1.5 rounded-lg bg-sky-500 px-5 text-xs font-semibold text-slate-950 hover:bg-sky-400 disabled:opacity-50"
               >
                 <Save className="h-4 w-4" />

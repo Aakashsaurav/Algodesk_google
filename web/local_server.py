@@ -39,6 +39,8 @@ from core.ws_protocol import (
     send_ws_pong,
     send_ws_text,
 )
+from core.historical import UnadjustedCorporateActionError
+from risk.schema import RiskLimitsValidationError
 from web.security import RateLimitError, security_manager
 from web.service import hub_service
 from web.spa import ensure_spa_bundle, has_spa_bundle, render_spa_html, resolve_spa_asset
@@ -417,7 +419,7 @@ class _StdlibBrokerHandler(BaseHTTPRequestHandler):
                                     preset=str(cmd.get("preset", "all_metrics")),
                                     params=cmd.get("params") if isinstance(cmd.get("params"), dict) else None,
                                     provider=cmd.get("provider"),
-                                    backend=str(cmd.get("backend", "auto")),
+                                    backend=str(cmd.get("backend", "builtin")),
                                     poll_interval_sec=float(cmd.get("poll_interval_sec", 2.0) or 2.0),
                                     closed_bars_only=bool(cmd.get("closed_bars_only", True)),
                                 )
@@ -580,8 +582,31 @@ class _StdlibBrokerHandler(BaseHTTPRequestHandler):
                 self._send_json(400, {"detail": str(exc)})
             return
 
+        if path == "/api/streak/options/chain":
+            try:
+                underlying = query.get("underlying", ["NIFTY"])[0]
+                expiry = query.get("expiry", [None])[0]
+                broker_id = query.get("broker_id", [None])[0]
+                self._send_json(
+                    200,
+                    hub_service.get_options_chain(
+                        underlying=underlying,
+                        expiry=expiry,
+                        broker_id=broker_id,
+                    ),
+                )
+            except Exception as exc:
+                self._send_json(400, {"detail": str(exc)})
+            return
+
         if path == "/api/streak/deployments":
             self._send_json(200, hub_service.list_deployments())
+            return
+
+        if path == "/api/streak/deployments/drift-report":
+            dep_id = query.get("deployment_id", [None])[0]
+            date_ist = query.get("date_ist", [None])[0]
+            self._send_json(200, hub_service.get_paper_drift_report(deployment_id=dep_id, date_ist=date_ist))
             return
 
         if path == "/api/streak/plugins/source":
@@ -636,6 +661,19 @@ class _StdlibBrokerHandler(BaseHTTPRequestHandler):
                         to_date=query.get("to_date", [None])[0],
                         provider=query.get("provider", [None])[0],
                         adjustment_mode=query.get("adjustment_mode", [None])[0],
+                    ),
+                )
+            except Exception as exc:
+                self._send_json(400, {"detail": str(exc)})
+            return
+
+        if path == "/api/data/corporate-actions":
+            try:
+                self._send_json(
+                    200,
+                    hub_service.get_corporate_actions(
+                        symbol=query.get("symbol", [None])[0],
+                        exchange=query.get("exchange", ["NSE"])[0],
                     ),
                 )
             except Exception as exc:
@@ -893,7 +931,17 @@ class _StdlibBrokerHandler(BaseHTTPRequestHandler):
             if path == "/api/live/kill-switch":
                 engaged = bool(body.get("engaged", False))
                 reason = str(body.get("reason", ""))
-                self._send_json(200, hub_service.set_kill_switch(engaged=engaged, reason=reason))
+                cancel_open_orders = bool(body.get("cancel_open_orders", True))
+                flatten_positions = body.get("flatten_positions") if "flatten_positions" in body else None
+                self._send_json(
+                    200,
+                    hub_service.set_kill_switch(
+                        engaged=engaged,
+                        reason=reason,
+                        cancel_open_orders=cancel_open_orders,
+                        flatten_positions=flatten_positions,
+                    ),
+                )
                 return
 
             if path == "/api/analytics/reload":
@@ -926,7 +974,7 @@ class _StdlibBrokerHandler(BaseHTTPRequestHandler):
                         rule_def=body.get("rule_def") if isinstance(body.get("rule_def"), dict) else None,
                         params=body.get("params") if isinstance(body.get("params"), dict) else None,
                         provider=body.get("provider"),
-                        backend=str(body.get("backend", "auto")),
+                        backend=str(body.get("backend", "builtin")),
                         poll_interval_sec=float(body.get("poll_interval_sec", 2.0) or 2.0),
                         closed_bars_only=bool(body.get("closed_bars_only", True)),
                     ),
@@ -964,7 +1012,7 @@ class _StdlibBrokerHandler(BaseHTTPRequestHandler):
                         rule_def=body.get("rule_def") if isinstance(body.get("rule_def"), dict) else None,
                         params=body.get("params") if isinstance(body.get("params"), dict) else None,
                         provider=body.get("provider"),
-                        backend=str(body.get("backend", "auto")),
+                        backend=str(body.get("backend", "builtin")),
                         adjustment_mode=body.get("adjustment_mode"),
                         max_stale_trading_days=int(body.get("max_stale_trading_days", 3)) if body.get("max_stale_trading_days") not in (None, "") else 3,
                         async_job=is_async,
@@ -1013,12 +1061,26 @@ class _StdlibBrokerHandler(BaseHTTPRequestHandler):
                         from_date=body.get("from_date"),
                         to_date=body.get("to_date"),
                         initial_capital=float(body.get("initial_capital", 500000.0) or 500000.0),
-                        slippage_bps=0.0 if body.get("slippage_bps") in (None, "") else float(body.get("slippage_bps")),
+                        capital_per_trade=None if body.get("capital_per_trade") in (None, "") else float(body.get("capital_per_trade")),
+                        max_position_pct=None if body.get("max_position_pct") in (None, "") else float(body.get("max_position_pct")),
+                        slippage_bps=None if body.get("slippage_bps") in (None, "") else float(body.get("slippage_bps")),
+                        spread_bps=None if body.get("spread_bps") in (None, "") else float(body.get("spread_bps")),
+                        max_volume_participation_pct=(
+                            None
+                            if body.get("max_volume_participation_pct") in (None, "")
+                            else float(body.get("max_volume_participation_pct"))
+                        ),
+                        execution_profile=str(body.get("execution_profile") or "realistic_nse"),
                         fee_bps=0.0 if body.get("fee_bps") in (None, "") else float(body.get("fee_bps")),
                         stop_loss_pct=5.0 if body.get("stop_loss_pct") in (None, "") else float(body.get("stop_loss_pct")),
                         take_profit_pct=12.0 if body.get("take_profit_pct") in (None, "") else float(body.get("take_profit_pct")),
                         provider=body.get("provider"),
-                        backend=str(body.get("backend", "auto")),
+                        backend=str(body.get("backend", "builtin")),
+                        adjustment_mode=(
+                            str(body["adjustment_mode"]).strip()
+                            if body.get("adjustment_mode") not in (None, "")
+                            else None
+                        ),
                         instrument_type=body.get("instrument_type"),
                         instrument_key=body.get("instrument_key"),
                         async_job=is_async,
@@ -1027,7 +1089,13 @@ class _StdlibBrokerHandler(BaseHTTPRequestHandler):
                 return
 
             if path == "/api/analytics/risk":
-                self._send_json(200, hub_service.update_risk_limits(body))
+                try:
+                    self._send_json(200, hub_service.update_risk_limits(body))
+                except RiskLimitsValidationError as exc:
+                    self._send_json(
+                        422,
+                        {"detail": str(exc), "unknown_fields": exc.unknown_fields},
+                    )
                 return
 
             # ── Phase 6: Full Streak Platform Routes ──────────────────────
@@ -1115,10 +1183,136 @@ class _StdlibBrokerHandler(BaseHTTPRequestHandler):
                         charges_profile=str(body.get("charges_profile", "zerodha")),
                         segment=(str(body["segment"]).strip() if body.get("segment") not in (None, "") else None),
                         charges_overrides=body.get("charges_overrides") if isinstance(body.get("charges_overrides"), dict) else None,
-                        slippage_bps=0.0 if body.get("slippage_bps") in (None, "") else float(body.get("slippage_bps")),
+                        slippage_bps=None if body.get("slippage_bps") in (None, "") else float(body.get("slippage_bps")),
+                        spread_bps=None if body.get("spread_bps") in (None, "") else float(body.get("spread_bps")),
+                        max_volume_participation_pct=(
+                            None
+                            if body.get("max_volume_participation_pct") in (None, "")
+                            else float(body.get("max_volume_participation_pct"))
+                        ),
+                        execution_profile=str(body.get("execution_profile") or "realistic_nse"),
                         provider=body.get("provider"),
-                        backend=str(body.get("backend", "auto")),
+                        backend=str(body.get("backend", "builtin")),
+                        adjustment_mode=(
+                            str(body["adjustment_mode"]).strip()
+                            if body.get("adjustment_mode") not in (None, "")
+                            else None
+                        ),
+                        risk_limits=body.get("risk_limits") if isinstance(body.get("risk_limits"), dict) else None,
+                        apply_live_risk_limits=bool(body.get("apply_live_risk_limits", False)),
+                        futures_margin_pct=float(body.get("futures_margin_pct", 15.0) or 15.0),
                         async_job=is_async,
+                    ),
+                )
+                return
+
+            if path == "/api/streak/backtest/optimize/params":
+                self._send_json(
+                    200,
+                    hub_service.get_optimizable_params(
+                        strategy_mode=str(body.get("strategy_mode", "python")),
+                        strategy=str(body.get("strategy", "ema_crossover")),
+                        params=body.get("params") if isinstance(body.get("params"), dict) else None,
+                        rule_def=body.get("rule_def") if isinstance(body.get("rule_def"), dict) else None,
+                        risk_defaults=body.get("risk_defaults") if isinstance(body.get("risk_defaults"), dict) else None,
+                        bt_mode=str(body.get("mode", "portfolio")),
+                    ),
+                )
+                return
+
+            if path == "/api/streak/backtest/optimize":
+                query = parse_qs(parsed.query)
+                async_q = query.get("async_job", [None])[0]
+                is_async = True if (async_q is None and body.get("async_job") is None) else (
+                    bool(body.get("async_job", True)) if async_q is None else (async_q.lower() == "true")
+                )
+                self._send_json(
+                    200,
+                    hub_service.run_streak_backtest_optimize(
+                        mode=str(body.get("mode", "portfolio")),
+                        symbols=body.get("symbols") if isinstance(body.get("symbols"), list) else None,
+                        basket_id=body.get("basket_id"),
+                        universe=body.get("universe"),
+                        oos_symbols=body.get("oos_symbols") if isinstance(body.get("oos_symbols"), list) else None,
+                        oos_basket_id=body.get("oos_basket_id"),
+                        oos_universe=body.get("oos_universe"),
+                        exchange=str(body.get("exchange", "NSE")),
+                        strategy=str(body.get("strategy", "ema_crossover")),
+                        rule_def=body.get("rule_def") if isinstance(body.get("rule_def"), dict) else None,
+                        params=body.get("params") if isinstance(body.get("params"), dict) else None,
+                        timeframe=str(body.get("timeframe", "1day")),
+                        from_date=body.get("from_date"),
+                        to_date=body.get("to_date"),
+                        start_time=body.get("start_time"),
+                        end_time=body.get("end_time"),
+                        holding_type=body.get("holding_type"),
+                        strategy_cycle=int(body["strategy_cycle"]) if body.get("strategy_cycle") not in (None, "", "-") else None,
+                        side=body.get("side"),
+                        short_intraday_only=True if body.get("short_intraday_only") is None else bool(body.get("short_intraday_only")),
+                        initial_capital=float(body.get("initial_capital", 500000.0) or 500000.0),
+                        allocation_mode=str(body.get("allocation_mode", "shared_pool")),
+                        capital_per_trade=(None if body.get("capital_per_trade") in (None, "") else float(body.get("capital_per_trade"))),
+                        max_open_positions=int(body.get("max_open_positions", 5) or 5),
+                        risk_per_trade_pct=float(body.get("risk_per_trade_pct", 1.5) or 1.5),
+                        signal_ranking=str(body.get("signal_ranking", "momentum")),
+                        stop_loss_pct=3.0 if body.get("stop_loss_pct") in (None, "") else float(body.get("stop_loss_pct")),
+                        take_profit_pct=7.0 if body.get("take_profit_pct") in (None, "") else float(body.get("take_profit_pct")),
+                        trailing_sl_pct=0.0 if body.get("trailing_sl_pct") in (None, "") else float(body.get("trailing_sl_pct")),
+                        trail_trigger_pct=0.0 if body.get("trail_trigger_pct") in (None, "") else float(body.get("trail_trigger_pct")),
+                        trail_step_pct=0.0 if body.get("trail_step_pct") in (None, "") else float(body.get("trail_step_pct")),
+                        intraday_square_off_time=(str(body["intraday_square_off_time"]).strip() if body.get("intraday_square_off_time") not in (None, "") else None),
+                        charges_profile=str(body.get("charges_profile", "zerodha")),
+                        segment=(str(body["segment"]).strip() if body.get("segment") not in (None, "") else None),
+                        charges_overrides=body.get("charges_overrides") if isinstance(body.get("charges_overrides"), dict) else None,
+                        slippage_bps=None if body.get("slippage_bps") in (None, "") else float(body.get("slippage_bps")),
+                        spread_bps=None if body.get("spread_bps") in (None, "") else float(body.get("spread_bps")),
+                        max_volume_participation_pct=(
+                            None
+                            if body.get("max_volume_participation_pct") in (None, "")
+                            else float(body.get("max_volume_participation_pct"))
+                        ),
+                        execution_profile=str(body.get("execution_profile") or "realistic_nse"),
+                        provider=body.get("provider"),
+                        backend=str(body.get("backend", "builtin")),
+                        adjustment_mode=(
+                            str(body["adjustment_mode"]).strip()
+                            if body.get("adjustment_mode") not in (None, "")
+                            else None
+                        ),
+                        param_space=body.get("param_space") if isinstance(body.get("param_space"), list) else [],
+                        search_method=str(body.get("search_method", "grid")),
+                        max_trials=int(body.get("max_trials", 120) or 120),
+                        seed=int(body.get("seed", 42) or 42),
+                        validation_mode=str(body.get("validation_mode", "date_split")),
+                        train_ratio=float(body.get("train_ratio", 0.70) or 0.70),
+                        wf_folds=int(body.get("wf_folds", 4) or 4),
+                        wf_mode=str(body.get("wf_mode", "rolling")),
+                        objective=str(body.get("objective", "calmar")),
+                        min_trades=int(body.get("min_trades", 5) if body.get("min_trades") not in (None, "") else 5),
+                        max_drawdown_cap=(None if body.get("max_drawdown_cap") in (None, "", 0, "0") else float(body.get("max_drawdown_cap"))),
+                        top_k_oos=int(body.get("top_k_oos", 8) or 8),
+                        async_job=is_async,
+                    ),
+                )
+                return
+
+            if path == "/api/streak/backtest/optimize/monte-carlo":
+                raw_trades = body.get("trades")
+                if not isinstance(raw_trades, list):
+                    self._send_json(400, {"ok": False, "detail": "trades must be a list of trade objects."})
+                    return
+                if len(raw_trades) > 2000:
+                    raw_trades = raw_trades[:2000]
+                self._send_json(
+                    200,
+                    hub_service.run_monte_carlo_stress(
+                        trades=raw_trades,
+                        initial_capital=float(body.get("initial_capital", 500000.0) or 500000.0),
+                        simulations=int(body.get("simulations", 500) or 500),
+                        mode=str(body.get("mode", "shuffle") or "shuffle"),
+                        skip_trade_pct=0.0 if body.get("skip_trade_pct") in (None, "") else float(body.get("skip_trade_pct")),
+                        extra_slippage_bps=0.0 if body.get("extra_slippage_bps") in (None, "") else float(body.get("extra_slippage_bps")),
+                        seed=int(body.get("seed", 42) if body.get("seed") not in (None, "") else 42),
                     ),
                 )
                 return
@@ -1131,34 +1325,77 @@ class _StdlibBrokerHandler(BaseHTTPRequestHandler):
                         exchange=str(body.get("exchange", "NSE")),
                         timeframe=str(body.get("timeframe", "1day")),
                         provider=body.get("provider"),
-                        backend=str(body.get("backend", "auto")),
+                        backend=str(body.get("backend", "builtin")),
+                    ),
+                )
+                return
+
+            if path == "/api/streak/options/margin":
+                self._send_json(
+                    200,
+                    hub_service.calculate_options_margin(
+                        legs=body.get("legs") if isinstance(body.get("legs"), list) else [],
+                        underlying=str(body.get("underlying", "NIFTY")),
+                        expiry=body.get("expiry"),
+                        product=str(body.get("product", "NRML")),
+                        broker_id=body.get("broker_id"),
                     ),
                 )
                 return
 
             if path == "/api/streak/options/template":
+                raw_step = body.get("step")
+                raw_lot = body.get("lot_size")
                 self._send_json(
                     200,
                     hub_service.build_options_template(
                         template_id=str(body.get("template_id", "iron_condor")),
                         spot=float(body.get("spot", 24000.0) or 24000.0),
-                        step=float(body.get("step", 100.0) or 100.0),
-                        lot_size=int(body.get("lot_size", 75) or 75),
+                        step=(float(raw_step) if raw_step not in (None, "", 0) else None),
+                        lot_size=(int(raw_lot) if raw_lot not in (None, "", 0) else None),
                         dte_days=float(body.get("dte_days", 7.0) or 7.0),
                         iv_pct=float(body.get("iv_pct", 15.0) or 15.0),
+                        underlying=str(body.get("underlying", "NIFTY")),
+                        expiry=body.get("expiry"),
+                        use_live_chain=bool(body.get("use_live_chain", False)),
+                        live_chain=body.get("live_chain") if isinstance(body.get("live_chain"), list) else None,
+                        dividend_yield_pct=(
+                            float(body["dividend_yield_pct"])
+                            if body.get("dividend_yield_pct") not in (None, "")
+                            else None
+                        ),
+                        forward_price=(
+                            float(body["forward_price"])
+                            if body.get("forward_price") not in (None, "")
+                            else None
+                        ),
                         charges_profile=str(body.get("charges_profile", "zerodha")),
                     ),
                 )
                 return
 
             if path == "/api/streak/options/analyze":
+                raw_rf = body.get("risk_free_rate")
                 self._send_json(
                     200,
                     hub_service.analyze_options(
                         spot=float(body.get("spot", 24000.0) or 24000.0),
                         legs=body.get("legs") if isinstance(body.get("legs"), list) else [],
                         dte_days=float(body.get("dte_days", 7.0) or 7.0),
-                        risk_free_rate=float(body.get("risk_free_rate", 0.068) or 0.068),
+                        underlying=str(body.get("underlying", "NIFTY")),
+                        expiry=body.get("expiry"),
+                        risk_free_rate=(float(raw_rf) if raw_rf not in (None, "") else None),
+                        dividend_yield_pct=(
+                            float(body["dividend_yield_pct"])
+                            if body.get("dividend_yield_pct") not in (None, "")
+                            else None
+                        ),
+                        forward_price=(
+                            float(body["forward_price"])
+                            if body.get("forward_price") not in (None, "")
+                            else None
+                        ),
+                        use_broker_margin=bool(body.get("use_broker_margin", True)),
                         charges_profile=str(body.get("charges_profile", "zerodha")),
                         charges_overrides=body.get("charges_overrides") if isinstance(body.get("charges_overrides"), dict) else None,
                     ),
@@ -1170,7 +1407,16 @@ class _StdlibBrokerHandler(BaseHTTPRequestHandler):
                 return
 
             if len(parts) == 5 and parts[0] == "api" and parts[1] == "streak" and parts[2] == "deployments" and parts[4] == "action":
-                self._send_json(200, hub_service.control_deployment(parts[3], str(body.get("action", ""))))
+                self._send_json(
+                    200,
+                    hub_service.control_deployment(
+                        parts[3],
+                        str(body.get("action", "")),
+                        pause_mode=body.get("pause_mode"),
+                        flatten_on_pause=bool(body.get("flatten_on_pause", False)),
+                        transfer_to_broker_stops=bool(body.get("transfer_to_broker_stops", False)),
+                    ),
+                )
                 return
 
             if len(parts) == 6 and parts[0] == "api" and parts[1] == "streak" and parts[2] == "deployments" and parts[3] == "alerts" and parts[5] == "action":
@@ -1205,8 +1451,28 @@ class _StdlibBrokerHandler(BaseHTTPRequestHandler):
                 self._send_json(200, hub_service.reconcile_deployments(deployment_id=dep_id))
                 return
 
+            if path == "/api/streak/deployments/reconcile-stops":
+                dep_id = body.get("deployment_id") if isinstance(body, dict) else None
+                self._send_json(
+                    200,
+                    hub_service.reconcile_protective_stops(
+                        deployment_id=dep_id,
+                        auto_place_missing_stops=bool(body.get("auto_place_missing_stops", True)) if isinstance(body, dict) else True,
+                        auto_square_off_unprotected=bool(body.get("auto_square_off_unprotected", False)) if isinstance(body, dict) else False,
+                    ),
+                )
+                return
+
             if path == "/api/streak/oms/resolve":
                 self._send_json(200, hub_service.resolve_manual_oms_order(body))
+                return
+
+            if path == "/api/streak/oms/cancel":
+                self._send_json(200, hub_service.cancel_oms_order(body))
+                return
+
+            if path == "/api/streak/oms/cancel-all":
+                self._send_json(200, hub_service.cancel_all_oms_orders(body))
                 return
 
             if path == "/api/live/depth/mode":
@@ -1284,7 +1550,43 @@ class _StdlibBrokerHandler(BaseHTTPRequestHandler):
                 self._send_json(200, hub_service.send_telegram_test())
                 return
 
+            if path == "/api/data/corporate-actions":
+                self._send_json(
+                    200,
+                    hub_service.record_corporate_action(
+                        symbol=str(body.get("symbol") or ""),
+                        exchange=str(body.get("exchange") or "NSE"),
+                        ex_date=str(body.get("ex_date") or ""),
+                        action_type=str(body.get("action_type") or ""),
+                        ratio=(None if body.get("ratio") in (None, "") else float(body["ratio"])),
+                        adjustment_factor=(
+                            None
+                            if body.get("adjustment_factor") in (None, "")
+                            else float(body["adjustment_factor"])
+                        ),
+                        dividend_amount=float(body.get("dividend_amount") or 0.0),
+                        purpose=str(body.get("purpose") or ""),
+                        source=str(body.get("source") or "manual"),
+                    ),
+                )
+                return
+
+            if path == "/api/data/corporate-actions/sync":
+                syms = body.get("symbols") if isinstance(body.get("symbols"), list) else None
+                self._send_json(
+                    200,
+                    hub_service.sync_corporate_actions(
+                        symbol=(str(body["symbol"]).strip() if body.get("symbol") not in (None, "") else None),
+                        symbols=syms,
+                        exchange=str(body.get("exchange") or "NSE"),
+                        force=True if body.get("force") is None else bool(body.get("force")),
+                    ),
+                )
+                return
+
             self._send_json(404, {"detail": "Not Found"})
+        except UnadjustedCorporateActionError as exc:
+            self._send_json(422, {"detail": str(exc), **exc.to_dict()})
         except ValueError as exc:
             self._send_json(400, {"detail": str(exc)})
         except Exception as exc:

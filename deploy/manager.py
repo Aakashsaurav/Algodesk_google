@@ -74,8 +74,30 @@ from core.historical import (
 from core.instruments import InstrumentIndex, instrument_index
 from core.preflight import KillSwitchController, kill_switch_controller
 from execution.oms import OrderManagementSystem, PaperExecutionAdapter, oms_manager
-from indicators.toolkit import IndicatorToolkit
+from execution.simulator import (
+    DEFAULT_DERIVATIVE_MARKET_PROTECTION_PCT,
+    DEFAULT_EQUITY_MARKET_PROTECTION_PCT,
+    EMERGENCY_FLATTEN_PROTECTION_PCT,
+    compute_marketable_limit_price,
+    simulate_order_fill,
+)
+from indicators.toolkit import (
+    CANONICAL_INDICATOR_BACKEND,
+    IndicatorToolkit,
+    available_backends,
+    build_indicator_backend_manifest,
+    compute_min_warmup_bars,
+    resolve_indicator_backend,
+)
 from notifications.telegram import TelegramNotifier, telegram_notifier
+
+
+class RiskInputUnavailableError(RuntimeError):
+    """Raised when an authoritative risk input (DB P&L, broker positions/funds/orders) fails to load (C-07)."""
+
+    def __init__(self, message: str, *, failures: Optional[List[str]] = None) -> None:
+        super().__init__(message)
+        self.failures: List[str] = list(failures or [message])
 from risk.limits import RiskLimitManager, RiskWatchdog, risk_limit_manager, risk_watchdog
 from rules.engine import compile_visual_strategy, visual_rule_store
 from screener.engine import compute_auto_lookback_days
@@ -204,22 +226,16 @@ def _evaluate_quote_freshness(
 
     age = _quote_age_seconds(quote, now_ist=now_ist)
     if age is None:
-        if is_live_auto:
-            return {
-                "fresh": False,
-                "status": "unknown",
-                "age_sec": None,
-                "max_age_sec": limit_sec,
-                "reason": "Quote is missing a verifiable exchange/source timestamp; blocking live entry (fail-closed).",
-            }
-        # In paper/alert testing, treat unknown timestamp as unknown (fresh=False only if live_auto,
-        # unless explicit strict_freshness is configured)
+        # C-06 / C-07: Fail closed for BOTH live_auto and paper when quote timestamp is missing/unparseable
         return {
-            "fresh": True,
-            "status": "unknown_paper_allowed",
+            "fresh": False,
+            "status": "unknown",
             "age_sec": None,
             "max_age_sec": limit_sec,
-            "reason": "",
+            "reason": (
+                "Quote is missing a verifiable exchange/source timestamp; "
+                f"blocking new {exec_mode} entry (fail-closed)."
+            ),
         }
 
     if age > limit_sec:
@@ -294,13 +310,17 @@ class DeploymentManager:
         self._watchdog = watchdog or risk_watchdog
         self._notifier = notifier or telegram_notifier
         self._require_live_env_lock = require_live_env_lock
-        self._paper_adapter = PaperExecutionAdapter()
+        self._paper_adapter = PaperExecutionAdapter(profile="realistic_spread")
 
         self._lock = threading.RLock()
         self._listeners: Set[queue.Queue] = set()
         self._runtime: Dict[str, Dict[str, Any]] = {}  # deployment_id -> live state & threads
         self._init_db()
         self._load_persisted_into_memory()
+        try:
+            self._kill_switch.register_engage_handler(self.on_kill_switch_engaged)
+        except Exception as exc:
+            logger.debug("Kill-switch engage handler registration skipped: %s", exc)
 
     # ── SQLite Persistence ───────────────────────────────────────────────
 
@@ -347,6 +367,11 @@ class DeploymentManager:
                     entry_at_ist TEXT NOT NULL,
                     active_stop REAL,
                     trail_steps INTEGER NOT NULL DEFAULT -1,
+                    broker_stop_order_id TEXT DEFAULT '',
+                    broker_stop_coid TEXT DEFAULT '',
+                    broker_stop_trigger_price REAL,
+                    broker_stop_limit_price REAL,
+                    broker_stop_order_type TEXT DEFAULT '',
                     PRIMARY KEY (deployment_id, symbol)
                 );
                 CREATE TABLE IF NOT EXISTS deployment_trades (
@@ -393,6 +418,16 @@ class DeploymentManager:
                 conn.execute("ALTER TABLE deployment_positions ADD COLUMN active_stop REAL")
             if "trail_steps" not in pos_cols:
                 conn.execute("ALTER TABLE deployment_positions ADD COLUMN trail_steps INTEGER NOT NULL DEFAULT -1")
+            if "broker_stop_order_id" not in pos_cols:
+                conn.execute("ALTER TABLE deployment_positions ADD COLUMN broker_stop_order_id TEXT DEFAULT ''")
+            if "broker_stop_coid" not in pos_cols:
+                conn.execute("ALTER TABLE deployment_positions ADD COLUMN broker_stop_coid TEXT DEFAULT ''")
+            if "broker_stop_trigger_price" not in pos_cols:
+                conn.execute("ALTER TABLE deployment_positions ADD COLUMN broker_stop_trigger_price REAL")
+            if "broker_stop_limit_price" not in pos_cols:
+                conn.execute("ALTER TABLE deployment_positions ADD COLUMN broker_stop_limit_price REAL")
+            if "broker_stop_order_type" not in pos_cols:
+                conn.execute("ALTER TABLE deployment_positions ADD COLUMN broker_stop_order_type TEXT DEFAULT ''")
 
     def _load_persisted_into_memory(self) -> None:
         """Load saved deployments as PAUSED on cold boot (never auto-fire live orders on reboot)."""
@@ -413,6 +448,8 @@ class DeploymentManager:
                     pr_keys = set(pr.keys())
                     raw_stop = pr["active_stop"] if "active_stop" in pr_keys else None
                     raw_steps = pr["trail_steps"] if "trail_steps" in pr_keys else -1
+                    raw_btrig = pr["broker_stop_trigger_price"] if "broker_stop_trigger_price" in pr_keys else None
+                    raw_blim = pr["broker_stop_limit_price"] if "broker_stop_limit_price" in pr_keys else None
                     positions[str(pr["symbol"])] = {
                         "symbol": str(pr["symbol"]),
                         "qty": int(pr["qty"]),
@@ -423,6 +460,11 @@ class DeploymentManager:
                         "entry_at_ist": str(pr["entry_at_ist"]),
                         "active_stop": float(raw_stop) if raw_stop is not None else None,
                         "trail_steps": int(raw_steps) if raw_steps is not None else -1,
+                        "broker_stop_order_id": str(pr["broker_stop_order_id"] or "") if "broker_stop_order_id" in pr_keys else "",
+                        "broker_stop_coid": str(pr["broker_stop_coid"] or "") if "broker_stop_coid" in pr_keys else "",
+                        "broker_stop_trigger_price": float(raw_btrig) if raw_btrig is not None else None,
+                        "broker_stop_limit_price": float(raw_blim) if raw_blim is not None else None,
+                        "broker_stop_order_type": str(pr["broker_stop_order_type"] or "") if "broker_stop_order_type" in pr_keys else "",
                     }
                 spec = json.loads(str(r["spec_json"]))
                 self._runtime[did] = {
@@ -497,8 +539,10 @@ class DeploymentManager:
                     """
                     INSERT INTO deployment_positions (
                         deployment_id, symbol, qty, entry_price, last_price,
-                        highest_price, entry_charges, entry_at_ist, active_stop, trail_steps
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        highest_price, entry_charges, entry_at_ist, active_stop, trail_steps,
+                        broker_stop_order_id, broker_stop_coid, broker_stop_trigger_price,
+                        broker_stop_limit_price, broker_stop_order_type
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         rt["id"],
@@ -511,6 +555,11 @@ class DeploymentManager:
                         str(pos.get("entry_at_ist") or now),
                         float(pos["active_stop"]) if pos.get("active_stop") is not None else None,
                         int(pos.get("trail_steps", -1)),
+                        str(pos.get("broker_stop_order_id") or ""),
+                        str(pos.get("broker_stop_coid") or ""),
+                        float(pos["broker_stop_trigger_price"]) if pos.get("broker_stop_trigger_price") is not None else None,
+                        float(pos["broker_stop_limit_price"]) if pos.get("broker_stop_limit_price") is not None else None,
+                        str(pos.get("broker_stop_order_type") or ""),
                     ),
                 )
 
@@ -672,12 +721,12 @@ class DeploymentManager:
         return resolved
 
     def _refresh_deploy_ws_scope(self) -> None:
-        """Keep the shared broker WebSocket subscribed to the union of all RUNNING deployments."""
+        """Keep the shared broker WebSocket subscribed to all RUNNING / PAUSED_PROTECTING deployments."""
         subs: List[Dict[str, str]] = []
         seen: set[str] = set()
         with self._lock:
             for rt in self._runtime.values():
-                if rt["status"] not in {"RUNNING", "WARMING_UP"}:
+                if rt["status"] not in {"RUNNING", "WARMING_UP", "PAUSED_PROTECTING"}:
                     continue
                 exch = rt["exchange"]
                 ikeys = rt.get("instrument_keys") or {}
@@ -738,6 +787,9 @@ class DeploymentManager:
         poll_interval_sec: float = 2.0,
         max_quote_age_sec: float = 30.0,
         backtest_run_id: Optional[str] = None,
+        indicator_backend: Optional[str] = None,
+        backtest_indicator_backend: Optional[str] = None,
+        enforce_min_warmup: bool = True,
         start_worker: bool = True,
         hist_fetcher: Optional[Callable[..., List[Dict[str, Any]]]] = None,
         live_fetcher: Optional[Callable[[List[str]], Dict[str, Dict[str, Any]]]] = None,
@@ -778,6 +830,47 @@ class DeploymentManager:
         if clean_sq_time and parse_hhmm(clean_sq_time) is None:
             clean_sq_time = ""
 
+        # Resolve & enforce strict backtest-vs-deployment indicator backend equality (N-02)
+        inferred_bt_backend = str(backtest_indicator_backend or "").strip().lower()
+        if not inferred_bt_backend and backtest_run_id:
+            try:
+                from backtest.portfolio import portfolio_backtest_engine
+
+                bt_run = portfolio_backtest_engine.get_run(str(backtest_run_id))
+                if isinstance(bt_run, dict):
+                    bt_manifest = bt_run.get("reproducibility_manifest") or {}
+                    inferred_bt_backend = str(
+                        bt_run.get("indicator_backend")
+                        or bt_manifest.get("indicator_backend")
+                        or (bt_run.get("deploy_spec") or {}).get("indicator_backend")
+                        or ""
+                    ).strip().lower()
+            except Exception:
+                inferred_bt_backend = ""
+
+        bt_backend_resolved: Optional[str] = None
+        if inferred_bt_backend:
+            bt_backend_resolved, _, _ = resolve_indicator_backend(
+                inferred_bt_backend, strict_opt_in=False
+            )
+            # Preserve explicit external backend name even if uninstalled so mismatch check catches it
+            if inferred_bt_backend in {"talib", "pandas_ta", "ta"}:
+                bt_backend_resolved = inferred_bt_backend
+
+        requested_dep_backend = (
+            indicator_backend
+            if (indicator_backend is not None and str(indicator_backend).strip() != "")
+            else (bt_backend_resolved or CANONICAL_INDICATOR_BACKEND)
+        )
+        resolved_dep_backend, req_dep_backend, _ = resolve_indicator_backend(
+            requested_dep_backend, strict_opt_in=True
+        )
+        if bt_backend_resolved and resolved_dep_backend != bt_backend_resolved:
+            raise ValueError(
+                f"Indicator backend mismatch: backtest used '{bt_backend_resolved}' but deployment requested "
+                f"'{resolved_dep_backend}'. Backtest and deployment must use the exact same indicator backend."
+            )
+
         spec = {
             "backtest_run_id": backtest_run_id or "",
             "strategy_id": strategy_id,
@@ -816,12 +909,34 @@ class DeploymentManager:
             "provider": (provider or self._selections.load().get("data_connection") or config.ACTIVE_DATA_CONNECTION or "yfinance").strip().lower(),
             "poll_interval_sec": max(1.0, min(30.0, float(poll_interval_sec or 2.0))),
             "max_quote_age_sec": max(1.0, float(max_quote_age_sec or 30.0)),
+            "indicator_backend": resolved_dep_backend,
+            "indicator_backend_requested": req_dep_backend,
+            "backtest_indicator_backend": bt_backend_resolved or resolved_dep_backend,
+            "enforce_min_warmup": bool(enforce_min_warmup),
         }
 
         strat_inst, strat_mode = self._build_strategy(spec)
         spec["params"] = strat_inst.resolve_params(spec["params"])
         spec["strategy_id"] = strat_inst.id
         spec["strategy_name"] = strat_inst.name
+        req_bars = int(strat_inst.required_bars(spec["params"])) if hasattr(strat_inst, "required_bars") else 0
+        min_warmup_bars = (
+            compute_min_warmup_bars(
+                params=spec["params"],
+                rule_def=spec.get("rule_def"),
+                required_bars=req_bars,
+            )
+            if enforce_min_warmup
+            else 0
+        )
+        dep_backend_manifest = build_indicator_backend_manifest(
+            requested=req_dep_backend,
+            resolved=resolved_dep_backend,
+            warmup_bars_enforced=min_warmup_bars,
+        )
+        spec["warmup_bars_enforced"] = min_warmup_bars
+        spec["indicator_library_versions"] = dep_backend_manifest["library_versions"]
+        spec["ta_backends"] = dep_backend_manifest["ta_backends"]
 
         did = f"dep-{uuid.uuid4().hex[:8]}"
         disp_name = (name or "").strip() or f"{strat_inst.name} ({mode.replace('_', ' ').upper()})"
@@ -925,7 +1040,8 @@ class DeploymentManager:
         # 1) Historical Warmup (0 REST API calls when Nifty 500 WS hub covers symbol)
         today_ist = datetime.now(tz=IST_TZ).date()
         to_date = today_ist.isoformat()
-        lookback_days = compute_auto_lookback_days(220, tf)
+        target_warmup_bars = max(220, int(spec.get("warmup_bars_enforced") or 0) + 40)
+        lookback_days = compute_auto_lookback_days(target_warmup_bars, tf)
         from_date = (today_ist - timedelta(days=lookback_days)).isoformat()
         base_tf = resolve_base_timeframe(tf)
 
@@ -1068,7 +1184,7 @@ class DeploymentManager:
         while not stop_ev.is_set():
             with self._lock:
                 cur_status = rt["status"]
-            if cur_status != "RUNNING":
+            if cur_status not in {"RUNNING", "PAUSED_PROTECTING"}:
                 break
             try:
                 ws_feed_age_sec: Optional[float] = None
@@ -1208,7 +1324,7 @@ class DeploymentManager:
 
         with self._lock:
             rt = self._runtime.get(deployment_id)
-            if not rt or rt["status"] != "RUNNING":
+            if not rt or rt["status"] not in {"RUNNING", "PAUSED_PROTECTING"}:
                 return actions
             spec = rt["spec"]
             tf = rt["timeframe"]
@@ -1273,8 +1389,9 @@ class DeploymentManager:
         actions_taken: List[Dict[str, Any]] = []
         with self._lock:
             rt = self._runtime.get(deployment_id)
-            if not rt or rt["status"] != "RUNNING":
+            if not rt or rt["status"] not in {"RUNNING", "PAUSED_PROTECTING"}:
                 return {"ok": False, "actions": []}
+            is_protect_only = rt["status"] == "PAUSED_PROTECTING"
             spec = rt["spec"]
             tf = rt["timeframe"]
             exec_mode = str(rt.get("exec_mode") or "paper")
@@ -1310,6 +1427,44 @@ class DeploymentManager:
             ltp = float(raw_ltp)
             tick_hhmm = self._resolve_quote_hhmm_ist(q, ref_now)
             is_sq_time_now = sq_hhmm is not None and tick_hhmm >= sq_hhmm
+
+            # C-06: Re-evaluate resting paper LIMIT / SL / PARTIALLY_FILLED orders on every tick!
+            if exec_mode == "paper":
+                paper_fills = self._paper_adapter.evaluate_working_orders(
+                    sym_u,
+                    ltp,
+                    high=q.get("high"),
+                    low=q.get("low"),
+                    volume=int(q.get("volume") or 0),
+                    exchange=rt["exchange"],
+                    is_intraday=is_intraday_timeframe(tf),
+                )
+                if paper_fills:
+                    def _apply_paper_working_fill(order_rec: Dict[str, Any], dq: int, fpx: float) -> None:
+                        with self._lock:
+                            rt_inner = self._runtime.get(deployment_id)
+                            if not rt_inner:
+                                return
+                            cfg_inner = self._charges_cfg_for(rt_inner["spec"])
+                            ev_inner = self._apply_verified_fill_locked(
+                                rt_inner,
+                                str(order_rec["symbol"]),
+                                str(order_rec["side"]),
+                                int(dq),
+                                float(fpx or ltp),
+                                str(order_rec.get("reason") or "PAPER_WORKING_ORDER_FILL"),
+                                cfg_inner,
+                                broker_order_id=str(order_rec.get("broker_order_id") or ""),
+                            )
+                            ev_inner["order"] = order_rec
+                            actions_taken.append(ev_inner)
+                            self._persist_deployment_locked(rt_inner)
+
+                    self._oms.reconcile_orders(
+                        self._paper_adapter,
+                        deployment_id=deployment_id,
+                        on_fill=_apply_paper_working_fill,
+                    )
 
             freshness = _evaluate_quote_freshness(
                 q,
@@ -1355,6 +1510,8 @@ class DeploymentManager:
             eval_bar_ts = ""
             eval_error: Optional[str] = None
 
+            dep_backend = str(spec.get("indicator_backend") or CANONICAL_INDICATOR_BACKEND)
+            enforce_warmup = bool(spec.get("enforce_min_warmup", True))
             if eval_mode == "completed_bar":
                 # Evaluate strategy ONLY when a new completed candle closes (matches backtest semantics
                 # and caches indicators between candle closes on MacBook Air M2).
@@ -1362,9 +1519,12 @@ class DeploymentManager:
                     latest_closed_ts = str(new_base[-1].get("ts_ist") or "")
                     if latest_closed_ts and latest_closed_ts != last_eval_bar_ts:
                         try:
-                            tk = IndicatorToolkit(new_base, backend="auto")
+                            tk = IndicatorToolkit(new_base, backend=dep_backend, strict_opt_in=True)
                             strat_inst.prepare(new_base, spec["params"], tk)
-                            if uses_directional:
+                            eff_warmup = tk.min_warmup_bars if enforce_warmup else 0
+                            if eff_warmup > 0 and len(new_base) <= eff_warmup:
+                                raw_entry_dir, exit_sig = None, False
+                            elif uses_directional:
                                 raw_entry_dir, exit_sig = strat_inst.signal_direction_at(len(new_base) - 1, new_base[-1])
                             else:
                                 ent, exit_sig = strat_inst.signal_at(len(new_base) - 1, new_base[-1])
@@ -1378,9 +1538,12 @@ class DeploymentManager:
             else:
                 if len(combined) >= 5:
                     try:
-                        tk = IndicatorToolkit(combined, backend="auto")
+                        tk = IndicatorToolkit(combined, backend=dep_backend, strict_opt_in=True)
                         strat_inst.prepare(combined, spec["params"], tk)
-                        if uses_directional:
+                        eff_warmup = tk.min_warmup_bars if enforce_warmup else 0
+                        if eff_warmup > 0 and len(combined) <= eff_warmup:
+                            raw_entry_dir, exit_sig = None, False
+                        elif uses_directional:
                             raw_entry_dir, exit_sig = strat_inst.signal_direction_at(len(combined) - 1, combined[-1])
                         else:
                             ent, exit_sig = strat_inst.signal_at(len(combined) - 1, combined[-1])
@@ -1393,7 +1556,7 @@ class DeploymentManager:
                         raw_entry_dir, exit_sig = None, False
 
             eff_entry_dir: Optional[str] = None
-            if raw_entry_dir:
+            if raw_entry_dir and not is_protect_only:
                 if uses_directional:
                     eff_entry_dir = resolve_effective_entry_side(
                         raw_entry_dir,
@@ -1483,6 +1646,10 @@ class DeploymentManager:
                             pos["active_stop"] = trail_state.active_stop
                             pos["trail_steps"] = trail_state.trail_steps
                             dirty = True
+                            if exec_mode == "live_auto" and trail_state.active_stop is not None:
+                                self._place_or_update_protective_stop_locked(
+                                    rt, sym_u, pos, reason="TRAILING_STOP_RATCHET"
+                                )
 
                         if not is_short_pos:
                             if trail_state.active_stop is not None and ltp <= trail_state.active_stop:
@@ -1500,6 +1667,16 @@ class DeploymentManager:
                                 exit_reason = "STRATEGY_EXIT"
                     else:
                         if not is_short_pos:
+                            if tsl_pct > 0 and pos["highest_price"] > pos["entry_price"]:
+                                cand_tsl = round(pos["highest_price"] * (1.0 - tsl_pct / 100.0), 4)
+                                cur_active = pos.get("active_stop")
+                                if cur_active is None or cand_tsl > float(cur_active):
+                                    pos["active_stop"] = cand_tsl
+                                    dirty = True
+                                    if exec_mode == "live_auto":
+                                        self._place_or_update_protective_stop_locked(
+                                            rt, sym_u, pos, reason="TRAILING_STOP_RATCHET"
+                                        )
                             if sl_pct > 0 and ltp <= pos["entry_price"] * (1.0 - sl_pct / 100.0):
                                 exit_reason = f"STOP_LOSS (-{sl_pct:.1f}%)"
                             elif tsl_pct > 0 and pos["highest_price"] > pos["entry_price"] and ltp <= pos["highest_price"] * (1.0 - tsl_pct / 100.0):
@@ -1509,6 +1686,16 @@ class DeploymentManager:
                             elif exit_sig:
                                 exit_reason = "STRATEGY_EXIT"
                         else:
+                            if tsl_pct > 0 and pos["highest_price"] < pos["entry_price"]:
+                                cand_tsl = round(pos["highest_price"] * (1.0 + tsl_pct / 100.0), 4)
+                                cur_active = pos.get("active_stop")
+                                if cur_active is None or cand_tsl < float(cur_active):
+                                    pos["active_stop"] = cand_tsl
+                                    dirty = True
+                                    if exec_mode == "live_auto":
+                                        self._place_or_update_protective_stop_locked(
+                                            rt, sym_u, pos, reason="TRAILING_STOP_RATCHET"
+                                        )
                             if sl_pct > 0 and ltp >= pos["entry_price"] * (1.0 + sl_pct / 100.0):
                                 exit_reason = f"STOP_LOSS (-{sl_pct:.1f}%)"
                             elif tsl_pct > 0 and pos["highest_price"] < pos["entry_price"] and ltp >= pos["highest_price"] * (1.0 + tsl_pct / 100.0):
@@ -1520,8 +1707,8 @@ class DeploymentManager:
 
                     if exit_reason and abs_qty > 0:
                         exit_side = "COVER" if is_short_pos else "SELL"
-                        # C-01 GUARD: Never submit duplicate exit while an OMS order is already working!
-                        if self._oms.has_active_order(rt["id"], sym_u):
+                        # C-01 / C-03 GUARD: Never submit duplicate exit while a non-protective OMS order is working!
+                        if self._oms.has_active_order(rt["id"], sym_u, exclude_protective_stops=True):
                             rt["last_note"] = f"Working order already active for {sym_u}; suppressing duplicate {exit_side}."
                         else:
                             exit_purpose = exit_reason.split()[0]
@@ -1559,7 +1746,7 @@ class DeploymentManager:
                                 ],
                             }
                         )
-                    elif self._oms.has_active_order(rt["id"], sym_u):
+                    elif self._oms.has_active_order(rt["id"], sym_u, exclude_protective_stops=True):
                         rt["last_note"] = f"Working order already active for {sym_u}; suppressing duplicate entry."
                     else:
                         sig_marker = f"{entry_side}:{bar_key}"
@@ -1591,6 +1778,13 @@ class DeploymentManager:
                     unreal += (float(p["last_price"]) - float(p["entry_price"])) * int(p["qty"])
                 rt["unrealized_pnl"] = round(unreal, 2)
                 if abs(rt["unrealized_pnl"] - prev_unreal) >= 0.01:
+                    dirty = True
+                # Once all protected positions close during PAUSED_PROTECTING, stop worker cleanly
+                if rt["status"] == "PAUSED_PROTECTING" and not rt["positions"]:
+                    rt["status"] = "PAUSED"
+                    rt["protection_mode"] = "flat"
+                    rt["stop_event"].set()
+                    rt["last_note"] = "Paused: all open positions exited via protection rules; monitoring stopped cleanly."
                     dirty = True
                 if dirty:
                     self._persist_deployment_locked(rt)
@@ -1665,13 +1859,66 @@ class DeploymentManager:
     ) -> Optional[Dict[str, Any]]:
         mode = rt["exec_mode"]
         cfg = self._charges_cfg_for(rt["spec"])
+        side_u = side.strip().upper()
 
         if mode == "paper":
-            # Route Paper orders through the exact same canonical OrderRequest + OMS pipeline
+            # C-06: Paper trading runs through the EXACT SAME RiskLimitManager gate,
+            # canonical OrderRequest, shared execution simulator, and OMS pipeline as live!
             contract = self._resolve_contract_locked(rt, symbol)
+            if side_u in {"SELL", "COVER"}:
+                pos_obj = rt["positions"].get(symbol)
+                open_abs = abs(int(pos_obj["qty"])) if pos_obj is not None else None
+                check = self._risk.check_exit(
+                    symbol=symbol,
+                    quantity=qty,
+                    price=price,
+                    transaction_type=side_u,
+                    open_position_qty=open_abs,
+                )
+            else:
+                try:
+                    p_open, p_gross, p_pend, p_loss = self._paper_risk_context_locked(rt)
+                except RiskInputUnavailableError as exc:
+                    block_reasons = list(exc.failures)
+                    rt["last_note"] = f"Paper entry BLOCKED (risk input failure): {'; '.join(block_reasons)}"
+                    self._audit.log(
+                        event_type="RISK_INPUT_FAILURE",
+                        actor="deploy_engine",
+                        payload={"deployment_id": rt["id"], "exec_mode": "paper", "symbol": symbol, "side": side_u, "errors": block_reasons},
+                    )
+                    return {"kind": "blocked", "symbol": symbol, "side": side_u, "reasons": block_reasons}
+                check = self._risk.check_entry(
+                    symbol=symbol,
+                    quantity=qty,
+                    price=price,
+                    transaction_type=side_u,
+                    current_open_positions=p_open,
+                    current_gross_exposure_inr=p_gross,
+                    pending_exposure_inr=p_pend,
+                    daily_loss_inr=p_loss,
+                    watchdog_degraded=False,
+                    exchange=rt["exchange"],
+                    instrument_key=rt["instrument_keys"].get(symbol, ""),
+                    contract=contract,
+                )
+            if not check["allowed"]:
+                block_reason = "; ".join(check["reasons"])
+                rt["last_note"] = f"Paper order BLOCKED by risk gate ({block_reason})."
+                return {"kind": "blocked", "symbol": symbol, "side": side_u, "reasons": check["reasons"]}
+
+            # Cancel any active protective stop before manual/strategy exit in paper mode too
+            if side_u in {"SELL", "COVER"}:
+                pos_obj = rt["positions"].get(symbol)
+                if pos_obj is not None and (pos_obj.get("broker_stop_coid") or pos_obj.get("broker_stop_order_id")):
+                    cancel_res = self._cancel_protective_stop_locked(
+                        rt, symbol, pos_obj, reason=f"SUPERSEDED_BY_{reason[:24]}", broker_adapter=self._paper_adapter
+                    )
+                    if cancel_res.get("already_filled"):
+                        return {"kind": "already_closed_by_stop", "symbol": symbol, "side": side_u}
+
             req = OrderRequest(
                 symbol=symbol,
-                side=side,
+                side=side_u,
                 quantity=qty,
                 exchange=rt["exchange"],
                 instrument_key=rt["instrument_keys"].get(symbol, ""),
@@ -1679,7 +1926,14 @@ class DeploymentManager:
                 product=str(rt["spec"].get("product") or "MIS"),
                 client_order_id=client_order_id,
                 tag=f"paper:{rt['id']}",
-                metadata={"reference_price": price, "exchange": rt["exchange"], "lot_size": contract.effective_lot_size},
+                metadata={
+                    "reference_price": price,
+                    "exchange": rt["exchange"],
+                    "lot_size": contract.effective_lot_size,
+                    "tick_size": contract.effective_tick_size,
+                    "segment": contract.segment,
+                    "is_intraday": is_intraday_timeframe(rt["timeframe"]),
+                },
             )
             order_rec, delta_qty, fill_px = self._oms.submit_order(
                 req,
@@ -1694,7 +1948,7 @@ class DeploymentManager:
                 res = self._apply_verified_fill_locked(
                     rt,
                     symbol,
-                    side,
+                    side_u,
                     delta_qty,
                     fill_px or price,
                     reason,
@@ -1703,6 +1957,8 @@ class DeploymentManager:
                 )
                 res["order"] = order_rec
                 return res
+            if str(order_rec.get("status") or "") in {OrderStatus.OPEN.value, OrderStatus.SUBMITTED.value, OrderStatus.PENDING.value}:
+                return {"kind": "submitted", "symbol": symbol, "side": side_u, "status": order_rec["status"], "order": order_rec}
             return {"kind": "rejected", "order": order_rec, "error": order_rec.get("rejection_reason", "")}
 
         if mode == "live_alert":
@@ -1712,22 +1968,21 @@ class DeploymentManager:
                 symbol=symbol,
                 exchange=rt["exchange"],
                 instrument_key=rt["instrument_keys"].get(symbol, ""),
-                side=side,
+                side=side_u,
                 qty=qty,
                 signal_price=price,
                 reason=reason,
                 product=str(rt["spec"].get("product") or "MIS"),
             )
-            rt["last_note"] = f"1-Click Alert queued: {side} {qty} {symbol} @ ₹{price:.2f} ({reason})."
+            rt["last_note"] = f"1-Click Alert queued: {side_u} {qty} {symbol} @ ₹{price:.2f} ({reason})."
             self._audit.log(
                 event_type="ACTIONABLE_ALERT_CREATED",
                 actor="deploy_engine",
-                payload={"deployment_id": rt["id"], "alert_id": alert["id"], "symbol": symbol, "side": side, "qty": qty, "price": price},
+                payload={"deployment_id": rt["id"], "alert_id": alert["id"], "symbol": symbol, "side": side_u, "qty": qty, "price": price},
             )
             return {"kind": "alert", "alert": alert}
 
-        # mode == "live_auto": Strictly split check_exit (always allowed) vs check_entry (account-wide)
-        side_u = side.strip().upper()
+        # mode == "live_auto": Strictly split check_exit (always allowed) vs check_entry (account-wide, FAIL CLOSED on C-07!)
         contract = self._resolve_contract_locked(rt, symbol)
         if side_u in {"SELL", "COVER"}:
             pos_obj = rt["positions"].get(symbol)
@@ -1740,7 +1995,37 @@ class DeploymentManager:
                 open_position_qty=open_abs,
             )
         else:
-            acct_open, acct_gross, pending_exp, daily_loss, wd_degraded, avail_margin = self._account_risk_context_locked(rt)
+            try:
+                acct_open, acct_gross, pending_exp, daily_loss, wd_degraded, avail_margin = self._account_risk_context_locked(rt)
+            except RiskInputUnavailableError as exc:
+                block_reasons = list(exc.failures)
+                msg = "; ".join(block_reasons)
+                rt["last_note"] = f"Live entry BLOCKED — risk input unavailable ({msg})."
+                logger.error(
+                    "C-07 FAIL-CLOSED: Blocking live entry %s %s %s on deployment %s due to risk input failure: %s",
+                    side_u, qty, symbol, rt["id"], msg,
+                )
+                self._audit.log(
+                    event_type="RISK_INPUT_FAILURE",
+                    actor="deploy_engine",
+                    payload={
+                        "deployment_id": rt["id"],
+                        "symbol": symbol,
+                        "side": side_u,
+                        "qty": qty,
+                        "errors": block_reasons,
+                    },
+                )
+                try:
+                    self._notifier.notify_event(
+                        "RISK_INPUT_FAILURE",
+                        f"Live Entry Blocked (Risk Input Error) — {rt['name']} ({symbol})",
+                        block_reasons,
+                    )
+                except Exception:
+                    pass
+                return {"kind": "blocked", "symbol": symbol, "side": side_u, "reasons": block_reasons, "risk_input_failure": True}
+
             check = self._risk.check_entry(
                 symbol=symbol,
                 quantity=qty,
@@ -1759,29 +2044,91 @@ class DeploymentManager:
         if not check["allowed"]:
             block_reason = "; ".join(check["reasons"])
             rt["last_note"] = f"Auto-order BLOCKED by safety gate ({block_reason})."
-            return {"kind": "blocked", "symbol": symbol, "side": side, "reasons": check["reasons"]}
+            return {"kind": "blocked", "symbol": symbol, "side": side_u, "reasons": check["reasons"]}
+
+        # C-03: Before dispatching a live exit, cancel the position's resting broker-side protective stop!
+        if side_u in {"SELL", "COVER"}:
+            pos_obj = rt["positions"].get(symbol)
+            if pos_obj is not None and (pos_obj.get("broker_stop_coid") or pos_obj.get("broker_stop_order_id")):
+                cancel_res = self._cancel_protective_stop_locked(
+                    rt, symbol, pos_obj, reason=f"SUPERSEDED_BY_{reason[:24]}"
+                )
+                if cancel_res.get("already_filled"):
+                    rt["last_note"] = f"Broker-side protective stop already closed {symbol}; skipped duplicate exit."
+                    return {"kind": "already_closed_by_stop", "symbol": symbol, "side": side_u}
 
         return self._dispatch_live_broker_order_locked(
-            rt, symbol, side, qty, price, reason, cfg, client_order_id=client_order_id
+            rt, symbol, side_u, qty, price, reason, cfg, client_order_id=client_order_id
         )
 
-    def _today_realized_pnl_locked(self) -> float:
-        """Compute today's IST trading-day realized P&L across non-paper deployments (C-02)."""
+    def _today_realized_pnl_locked(self, *, exec_mode_scope: str = "live") -> float:
+        """
+        Compute today's IST trading-day realized NET P&L (after charges) from SQLite (C-02 / C-07).
+        Strictly fails closed: raises RiskInputUnavailableError on ANY DB error rather than returning 0.0.
+        """
         today_prefix = datetime.now(tz=IST_TZ).strftime("%Y-%m-%d")
+        scope = (exec_mode_scope or "live").strip().lower()
+        mode_clause = "d.exec_mode = 'paper'" if scope == "paper" else "d.exec_mode != 'paper'"
         try:
             with self._connect() as conn:
                 row = conn.execute(
-                    """
-                    SELECT COALESCE(SUM(t.pnl), 0.0) AS day_pnl
+                    f"""
+                    SELECT COALESCE(SUM(t.net_pnl), 0.0) AS day_pnl
                     FROM deployment_trades t
                     JOIN deployments d ON d.id = t.deployment_id
-                    WHERE d.exec_mode != 'paper' AND t.ts_ist LIKE ?
+                    WHERE {mode_clause} AND t.executed_at_ist LIKE ?
                     """,
                     (f"{today_prefix}%",),
                 ).fetchone()
             return float(row["day_pnl"] or 0.0) if row else 0.0
-        except Exception:
-            return 0.0
+        except Exception as exc:
+            msg = f"Authoritative today IST realized P&L query failed ({exc.__class__.__name__}: {exc})"
+            logger.error("C-07 FAIL-CLOSED: %s", msg, exc_info=True)
+            raise RiskInputUnavailableError(msg, failures=[msg]) from exc
+
+    def _paper_risk_context_locked(
+        self,
+        rt: Dict[str, Any],
+    ) -> Tuple[int, float, float, float]:
+        """Build paper-scoped portfolio risk snapshot so Paper enforces RiskLimitManager identically to live (C-06)."""
+        identities: Dict[str, Dict[str, Any]] = {}
+        unrealized = 0.0
+        for dep in self._runtime.values():
+            if dep["exec_mode"] != "paper":
+                continue
+            dep_exch = str(dep.get("exchange") or "NSE").strip().upper()
+            dep_prod = str((dep.get("spec") or {}).get("product") or "MIS").strip().upper()
+            for sym, p in dep["positions"].items():
+                q_abs = abs(int(p.get("qty") or 0))
+                if q_abs <= 0:
+                    continue
+                px = float(p.get("last_price") or p.get("entry_price") or 0.0)
+                c = self._resolve_contract_locked(dep, sym)
+                ident = build_position_identity(
+                    symbol=sym,
+                    exchange=dep_exch,
+                    segment=c.segment,
+                    instrument_key=str(dep.get("instrument_keys", {}).get(sym) or c.upstox_key or ""),
+                    product=dep_prod,
+                    expiry=c.expiry,
+                    strike=c.strike,
+                    option_type=c.option_type,
+                )
+                entry = identities.get(ident)
+                if entry is None:
+                    identities[ident] = {"symbol": sym.upper(), "qty": q_abs, "notional": q_abs * px}
+                else:
+                    entry["qty"] += q_abs
+                    entry["notional"] += q_abs * px
+            unrealized += float(dep.get("unrealized_pnl") or 0.0)
+
+        today_realized = self._today_realized_pnl_locked(exec_mode_scope="paper")
+        total_day_pnl = today_realized + unrealized
+        open_positions = len(identities)
+        gross_exposure = sum(v["notional"] for v in identities.values())
+        pending_exposure = self._oms.get_pending_exposure_inr(broker_id="paper", exclude_paper=False)
+        daily_loss = max(0.0, -total_day_pnl)
+        return open_positions, round(gross_exposure, 2), round(pending_exposure, 2), round(daily_loss, 2)
 
     def _account_risk_context_locked(
         self,
@@ -1790,15 +2137,17 @@ class DeploymentManager:
         broker_adapter: Optional[BrokerBase] = None,
     ) -> Tuple[int, float, float, float, bool, Optional[float]]:
         """
-        Build an authoritative account-wide risk snapshot (C-02 / Finding 3):
+        Build an authoritative account-wide risk snapshot (C-02 / C-07 FAIL-CLOSED):
         1. Internal AlgoDesk live deployments (attribution layer).
-        2. Authoritative broker positions (`broker.get_positions()`), incorporating
-           externally/manually placed positions so manual trades NEVER bypass
-           account-wide gross exposure or open-position limits.
-        3. Broker funds & margins.
-        4. Broker open working orders + OMS pending exposure.
-        5. IST trading-day boundary daily loss (today's realized + current unrealized).
+        2. Authoritative IST today realized NET P&L from SQLite `deployment_trades.net_pnl`
+           (NO test-only in-memory fallback; fails closed on DB error).
+        3. Authoritative broker positions (`broker.get_positions()`), funds (`broker.get_funds()`),
+           and open working orders (`broker.get_orders()`).
+        4. ANY exception while loading DB P&L or broker positions/funds/orders raises
+           `RiskInputUnavailableError` so live entries are BLOCKED (fail closed) while
+           exits remain permitted.
         """
+        failures: List[str] = []
         internal_identities: Dict[str, Dict[str, Any]] = {}
         internal_unrealized = 0.0
         for dep in self._runtime.values():
@@ -1830,23 +2179,16 @@ class DeploymentManager:
                     entry["notional"] += q_abs * px
             internal_unrealized += float(dep.get("unrealized_pnl") or 0.0)
 
-        # Trading-day bounded realized P&L + current unrealized P&L
-        today_realized = self._today_realized_pnl_locked()
-        # Fallback: if tests mutated rt["realized_pnl"] in-memory without inserting into deployment_trades
-        in_mem_realized = sum(
-            float(dep.get("realized_pnl") or 0.0)
-            for dep in self._runtime.values()
-            if dep["exec_mode"] != "paper"
-        )
-        effective_realized = today_realized if abs(today_realized) > 0.0 else in_mem_realized
-        total_day_pnl = effective_realized + internal_unrealized
+        # Authoritative trading-day bounded realized NET P&L from SQLite (NO in-memory test fallback!)
+        today_realized = self._today_realized_pnl_locked(exec_mode_scope="live")
+        total_day_pnl = today_realized + internal_unrealized
 
         open_positions = len(internal_identities)
         gross_exposure = sum(v["notional"] for v in internal_identities.values())
         pending_exposure = self._oms.get_pending_exposure_inr(exclude_paper=True)
         avail_margin: Optional[float] = None
 
-        # Merge authoritative live broker positions, funds & open orders (including external/manual trades)
+        # Resolve authoritative trading broker adapter
         adapter = broker_adapter
         if adapter is None:
             try:
@@ -1854,8 +2196,8 @@ class DeploymentManager:
                 cand = self._broker_resolver(trading_broker)
                 if getattr(cand, "_connected", False) or (hasattr(cand, "is_authenticated") and cand.is_authenticated()):
                     adapter = cand
-            except Exception:
-                adapter = None
+            except Exception as exc:
+                failures.append(f"Broker adapter lookup failed: {exc.__class__.__name__}: {exc}")
 
         if adapter is not None:
             try:
@@ -1875,19 +2217,16 @@ class DeploymentManager:
                     bp_sym = str(getattr(bp, "symbol", "") or "").strip().upper()
                     bp_notional = float(getattr(bp, "market_value", 0.0) or 0.0)
                     if bp_ident in internal_identities:
-                        # Authoritative broker notional takes max(internal, broker)
                         diff = bp_notional - internal_identities[bp_ident]["notional"]
                         if diff > 0:
                             gross_exposure += diff
                     elif bp_sym in internal_syms:
-                        # Same symbol with different product/exchange -> still add incremental exposure
                         open_positions += 1
                         gross_exposure += bp_notional
                         external_pnl += float(getattr(bp, "realized_pnl", 0.0) or 0.0) + float(
                             getattr(bp, "unrealized_pnl", 0.0) or 0.0
                         )
                     else:
-                        # External / manual broker position (e.g. placed directly on Zerodha/Upstox app)
                         open_positions += 1
                         gross_exposure += bp_notional
                         external_pnl += float(getattr(bp, "realized_pnl", 0.0) or 0.0) + float(
@@ -1895,14 +2234,18 @@ class DeploymentManager:
                         )
                 total_day_pnl += external_pnl
             except Exception as exc:
-                logger.debug("Authoritative broker positions merge skipped: %s", exc)
+                msg = f"Broker get_positions() failed ({exc.__class__.__name__}: {exc})"
+                logger.error("C-07 FAIL-CLOSED: %s", msg)
+                failures.append(msg)
 
             try:
                 funds = adapter.get_funds()
                 if isinstance(funds, dict) and funds.get("available") is not None:
                     avail_margin = float(funds["available"])
-            except Exception:
-                pass
+            except Exception as exc:
+                msg = f"Broker get_funds() failed ({exc.__class__.__name__}: {exc})"
+                logger.error("C-07 FAIL-CLOSED: %s", msg)
+                failures.append(msg)
 
             try:
                 broker_orders = list(adapter.get_orders() or [])
@@ -1916,8 +2259,16 @@ class DeploymentManager:
                         if rem > 0 and px > 0 and str(getattr(req, "side", "")).upper() in {"BUY", "SHORT"}:
                             broker_pending += rem * px
                 pending_exposure = max(pending_exposure, round(broker_pending, 2))
-            except Exception:
-                pass
+            except Exception as exc:
+                msg = f"Broker get_orders() failed ({exc.__class__.__name__}: {exc})"
+                logger.error("C-07 FAIL-CLOSED: %s", msg)
+                failures.append(msg)
+
+        if failures:
+            raise RiskInputUnavailableError(
+                f"Risk inputs unavailable (fail-closed): {'; '.join(failures)}",
+                failures=failures,
+            )
 
         daily_loss = max(0.0, -total_day_pnl)
         wd_degraded = bool(self._watchdog.is_degraded) if self._watchdog is not None else False
@@ -1982,9 +2333,23 @@ class DeploymentManager:
                     "entry_at_ist": _now_ist(),
                     "active_stop": initial_stop_price(price, False, sl_pct),
                     "trail_steps": -1,
+                    "broker_stop_order_id": "",
+                    "broker_stop_coid": "",
+                    "broker_stop_trigger_price": None,
+                    "broker_stop_limit_price": None,
+                    "broker_stop_order_type": "",
                 }
+            pos_now = rt["positions"][symbol]
+            stop_info: Optional[Dict[str, Any]] = None
+            if rt["exec_mode"] == "live_auto" and pos_now.get("active_stop") is not None:
+                stop_info = self._place_or_update_protective_stop_locked(
+                    rt, symbol, pos_now, reason="AUTO_PROTECTIVE_STOP_ON_ENTRY"
+                )
             rt["last_note"] = f"BUY {qty} {symbol} @ ₹{price:.2f} (Charges ₹{leg_charges:.2f})."
-            return {"kind": "fill", "side": "BUY", "symbol": symbol, "qty": qty, "price": price, "charges": round(leg_charges, 2), "broker_order_id": broker_order_id}
+            out_ev: Dict[str, Any] = {"kind": "fill", "side": "BUY", "symbol": symbol, "qty": qty, "price": price, "charges": round(leg_charges, 2), "broker_order_id": broker_order_id}
+            if stop_info:
+                out_ev["protective_stop"] = stop_info
+            return out_ev
 
         if clean_side == "SHORT":
             outlay = (qty * price) + leg_charges
@@ -2011,9 +2376,23 @@ class DeploymentManager:
                     "entry_at_ist": _now_ist(),
                     "active_stop": initial_stop_price(price, True, sl_pct),
                     "trail_steps": -1,
+                    "broker_stop_order_id": "",
+                    "broker_stop_coid": "",
+                    "broker_stop_trigger_price": None,
+                    "broker_stop_limit_price": None,
+                    "broker_stop_order_type": "",
                 }
+            pos_now = rt["positions"][symbol]
+            stop_info = None
+            if rt["exec_mode"] == "live_auto" and pos_now.get("active_stop") is not None:
+                stop_info = self._place_or_update_protective_stop_locked(
+                    rt, symbol, pos_now, reason="AUTO_PROTECTIVE_STOP_ON_ENTRY"
+                )
             rt["last_note"] = f"SHORT {qty} {symbol} @ ₹{price:.2f} (Charges ₹{leg_charges:.2f})."
-            return {"kind": "fill", "side": "SHORT", "symbol": symbol, "qty": qty, "price": price, "charges": round(leg_charges, 2), "broker_order_id": broker_order_id}
+            out_ev = {"kind": "fill", "side": "SHORT", "symbol": symbol, "qty": qty, "price": price, "charges": round(leg_charges, 2), "broker_order_id": broker_order_id}
+            if stop_info:
+                out_ev["protective_stop"] = stop_info
+            return out_ev
 
         # Closing legs: SELL closes long (+qty), COVER closes short (-qty)
         if clean_side == "COVER" or (pos is not None and int(pos["qty"]) < 0):
@@ -2098,6 +2477,262 @@ class DeploymentManager:
             rt, symbol, side, qty, price, reason, cfg, broker_order_id=broker_order_id
         )
 
+    def _build_protected_order_spec_locked(
+        self,
+        rt: Dict[str, Any],
+        side: str,
+        ref_price: float,
+        contract: InstrumentContract,
+        *,
+        is_emergency: bool = False,
+    ) -> Tuple[str, Optional[float], float]:
+        """
+        C-03: Build protected marketable LIMIT parameters instead of raw naked MARKET orders.
+        Returns `(order_type, limit_price, market_protection_pct)`.
+        """
+        spec = rt.get("spec") or {}
+        default_band = (
+            DEFAULT_DERIVATIVE_MARKET_PROTECTION_PCT
+            if contract.is_derivative
+            else DEFAULT_EQUITY_MARKET_PROTECTION_PCT
+        )
+        raw_band = spec.get("market_protection_pct")
+        band_pct = float(raw_band) if raw_band is not None and float(raw_band) > 0 else default_band
+        if is_emergency:
+            band_pct = max(EMERGENCY_FLATTEN_PROTECTION_PCT, band_pct)
+
+        exec_style = str(spec.get("live_order_type") or "MARKETABLE_LIMIT").strip().upper()
+        if exec_style == "MARKET" or float(ref_price or 0.0) <= 0:
+            return "MARKET", None, round(band_pct, 2)
+
+        lim_px = compute_marketable_limit_price(
+            side,
+            float(ref_price),
+            protection_pct=band_pct,
+            tick_size=contract.effective_tick_size,
+        )
+        return "LIMIT", lim_px, round(band_pct, 2)
+
+    def _place_or_update_protective_stop_locked(
+        self,
+        rt: Dict[str, Any],
+        symbol: str,
+        pos: Dict[str, Any],
+        *,
+        broker_adapter: Optional[BrokerBase] = None,
+        reason: str = "AUTO_PROTECTIVE_STOP",
+    ) -> Optional[Dict[str, Any]]:
+        """
+        C-03: Place or modify a broker-side protective SL / SL-M order for an open position.
+        - Placed immediately upon verified live entry fill.
+        - Modified in place on trailing stop ratchets or partial fill additions (with
+          cancel-and-replace fallback if broker modify fails).
+        """
+        signed_q = int(pos.get("qty") or 0)
+        abs_q = abs(signed_q)
+        if abs_q <= 0:
+            return None
+        is_short = signed_q < 0
+        spec = rt.get("spec") or {}
+        sl_pct = float(spec.get("stop_loss_pct") or 0.0)
+        active_stop = pos.get("active_stop")
+        if active_stop is None or float(active_stop) <= 0:
+            if sl_pct > 0 and float(pos.get("entry_price") or 0.0) > 0:
+                active_stop = initial_stop_price(float(pos["entry_price"]), is_short, sl_pct)
+                pos["active_stop"] = active_stop
+            else:
+                return None
+
+        contract = self._resolve_contract_locked(rt, symbol)
+        stop_px = contract.normalize_price(float(active_stop))
+        if stop_px <= 0:
+            return None
+
+        close_side = "COVER" if is_short else "SELL"
+        stop_type = str(spec.get("protective_stop_order_type") or "SL").strip().upper()
+        if stop_type not in {"SL", "SL-M"}:
+            stop_type = "SL"
+        default_band = (
+            DEFAULT_DERIVATIVE_MARKET_PROTECTION_PCT
+            if contract.is_derivative
+            else DEFAULT_EQUITY_MARKET_PROTECTION_PCT
+        )
+        band_pct = float(spec.get("market_protection_pct") or default_band)
+        stop_limit_px: Optional[float] = (
+            compute_marketable_limit_price(
+                close_side, stop_px, protection_pct=band_pct, tick_size=contract.effective_tick_size
+            )
+            if stop_type == "SL"
+            else None
+        )
+
+        adapter = self._adapter_for_mode(rt["exec_mode"], broker_adapter=broker_adapter)
+        existing_coid = str(pos.get("broker_stop_coid") or "").strip()
+        existing_oid = str(pos.get("broker_stop_order_id") or "").strip()
+        existing_ident = existing_coid or existing_oid
+
+        # If a protective stop is already active on this position, modify it in place!
+        if existing_ident:
+            prev_trig = pos.get("broker_stop_trigger_price")
+            if prev_trig is not None and abs(float(prev_trig) - stop_px) < (contract.effective_tick_size / 2.0):
+                rec_existing = self._oms.get_order_by_client_id(existing_coid) if existing_coid else self._oms.get_order_by_broker_id(existing_oid)
+                if rec_existing and int(rec_existing.get("quantity") or 0) == abs_q and str(rec_existing.get("status") or "") in {"OPEN", "SUBMITTED", "PENDING"}:
+                    return {
+                        "action": "unchanged",
+                        "broker_order_id": existing_oid,
+                        "client_order_id": existing_coid,
+                        "trigger_price": stop_px,
+                        "limit_price": stop_limit_px,
+                        "order_type": stop_type,
+                    }
+            mod = self._oms.modify_order(
+                existing_ident,
+                adapter,
+                quantity=abs_q,
+                trigger_price=stop_px,
+                price=stop_limit_px,
+                order_type=stop_type,
+                reason=reason,
+            )
+            if mod.get("ok"):
+                pos["broker_stop_trigger_price"] = stop_px
+                pos["broker_stop_limit_price"] = stop_limit_px
+                pos["broker_stop_order_type"] = stop_type
+                self._audit.log(
+                    event_type="PROTECTIVE_STOP_MODIFIED",
+                    actor="deploy_engine",
+                    payload={
+                        "deployment_id": rt["id"],
+                        "symbol": symbol,
+                        "broker_order_id": existing_oid,
+                        "trigger_price": stop_px,
+                        "limit_price": stop_limit_px,
+                        "qty": abs_q,
+                        "reason": reason,
+                    },
+                )
+                return {
+                    "action": "modified",
+                    "broker_order_id": existing_oid,
+                    "client_order_id": existing_coid,
+                    "trigger_price": stop_px,
+                    "limit_price": stop_limit_px,
+                    "order_type": stop_type,
+                }
+            # Modify failed (or broker requires cancel-replace) -> cancel old stop before placing fresh one
+            try:
+                self._oms.cancel_order(existing_ident, adapter, reason=f"REPLACE_STOP:{reason}", actor="deploy_engine")
+            except Exception as exc:
+                logger.warning("Failed cancelling old protective stop %s during replace: %s", existing_ident, exc)
+
+        stop_coid = _deterministic_client_order_id(
+            rt["id"], symbol, close_side, "PROT_SL", f"{pos.get('entry_at_ist') or _now_ist()}:{stop_px:.2f}:{abs_q}"
+        )
+        req = OrderRequest(
+            symbol=symbol,
+            side=close_side,
+            quantity=abs_q,
+            exchange=rt["exchange"],
+            instrument_key=rt["instrument_keys"].get(symbol, ""),
+            order_type=stop_type,
+            product=str(spec.get("product") or "MIS"),
+            price=stop_limit_px,
+            trigger_price=stop_px,
+            client_order_id=stop_coid,
+            tag=make_broker_tag(stop_coid, max_len=20),
+            market_protection=round(band_pct, 2),
+            metadata={
+                "reference_price": float(pos.get("last_price") or pos.get("entry_price") or stop_px),
+                "exchange": rt["exchange"],
+                "lot_size": contract.effective_lot_size,
+                "tick_size": contract.effective_tick_size,
+                "broker_side_stop": True,
+                "protective_stop": True,
+                "market_protection": round(band_pct, 2),
+            },
+        )
+        try:
+            order_rec, _dq, _px = self._oms.submit_order(
+                req,
+                adapter,
+                deployment_id=rt["id"],
+                exec_mode=rt["exec_mode"],
+                reason=reason,
+                reference_price=stop_px,
+                contract=contract,
+            )
+            if str(order_rec.get("status") or "") == OrderStatus.REJECTED.value:
+                err_msg = str(order_rec.get("rejection_reason") or "protective stop rejected")
+                logger.error("C-03 PROTECTIVE STOP REJECTED for %s:%s: %s", rt["id"], symbol, err_msg)
+                self._audit.log(
+                    event_type="PROTECTIVE_STOP_REJECTED",
+                    actor="deploy_engine",
+                    payload={"deployment_id": rt["id"], "symbol": symbol, "trigger_price": stop_px, "error": err_msg},
+                )
+                return {"action": "rejected", "error": err_msg, "trigger_price": stop_px}
+            oid = str(order_rec.get("broker_order_id") or order_rec.get("client_order_id") or "")
+            pos["broker_stop_order_id"] = oid
+            pos["broker_stop_coid"] = str(order_rec.get("client_order_id") or stop_coid)
+            pos["broker_stop_trigger_price"] = stop_px
+            pos["broker_stop_limit_price"] = stop_limit_px
+            pos["broker_stop_order_type"] = stop_type
+            self._audit.log(
+                event_type="PROTECTIVE_STOP_PLACED",
+                actor="deploy_engine",
+                payload={
+                    "deployment_id": rt["id"],
+                    "symbol": symbol,
+                    "broker_order_id": oid,
+                    "client_order_id": pos["broker_stop_coid"],
+                    "order_type": stop_type,
+                    "trigger_price": stop_px,
+                    "limit_price": stop_limit_px,
+                    "qty": abs_q,
+                    "reason": reason,
+                },
+            )
+            return {
+                "action": "placed",
+                "broker_order_id": oid,
+                "client_order_id": pos["broker_stop_coid"],
+                "order_type": stop_type,
+                "trigger_price": stop_px,
+                "limit_price": stop_limit_px,
+                "status": order_rec.get("status"),
+            }
+        except Exception as exc:
+            logger.error("C-03 protective stop submission error for %s:%s: %s", rt["id"], symbol, exc, exc_info=True)
+            return {"action": "error", "error": str(exc), "trigger_price": stop_px}
+
+    def _cancel_protective_stop_locked(
+        self,
+        rt: Dict[str, Any],
+        symbol: str,
+        pos: Dict[str, Any],
+        *,
+        reason: str = "EXIT_SUPERSEDED",
+        broker_adapter: Optional[BrokerBase] = None,
+    ) -> Dict[str, Any]:
+        """C-03: Cancel active broker-side protective stop before submitting an opposing exit order."""
+        ident = str(pos.get("broker_stop_coid") or pos.get("broker_stop_order_id") or "").strip()
+        if not ident:
+            return {"ok": True, "skipped": True}
+        adapter = self._adapter_for_mode(rt["exec_mode"], broker_adapter=broker_adapter)
+        rec = self._oms.get_order_by_client_id(ident) or self._oms.get_order_by_broker_id(ident)
+        if rec and str(rec.get("status") or "") == OrderStatus.FILLED.value:
+            return {"ok": False, "already_filled": True, "order": rec}
+        try:
+            res = self._oms.cancel_order(ident, adapter, reason=reason, actor="deploy_engine")
+            pos["broker_stop_order_id"] = ""
+            pos["broker_stop_coid"] = ""
+            pos["broker_stop_trigger_price"] = None
+            pos["broker_stop_limit_price"] = None
+            pos["broker_stop_order_type"] = ""
+            return res
+        except Exception as exc:
+            logger.warning("Failed cancelling protective stop %s for %s:%s: %s", ident, rt["id"], symbol, exc)
+            return {"ok": False, "error": str(exc)}
+
     def _dispatch_live_broker_order_locked(
         self,
         rt: Dict[str, Any],
@@ -2125,22 +2760,32 @@ class DeploymentManager:
         eff_coid = (client_order_id or "").strip() or f"adk-{uuid.uuid4().hex[:14]}"
         broker_tag = make_broker_tag(eff_coid, max_len=20)
         contract = self._resolve_contract_locked(rt, symbol)
+        # C-03: Use marketable LIMIT with configured protection band (never raw naked MARKET by default!)
+        ord_type, lim_px, mp_pct = self._build_protected_order_spec_locked(
+            rt, side, price, contract, is_emergency=reason.startswith("KILL_SWITCH")
+        )
         req = OrderRequest(
             symbol=symbol,
             side=side,
             quantity=qty,
             exchange=rt["exchange"],
             instrument_key=rt["instrument_keys"].get(symbol, ""),
-            order_type="MARKET",
+            order_type=ord_type,
+            price=lim_px,
             product=str(rt["spec"].get("product") or "MIS"),
             client_order_id=eff_coid,
             tag=broker_tag,
             algo_tag=f"ALGODESK-{rt['strategy_id'][:12].upper()}",
+            market_protection=mp_pct,
             metadata={
                 "exchange": rt["exchange"],
                 "deployment_id": rt["id"],
                 "reason": reason,
                 "lot_size": contract.effective_lot_size,
+                "tick_size": contract.effective_tick_size,
+                "reference_price": price,
+                "market_protection": mp_pct,
+                "marketable_limit_price": lim_px,
             },
         )
         order_rec, delta_qty, fill_px = self._oms.submit_order(
@@ -2222,10 +2867,12 @@ class DeploymentManager:
         """
         with self._lock:
             for rt in self._runtime.values():
-                if rt.get("exec_mode") != "paper" and (rt.get("status") == "RUNNING" or bool(rt.get("positions"))):
+                if rt.get("exec_mode") != "paper" and (
+                    rt.get("status") in {"RUNNING", "PAUSED_PROTECTING"} or bool(rt.get("positions"))
+                ):
                     return True
         try:
-            active_orders = self._oms.list_orders(active_only=True, limit=25)
+            active_orders = self._oms.list_orders(active_only=True, limit=None)
             if any(str(o.get("exec_mode") or "").lower() != "paper" for o in active_orders):
                 return True
         except Exception:
@@ -2237,6 +2884,9 @@ class DeploymentManager:
         *,
         deployment_id: Optional[str] = None,
         broker_adapter: Optional[BrokerBase] = None,
+        check_protective_stops: bool = False,
+        auto_place_missing_stop: bool = True,
+        auto_squareoff_unprotected: bool = False,
     ) -> Dict[str, Any]:
         """Reconcile active OMS orders against the authoritative broker order book and apply verified fill deltas."""
         trading_broker = str(self._selections.load().get("trading_broker") or "upstox").strip().lower()
@@ -2269,9 +2919,283 @@ class DeploymentManager:
                 self._persist_deployment_locked(rt)
 
         result = self._oms.reconcile_orders(adapter, deployment_id=deployment_id, on_fill=_on_fill)
+        if check_protective_stops:
+            result["protective_stops_reconcile"] = self.reconcile_protective_stops_on_startup(
+                broker_adapter=adapter,
+                auto_place_missing_stop=auto_place_missing_stop,
+                auto_squareoff_unprotected=auto_squareoff_unprotected,
+            )
         if result.get("fills_applied"):
             self._broadcast("deployments:update")
         return result
+
+    def reconcile_protective_stops_on_startup(
+        self,
+        *,
+        deployment_id: Optional[str] = None,
+        broker_adapter: Optional[BrokerBase] = None,
+        auto_place_missing_stop: bool = True,
+        auto_squareoff_unprotected: bool = False,
+        squareoff_on_stop_failure: bool = False,
+    ) -> Dict[str, Any]:
+        """
+        C-03 Startup Reconciliation:
+        Inspects every open `live_auto` position against active OMS & broker working stop orders.
+        Any open position without an active broker-side SL / SL-M / STOP order:
+          1. Raises an urgent `UNPROTECTED_LIVE_POSITION` audit event + Telegram alert.
+          2. If `auto_squareoff_unprotected=True`, immediately submits a protected square-off exit.
+          3. Else if `auto_place_missing_stop=True`, immediately places a broker-side protective stop
+             (and optionally squares off if stop placement fails and `squareoff_on_stop_failure=True`).
+        """
+        trading_broker = str(self._selections.load().get("trading_broker") or "upstox").strip().lower()
+        adapter = broker_adapter
+        if adapter is None:
+            try:
+                adapter = self._broker_resolver(trading_broker)
+            except Exception:
+                adapter = None
+
+        active_broker_stops: Dict[str, List[Dict[str, Any]]] = {}
+        broker_order_error = ""
+        if adapter is not None:
+            try:
+                for bo in list(adapter.get_orders() or []):
+                    st = getattr(bo, "status", None)
+                    if st is None or not getattr(st, "is_active", False):
+                        continue
+                    req = getattr(bo, "request", None)
+                    if req is None:
+                        continue
+                    ot = str(getattr(req, "order_type", "") or "").upper()
+                    trig = float(getattr(req, "trigger_price", 0.0) or 0.0)
+                    if ot in {"SL", "SL-M", "STOP", "STOP_LIMIT"} or trig > 0:
+                        sym_k = str(getattr(req, "symbol", "") or "").strip().upper()
+                        active_broker_stops.setdefault(sym_k, []).append(
+                            {
+                                "order_id": str(getattr(bo, "order_id", "")),
+                                "side": str(getattr(req, "side", "")).upper(),
+                                "qty": int(getattr(req, "quantity", 0) or 0),
+                                "order_type": ot,
+                                "trigger_price": trig,
+                            }
+                        )
+            except Exception as exc:
+                broker_order_error = f"{exc.__class__.__name__}: {exc}"
+                logger.error("Startup protective-stop reconcile failed reading broker orders: %s", exc)
+
+        checked = 0
+        protected: List[Dict[str, Any]] = []
+        unprotected: List[Dict[str, Any]] = []
+        stops_placed: List[Dict[str, Any]] = []
+        squared_off: List[Dict[str, Any]] = []
+        errors: List[str] = []
+        if broker_order_error:
+            errors.append(f"broker.get_orders(): {broker_order_error}")
+
+        with self._lock:
+            for did, rt in list(self._runtime.items()):
+                if deployment_id and did != deployment_id:
+                    continue
+                if rt.get("exec_mode") != "live_auto" or not rt.get("positions"):
+                    continue
+                for sym, pos in list(rt["positions"].items()):
+                    signed_q = int(pos.get("qty") or 0)
+                    abs_q = abs(signed_q)
+                    if abs_q <= 0:
+                        continue
+                    checked += 1
+                    expected_close_side = "COVER" if signed_q < 0 else "SELL"
+                    expected_txn = "BUY" if signed_q < 0 else "SELL"
+                    broker_stops_for_sym = [
+                        s
+                        for s in active_broker_stops.get(sym.upper(), [])
+                        if s["side"] in {expected_close_side, expected_txn} and s["qty"] >= abs_q
+                    ]
+                    if broker_stops_for_sym:
+                        best = broker_stops_for_sym[0]
+                        pos["broker_stop_order_id"] = best["order_id"]
+                        pos["broker_stop_trigger_price"] = best["trigger_price"]
+                        pos["broker_stop_order_type"] = best["order_type"]
+                        protected.append({"deployment_id": did, "symbol": sym, "qty": abs_q, "stop_order": best})
+                        continue
+
+                    # UNPROTECTED POSITION DETECTED!
+                    item = {
+                        "deployment_id": did,
+                        "deployment_name": rt["name"],
+                        "symbol": sym,
+                        "qty": signed_q,
+                        "entry_price": float(pos.get("entry_price") or 0.0),
+                        "active_stop": pos.get("active_stop"),
+                    }
+                    unprotected.append(item)
+                    alert_msg = (
+                        f"UNPROTECTED LIVE POSITION: {rt['name']} holds {signed_q} {sym} "
+                        f"with NO live broker-side protective stop order!"
+                    )
+                    logger.critical("C-03 %s", alert_msg)
+                    self._audit.log(
+                        event_type="UNPROTECTED_LIVE_POSITION",
+                        actor="startup_reconcile",
+                        payload=item,
+                    )
+                    try:
+                        self._notifier.notify_event(
+                            "UNPROTECTED_LIVE_POSITION",
+                            f"Unprotected Live Position — {sym}",
+                            [alert_msg],
+                        )
+                    except Exception:
+                        pass
+
+                    if auto_squareoff_unprotected and adapter is not None:
+                        sq_cnt, sq_errs = self._flatten_deployment_positions_locked(
+                            rt,
+                            reason="STARTUP_UNPROTECTED_SQUAREOFF",
+                            broker_adapter=adapter,
+                        )
+                        if sq_cnt > 0:
+                            squared_off.append({"deployment_id": did, "symbol": sym, "qty": abs_q})
+                        errors.extend(sq_errs)
+                        self._persist_deployment_locked(rt)
+                    elif auto_place_missing_stop and adapter is not None:
+                        # Clear stale local stop reference before placing fresh broker stop
+                        pos["broker_stop_order_id"] = ""
+                        pos["broker_stop_coid"] = ""
+                        placed = self._place_or_update_protective_stop_locked(
+                            rt,
+                            sym,
+                            pos,
+                            broker_adapter=adapter,
+                            reason="STARTUP_RECONCILE_STOP",
+                        )
+                        if placed and placed.get("action") in {"placed", "modified"}:
+                            stops_placed.append({"deployment_id": did, "symbol": sym, **placed})
+                        else:
+                            err_txt = f"{did}:{sym}: failed to place missing protective stop ({placed})"
+                            errors.append(err_txt)
+                            if squareoff_on_stop_failure:
+                                sq_cnt, sq_errs = self._flatten_deployment_positions_locked(
+                                    rt,
+                                    reason="STARTUP_STOP_FAILED_SQUAREOFF",
+                                    broker_adapter=adapter,
+                                )
+                                if sq_cnt > 0:
+                                    squared_off.append({"deployment_id": did, "symbol": sym, "qty": abs_q})
+                                errors.extend(sq_errs)
+                        self._persist_deployment_locked(rt)
+
+        return {
+            "ok": len(errors) == 0 and (len(unprotected) == 0 or len(stops_placed) + len(squared_off) >= len(unprotected)),
+            "checked_positions": checked,
+            "protected_positions": protected,
+            "unprotected_positions": unprotected,
+            "stops_placed": stops_placed,
+            "positions_squared_off": squared_off,
+            "alerts_raised": len(unprotected),
+            "errors": errors,
+            "checked_at_ist": _now_ist(),
+        }
+
+    def generate_paper_drift_report(
+        self,
+        *,
+        deployment_id: Optional[str] = None,
+        date_ist: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """
+        C-06 Daily Paper-vs-Backtest Fill Drift Report:
+        Compares executed paper OMS fills against the canonical `execution.simulator`
+        backtest fill model on the exact same symbol, side, quantity, and reference price.
+        """
+        target_day = (date_ist or datetime.now(tz=IST_TZ).strftime("%Y-%m-%d")).strip()[:10]
+        orders = self._oms.list_orders(
+            deployment_id=deployment_id,
+            broker_id="paper",
+            limit=500,
+        )
+        rows: List[Dict[str, Any]] = []
+        abs_drifts: List[float] = []
+        signed_drifts: List[float] = []
+        paper_slippages: List[float] = []
+        bt_slippages: List[float] = []
+
+        for rec in orders:
+            created = str(rec.get("created_at_ist") or "")
+            if target_day and not created.startswith(target_day):
+                continue
+            filled_qty = int(rec.get("filled_quantity") or 0)
+            paper_px = float(rec.get("average_fill_price") or 0.0)
+            if filled_qty <= 0 or paper_px <= 0:
+                continue
+            meta_raw = rec.get("metadata_json") or "{}"
+            try:
+                meta = json.loads(meta_raw) if isinstance(meta_raw, str) else dict(meta_raw)
+            except Exception:
+                meta = {}
+            ref_px = float(meta.get("reference_price") or rec.get("limit_price") or paper_px)
+            if ref_px <= 0:
+                continue
+            sym = str(rec.get("symbol") or "").upper()
+            side = str(rec.get("side") or "BUY").upper()
+            exch = str(rec.get("exchange") or "NSE").upper()
+            is_buy = side in {"BUY", "COVER"}
+
+            bt_sim = simulate_order_fill(
+                side,
+                ref_px,
+                filled_qty,
+                symbol=sym,
+                exchange=exch,
+                segment=str(meta.get("segment") or "EQUITY"),
+                tick_size=float(meta.get("tick_size") or config.DEFAULT_TICK_SIZE),
+                lot_size=max(1, int(meta.get("lot_size") or 1)),
+            )
+            bt_px = bt_sim.fill_price
+            drift_bps = ((paper_px - bt_px) / bt_px) * 10000.0 if bt_px > 0 else 0.0
+            paper_slip_bps = (
+                ((paper_px - ref_px) / ref_px) * 10000.0
+                if is_buy
+                else ((ref_px - paper_px) / ref_px) * 10000.0
+            )
+            abs_drifts.append(abs(drift_bps))
+            signed_drifts.append(drift_bps)
+            paper_slippages.append(paper_slip_bps)
+            bt_slippages.append(bt_sim.total_adverse_bps)
+            rows.append(
+                {
+                    "client_order_id": rec.get("client_order_id"),
+                    "deployment_id": rec.get("deployment_id"),
+                    "symbol": sym,
+                    "side": side,
+                    "qty": filled_qty,
+                    "reference_price": round(ref_px, 4),
+                    "paper_fill_price": round(paper_px, 4),
+                    "backtest_modeled_price": round(bt_px, 4),
+                    "drift_bps": round(drift_bps, 2),
+                    "paper_slippage_bps": round(paper_slip_bps, 2),
+                    "backtest_slippage_bps": round(bt_sim.total_adverse_bps, 2),
+                    "liquidity_tier": bt_sim.liquidity_tier,
+                    "executed_at_ist": created,
+                }
+            )
+
+        n = len(rows)
+        return {
+            "ok": True,
+            "date_ist": target_day,
+            "deployment_id": deployment_id,
+            "paper_simulator_profile": getattr(self._paper_adapter, "profile", "realistic_spread"),
+            "fills_compared": n,
+            "mean_abs_drift_bps": round(sum(abs_drifts) / n, 2) if n else 0.0,
+            "max_abs_drift_bps": round(max(abs_drifts), 2) if n else 0.0,
+            "mean_signed_drift_bps": round(sum(signed_drifts) / n, 2) if n else 0.0,
+            "avg_paper_slippage_bps": round(sum(paper_slippages) / n, 2) if n else 0.0,
+            "avg_backtest_slippage_bps": round(sum(bt_slippages) / n, 2) if n else 0.0,
+            "within_parity_band": (max(abs_drifts) <= 5.0) if n else True,
+            "rows": rows,
+            "generated_at_ist": _now_ist(),
+        }
 
     def reconcile_positions(
         self,
@@ -2297,7 +3221,7 @@ class DeploymentManager:
                 for rt in self._runtime.values()
                 if rt["exec_mode"] != "paper"
                 and (deployment_id is None or rt["id"] == deployment_id)
-                and (rt["status"] == "RUNNING" or bool(rt["positions"]))
+                and (rt["status"] in {"RUNNING", "PAUSED_PROTECTING"} or bool(rt["positions"]))
             ]
             if not target_deps:
                 return {
@@ -2553,9 +3477,514 @@ class DeploymentManager:
         pos_res = self.reconcile_positions(broker_adapter=broker_adapter)
         return {"ok": True, "orders": orders_res, "positions": pos_res}
 
+    # ── OMS Order Cancellation & Kill-Switch Emergency Handler ───────────
+
+    def _adapter_for_mode(
+        self,
+        exec_mode: str,
+        *,
+        broker_adapter: Optional[BrokerBase] = None,
+    ) -> BrokerBase:
+        if str(exec_mode or "").strip().lower() == "paper":
+            return self._paper_adapter
+        if broker_adapter is not None:
+            return broker_adapter
+        trading_broker = str(self._selections.load().get("trading_broker") or "upstox").strip().lower()
+        return self._broker_resolver(trading_broker)
+
+    def cancel_order(
+        self,
+        order_identifier: str,
+        *,
+        reason: str = "Operator cancel",
+        actor: str = "operator",
+        broker_adapter: Optional[BrokerBase] = None,
+        confirm_from_broker: bool = False,
+    ) -> Dict[str, Any]:
+        """Cancel a single OMS order (including all child slices) using the matching broker or paper adapter."""
+        rec = self._oms.get_order_by_client_id(order_identifier) or self._oms.get_order_by_broker_id(order_identifier)
+        if rec is None:
+            raise ValueError(f"OMS order '{order_identifier}' not found.")
+        adapter = self._adapter_for_mode(str(rec.get("exec_mode") or "live_auto"), broker_adapter=broker_adapter)
+        res = self._oms.cancel_order(
+            rec["client_order_id"],
+            adapter,
+            reason=reason,
+            actor=actor,
+            confirm_from_broker=confirm_from_broker,
+        )
+        self._broadcast("deployments:update")
+        return res
+
+    def cancel_all_orders(
+        self,
+        *,
+        deployment_id: Optional[str] = None,
+        tenant_id: Optional[str] = None,
+        symbol: Optional[str] = None,
+        side: Optional[str] = None,
+        reason: str = "Cancel all active orders",
+        actor: str = "operator",
+        broker_adapter: Optional[BrokerBase] = None,
+        include_paper: bool = True,
+        include_untracked_broker_orders: bool = False,
+        confirm_from_broker: bool = False,
+    ) -> Dict[str, Any]:
+        """Cancel all working OMS orders for a deployment, tenant, or globally across live & paper adapters."""
+        summaries: List[Dict[str, Any]] = []
+        total_cancelled_orders = 0
+        total_cancelled_slices = 0
+        all_failed: List[Any] = []
+
+        # Live broker adapter
+        live_adapter: Optional[BrokerBase] = broker_adapter
+        if live_adapter is None:
+            try:
+                trading_broker = str(self._selections.load().get("trading_broker") or "upstox").strip().lower()
+                live_adapter = self._broker_resolver(trading_broker)
+            except Exception as exc:
+                logger.warning("cancel_all_orders live broker lookup skipped: %s", exc)
+
+        if live_adapter is not None and getattr(live_adapter, "name", "") != "paper":
+            live_res = self._oms.cancel_all(
+                live_adapter,
+                deployment_id=deployment_id,
+                tenant_id=tenant_id,
+                symbol=symbol,
+                side=side,
+                reason=reason,
+                actor=actor,
+                include_untracked_broker_orders=include_untracked_broker_orders,
+                confirm_from_broker=confirm_from_broker,
+            )
+            summaries.append(live_res)
+            total_cancelled_orders += int(live_res.get("cancelled_orders") or 0)
+            total_cancelled_slices += int(live_res.get("cancelled_slices") or 0)
+            all_failed.extend(live_res.get("failed") or [])
+            all_failed.extend(live_res.get("untracked_failed") or [])
+
+        if include_paper:
+            paper_res = self._oms.cancel_all(
+                self._paper_adapter,
+                deployment_id=deployment_id,
+                tenant_id=tenant_id,
+                broker_id="paper",
+                symbol=symbol,
+                side=side,
+                reason=reason,
+                actor=actor,
+                include_untracked_broker_orders=False,
+                confirm_from_broker=confirm_from_broker,
+            )
+            summaries.append(paper_res)
+            total_cancelled_orders += int(paper_res.get("cancelled_orders") or 0)
+            total_cancelled_slices += int(paper_res.get("cancelled_slices") or 0)
+            all_failed.extend(paper_res.get("failed") or [])
+
+        self._broadcast("deployments:update")
+        return {
+            "ok": len(all_failed) == 0,
+            "deployment_id": deployment_id,
+            "tenant_id": tenant_id,
+            "cancelled_orders": total_cancelled_orders,
+            "cancelled_slices": total_cancelled_slices,
+            "failed": all_failed,
+            "summaries": summaries,
+            "cancelled_at_ist": _now_ist(),
+        }
+
+    def _flatten_deployment_positions_locked(
+        self,
+        rt: Dict[str, Any],
+        *,
+        reason: str = "OPERATOR_SQUARE_OFF",
+        broker_adapter: Optional[BrokerBase] = None,
+    ) -> Tuple[int, List[str]]:
+        """Close all open positions on a deployment via opposing MARKET exit orders."""
+        cfg = self._charges_cfg_for(rt["spec"])
+        flattened = 0
+        errors: List[str] = []
+        for psym in list(rt["positions"].keys()):
+            pos = rt["positions"].get(psym)
+            if not pos:
+                continue
+            signed_q = int(pos["qty"])
+            abs_q = abs(signed_q)
+            if abs_q <= 0:
+                continue
+            close_side = "COVER" if signed_q < 0 else "SELL"
+            px = float(pos.get("last_price") or pos.get("entry_price") or 0.0)
+            sq_coid = _deterministic_client_order_id(
+                rt["id"], psym, close_side, reason[:24], f"{pos.get('entry_at_ist') or _now_ist()}:{_now_ist()}"
+            )
+            try:
+                if rt["exec_mode"] == "live_auto":
+                    if pos.get("broker_stop_coid") or pos.get("broker_stop_order_id"):
+                        self._cancel_protective_stop_locked(
+                            rt, psym, pos, reason=f"FLATTEN:{reason[:20]}", broker_adapter=broker_adapter
+                        )
+                    contract = self._resolve_contract_locked(rt, psym)
+                    adapter = self._adapter_for_mode("live_auto", broker_adapter=broker_adapter)
+                    ord_type, lim_px, mp_pct = self._build_protected_order_spec_locked(
+                        rt, close_side, px, contract, is_emergency=True
+                    )
+                    req = OrderRequest(
+                        symbol=psym,
+                        side=close_side,
+                        quantity=abs_q,
+                        exchange=rt["exchange"],
+                        instrument_key=rt["instrument_keys"].get(psym, ""),
+                        order_type=ord_type,
+                        price=lim_px,
+                        product=str(rt["spec"].get("product") or "MIS"),
+                        client_order_id=sq_coid,
+                        tag=f"adk:{rt['id'][:8]}",
+                        market_protection=mp_pct,
+                        metadata={
+                            "reference_price": px,
+                            "exchange": rt["exchange"],
+                            "lot_size": contract.effective_lot_size,
+                            "market_protection": mp_pct,
+                            "emergency_flatten": reason.startswith("KILL_SWITCH"),
+                        },
+                    )
+                    order_rec, delta_qty, fill_px = self._oms.submit_order(
+                        req,
+                        adapter,
+                        deployment_id=rt["id"],
+                        exec_mode="live_auto",
+                        reason=reason,
+                        reference_price=px,
+                        contract=contract,
+                    )
+                    if str(order_rec.get("status") or "") == OrderStatus.REJECTED.value:
+                        errors.append(f"{rt['id']}:{psym}: {order_rec.get('rejection_reason') or 'rejected'}")
+                    else:
+                        flattened += 1
+                        if delta_qty > 0:
+                            self._apply_verified_fill_locked(
+                                rt,
+                                psym,
+                                close_side,
+                                delta_qty,
+                                fill_px or px,
+                                reason,
+                                cfg,
+                                broker_order_id=str(order_rec.get("broker_order_id") or ""),
+                            )
+                elif rt["exec_mode"] == "live_alert":
+                    self._create_alert_db(
+                        deployment_id=rt["id"],
+                        deployment_name=rt["name"],
+                        symbol=psym,
+                        exchange=rt["exchange"],
+                        instrument_key=rt["instrument_keys"].get(psym, ""),
+                        side=close_side,
+                        qty=abs_q,
+                        signal_price=px,
+                        reason=reason,
+                        product=str(rt["spec"].get("product") or "MIS"),
+                    )
+                    flattened += 1
+                else:
+                    self._execute_paper_fill_locked(rt, psym, close_side, abs_q, px, reason, cfg)
+                    flattened += 1
+            except Exception as exc:
+                logger.error("Flatten failed for deployment=%s symbol=%s: %s", rt["id"], psym, exc, exc_info=True)
+                errors.append(f"{rt['id']}:{psym}: {exc}")
+
+        unreal = sum(
+            (float(p["last_price"]) - float(p["entry_price"])) * int(p["qty"])
+            for p in rt["positions"].values()
+        )
+        rt["unrealized_pnl"] = round(unreal, 2)
+        return flattened, errors
+
+    def _transfer_positions_to_broker_stops_locked(
+        self,
+        rt: Dict[str, Any],
+        *,
+        broker_adapter: Optional[BrokerBase] = None,
+    ) -> Tuple[bool, List[Dict[str, Any]], List[str]]:
+        """
+        Transfer open deployment positions to resting broker-side SL-M stop orders before
+        halting tick-driven SL/TP monitoring. Refuses to succeed if any position lacks a
+        valid stop level or if the broker rejects the stop order.
+        """
+        sl_pct = float(rt["spec"].get("stop_loss_pct") or 0.0)
+        adapter = self._adapter_for_mode(rt["exec_mode"], broker_adapter=broker_adapter)
+        placed: List[Dict[str, Any]] = []
+        errors: List[str] = []
+
+        for psym, pos in list(rt["positions"].items()):
+            signed_q = int(pos["qty"])
+            abs_q = abs(signed_q)
+            if abs_q <= 0:
+                continue
+            is_short = signed_q < 0
+            entry_px = float(pos.get("entry_price") or 0.0)
+            active_stop = pos.get("active_stop")
+            if active_stop is not None and float(active_stop) > 0:
+                stop_px = float(active_stop)
+            elif sl_pct > 0 and entry_px > 0:
+                stop_px = entry_px * (1.0 + sl_pct / 100.0) if is_short else entry_px * (1.0 - sl_pct / 100.0)
+            else:
+                errors.append(f"{psym}: no stop_loss_pct or active_stop configured")
+                continue
+
+            contract = self._resolve_contract_locked(rt, psym)
+            stop_px = contract.normalize_price(stop_px)
+            if stop_px <= 0:
+                errors.append(f"{psym}: computed stop price <= 0")
+                continue
+
+            close_side = "COVER" if is_short else "SELL"
+            stop_coid = _deterministic_client_order_id(
+                rt["id"], psym, close_side, "BROKER_STOP", f"{pos.get('entry_at_ist') or _now_ist()}:{stop_px:.2f}"
+            )
+            req = OrderRequest(
+                symbol=psym,
+                side=close_side,
+                quantity=abs_q,
+                exchange=rt["exchange"],
+                instrument_key=rt["instrument_keys"].get(psym, ""),
+                order_type="SL-M",
+                product=str(rt["spec"].get("product") or "MIS"),
+                trigger_price=stop_px,
+                client_order_id=stop_coid,
+                tag=f"sl:{rt['id'][:8]}",
+                metadata={
+                    "reference_price": float(pos.get("last_price") or entry_px),
+                    "exchange": rt["exchange"],
+                    "lot_size": contract.effective_lot_size,
+                    "broker_side_stop": True,
+                },
+            )
+            try:
+                order_rec, _dq, _px = self._oms.submit_order(
+                    req,
+                    adapter,
+                    deployment_id=rt["id"],
+                    exec_mode=rt["exec_mode"],
+                    reason="PAUSE_TRANSFER_BROKER_STOP",
+                    reference_price=stop_px,
+                    contract=contract,
+                )
+                if str(order_rec.get("status") or "") == OrderStatus.REJECTED.value:
+                    errors.append(f"{psym}: {order_rec.get('rejection_reason') or 'broker stop rejected'}")
+                    continue
+                pos["broker_stop_order_id"] = str(order_rec.get("broker_order_id") or order_rec.get("client_order_id") or "")
+                pos["broker_stop_trigger_price"] = stop_px
+                placed.append(
+                    {
+                        "symbol": psym,
+                        "side": close_side,
+                        "qty": abs_q,
+                        "trigger_price": stop_px,
+                        "broker_order_id": pos["broker_stop_order_id"],
+                        "client_order_id": order_rec["client_order_id"],
+                        "status": order_rec["status"],
+                    }
+                )
+            except Exception as exc:
+                logger.error("Broker stop transfer failed for %s:%s: %s", rt["id"], psym, exc, exc_info=True)
+                errors.append(f"{psym}: {exc}")
+
+        return (len(errors) == 0 and len(placed) == len(rt["positions"])), placed, errors
+
+    def on_kill_switch_engaged(self, ctx: Dict[str, Any]) -> Dict[str, Any]:
+        """
+        Emergency handler invoked automatically by KillSwitchController.engage():
+        1. Cancels all active working orders via OMS (live + paper + untracked broker orders).
+        2. Configurably flattens all open positions (if `flatten_positions=True`).
+        3. Pauses deployments cleanly — keeping `PAUSED_PROTECTING` active for any remaining
+           open positions when `flatten_positions=False` so positions are never left unmonitored.
+        """
+        reason = str(ctx.get("reason") or "Emergency kill switch engaged")
+        actor = str(ctx.get("actor") or "operator")
+        cancel_open = bool(ctx.get("cancel_open_orders", True))
+        flatten = bool(ctx.get("flatten_positions", False))
+        tenant_id = ctx.get("tenant_id")
+        broker_adapter = ctx.get("broker_adapter")
+        already_cancelled_broker = bool(ctx.get("already_cancelled_broker", False))
+
+        orders_cancelled = 0
+        cancel_errors: List[str] = []
+        positions_flattened = 0
+        flatten_errors: List[str] = []
+        deployments_affected: List[str] = []
+        handled_broker_cancel = already_cancelled_broker
+        handled_broker_flatten = False
+
+        live_adapter: Optional[BrokerBase] = broker_adapter
+        if live_adapter is None:
+            try:
+                trading_broker = str(ctx.get("trading_broker") or self._selections.load().get("trading_broker") or "upstox").strip().lower()
+                live_adapter = self._broker_resolver(trading_broker)
+            except Exception as exc:
+                logger.warning("Kill-switch deployment handler live broker lookup skipped: %s", exc)
+
+        # 1) Cancel ALL working OMS orders (live + paper)
+        if cancel_open:
+            if not already_cancelled_broker and live_adapter is not None and getattr(live_adapter, "name", "") != "paper":
+                try:
+                    if getattr(getattr(live_adapter, "capabilities", None), "supports_trading", True):
+                        c_live = self._oms.cancel_all(
+                            live_adapter,
+                            tenant_id=tenant_id,
+                            reason=f"KILL_SWITCH: {reason}",
+                            actor=actor,
+                            include_untracked_broker_orders=True,
+                        )
+                        orders_cancelled += int(c_live.get("cancelled_slices") or 0)
+                        for item in c_live.get("failed") or []:
+                            cancel_errors.append(f"{item.get('client_order_id')}: {item.get('detail') or item.get('failed_slices')}")
+                        for item in c_live.get("untracked_failed") or []:
+                            cancel_errors.append(f"{item.get('order_id')}: {item.get('error')}")
+                        handled_broker_cancel = True
+                except Exception as exc:
+                    logger.error("Kill-switch live OMS cancel_all failed: %s", exc, exc_info=True)
+                    cancel_errors.append(f"live cancel_all: {exc}")
+
+            try:
+                c_paper = self._oms.cancel_all(
+                    self._paper_adapter,
+                    tenant_id=tenant_id,
+                    broker_id="paper",
+                    reason=f"KILL_SWITCH: {reason}",
+                    actor=actor,
+                )
+                orders_cancelled += int(c_paper.get("cancelled_slices") or 0)
+                for item in c_paper.get("failed") or []:
+                    cancel_errors.append(f"paper:{item.get('client_order_id')}: {item.get('detail') or item.get('failed_slices')}")
+            except Exception as exc:
+                logger.error("Kill-switch paper OMS cancel_all failed: %s", exc, exc_info=True)
+                cancel_errors.append(f"paper cancel_all: {exc}")
+
+        # 2) Flatten (if configured) or switch running deployments into PAUSED_PROTECTING / PAUSED
+        flattened_live_syms: Set[str] = set()
+        with self._lock:
+            for did, rt in list(self._runtime.items()):
+                if rt["status"] == "STOPPED":
+                    continue
+                deployments_affected.append(did)
+                if flatten and rt["positions"]:
+                    if rt["exec_mode"] == "live_auto":
+                        flattened_live_syms.update(rt["positions"].keys())
+                    fl_cnt, fl_errs = self._flatten_deployment_positions_locked(
+                        rt,
+                        reason=f"KILL_SWITCH_FLATTEN: {reason}",
+                        broker_adapter=live_adapter,
+                    )
+                    positions_flattened += fl_cnt
+                    flatten_errors.extend(fl_errs)
+                    if not rt["positions"]:
+                        rt["stop_event"].set()
+                        rt["status"] = "PAUSED"
+                        rt["protection_mode"] = "flattened"
+                        rt["last_note"] = f"Kill switch engaged: working orders cancelled and {fl_cnt} position(s) flattened."
+                    else:
+                        # Live market exit orders submitted awaiting broker fill confirmation -> keep protecting until flat
+                        rt["status"] = "PAUSED_PROTECTING"
+                        rt["protection_mode"] = "flattening"
+                        rt["last_note"] = f"Kill switch engaged: flatten order(s) submitted for {len(rt['positions'])} position(s)."
+                elif rt["positions"]:
+                    # Keep tick-driven SL/TP protection active; block all new entries!
+                    rt["status"] = "PAUSED_PROTECTING"
+                    rt["protection_mode"] = "tick_sl_tp"
+                    rt["last_note"] = (
+                        f"Kill switch engaged (entries halted): tick-driven SL/TP protection active for "
+                        f"{len(rt['positions'])} open position(s)."
+                    )
+                else:
+                    rt["stop_event"].set()
+                    rt["status"] = "PAUSED"
+                    rt["protection_mode"] = "flat"
+                    rt["last_note"] = f"Kill switch engaged: paused cleanly ({reason})."
+                self._persist_deployment_locked(rt)
+
+        # 3) If flatten_positions=True, also flatten any remaining open positions directly on live broker
+        if flatten and live_adapter is not None and getattr(live_adapter, "name", "") != "paper":
+            try:
+                if getattr(getattr(live_adapter, "capabilities", None), "supports_trading", True):
+                    handled_broker_flatten = True
+                    for pos in list(live_adapter.get_positions() or []):
+                        sym = str(getattr(pos, "symbol", "") or "").strip().upper()
+                        if not sym or sym in flattened_live_syms:
+                            continue
+                        signed_q = int(getattr(pos, "signed_quantity", 0) or 0)
+                        abs_q = abs(signed_q)
+                        if abs_q <= 0:
+                            continue
+                        close_side = "COVER" if signed_q < 0 else "SELL"
+                        exch = str(getattr(pos, "exchange", "NSE") or "NSE").strip().upper()
+                        prod = str(getattr(pos, "product", "MIS") or "MIS").strip().upper()
+                        ikey = str(getattr(pos, "instrument_key", "") or "")
+                        ref_px = float(getattr(pos, "last_price", 0.0) or getattr(pos, "average_price", 0.0) or 0.0)
+                        lim_px = (
+                            compute_marketable_limit_price(close_side, ref_px, protection_pct=EMERGENCY_FLATTEN_PROTECTION_PCT)
+                            if ref_px > 0
+                            else None
+                        )
+                        req = OrderRequest(
+                            symbol=sym,
+                            side=close_side,
+                            quantity=abs_q,
+                            exchange=exch,
+                            instrument_key=ikey,
+                            order_type="LIMIT" if lim_px else "MARKET",
+                            price=lim_px,
+                            product=prod,
+                            tag="KS_FLATTEN",
+                            market_protection=EMERGENCY_FLATTEN_PROTECTION_PCT,
+                            metadata={
+                                "reference_price": ref_px,
+                                "exchange": exch,
+                                "market_protection": EMERGENCY_FLATTEN_PROTECTION_PCT,
+                                "kill_switch_flatten": True,
+                            },
+                        )
+                        rec, _dq, _px = self._oms.submit_order(
+                            req,
+                            live_adapter,
+                            tenant_id=str(tenant_id or ""),
+                            exec_mode="live_auto",
+                            reason=f"KILL_SWITCH_FLATTEN: {reason}",
+                            reference_price=ref_px,
+                        )
+                        if str(rec.get("status") or "") != OrderStatus.REJECTED.value:
+                            positions_flattened += 1
+                        else:
+                            flatten_errors.append(f"broker:{sym}: {rec.get('rejection_reason') or 'rejected'}")
+            except Exception as exc:
+                logger.error("Kill-switch broker position flatten failed: %s", exc, exc_info=True)
+                flatten_errors.append(f"broker flatten: {exc}")
+
+        self._refresh_deploy_ws_scope()
+        self._broadcast("deployments:update")
+        return {
+            "ok": len(cancel_errors) == 0 and len(flatten_errors) == 0,
+            "orders_cancelled": orders_cancelled,
+            "cancel_errors": cancel_errors,
+            "positions_flattened": positions_flattened,
+            "flatten_errors": flatten_errors,
+            "deployments_affected": deployments_affected,
+            "handled_broker_cancel": handled_broker_cancel,
+            "handled_broker_flatten": handled_broker_flatten,
+        }
+
     # ── Operator Controls (Pause / Resume / Square-Off / Stop / Alerts) ──
 
-    def control(self, deployment_id: str, action: str) -> Dict[str, Any]:
+    def control(
+        self,
+        deployment_id: str,
+        action: str,
+        *,
+        pause_mode: Optional[str] = None,
+        flatten_on_pause: bool = False,
+        transfer_to_broker_stops: bool = False,
+        broker_adapter: Optional[BrokerBase] = None,
+    ) -> Dict[str, Any]:
         act = (action or "").strip().lower()
         with self._lock:
             rt = self._runtime.get(deployment_id)
@@ -2563,59 +3992,161 @@ class DeploymentManager:
                 raise ValueError(f"Deployment '{deployment_id}' not found.")
 
             if act == "pause":
-                rt["stop_event"].set()
-                rt["status"] = "PAUSED"
-                rt["last_note"] = "Paused by operator."
+                # 1) Always cancel open entry working orders (BUY / SHORT) via OMS
+                try:
+                    adapter = self._adapter_for_mode(rt["exec_mode"], broker_adapter=broker_adapter)
+                    for entry_side in ("BUY", "SHORT"):
+                        self._oms.cancel_all(
+                            adapter,
+                            deployment_id=deployment_id,
+                            side=entry_side,
+                            reason="Deployment paused by operator",
+                            actor="operator",
+                        )
+                except Exception as exc:
+                    logger.warning("Pause entry-order cancel note for %s: %s", deployment_id, exc)
+
+                eff_pause_mode = (pause_mode or "").strip().lower()
+                if flatten_on_pause or eff_pause_mode == "flatten":
+                    eff_pause_mode = "flatten"
+                elif transfer_to_broker_stops or eff_pause_mode in {"broker_stops", "transfer_stops"}:
+                    eff_pause_mode = "broker_stops"
+                else:
+                    eff_pause_mode = "protect_only"
+
+                if not rt["positions"]:
+                    rt["stop_event"].set()
+                    rt["status"] = "PAUSED"
+                    rt["protection_mode"] = "flat"
+                    rt["last_note"] = "Paused by operator (no open positions; working entry orders cancelled)."
+                elif eff_pause_mode == "flatten":
+                    fl_cnt, fl_errs = self._flatten_deployment_positions_locked(
+                        rt,
+                        reason="OPERATOR_PAUSE_FLATTEN",
+                        broker_adapter=broker_adapter,
+                    )
+                    if not rt["positions"] and not fl_errs:
+                        rt["stop_event"].set()
+                        rt["status"] = "PAUSED"
+                        rt["protection_mode"] = "flattened"
+                        rt["last_note"] = f"Paused & flattened by operator ({fl_cnt} position(s) closed)."
+                    else:
+                        # Keep protection active until pending live flatten orders confirm flat
+                        rt["status"] = "PAUSED_PROTECTING"
+                        rt["protection_mode"] = "flattening"
+                        rt["last_note"] = (
+                            f"Pause flatten submitted ({fl_cnt} order(s)); keeping protection active until flat"
+                            + (f" (errors: {'; '.join(fl_errs)})" if fl_errs else ".")
+                        )
+                elif eff_pause_mode == "broker_stops":
+                    ok_stops, placed_stops, stop_errs = self._transfer_positions_to_broker_stops_locked(
+                        rt,
+                        broker_adapter=broker_adapter,
+                    )
+                    if ok_stops:
+                        rt["stop_event"].set()
+                        rt["status"] = "PAUSED"
+                        rt["protection_mode"] = "broker_stops"
+                        rt["last_note"] = (
+                            f"Paused by operator; {len(placed_stops)} open position(s) transferred to broker-side SL-M stops."
+                        )
+                    else:
+                        # Refuse to stop tick monitoring without confirmed broker-side stops!
+                        rt["status"] = "PAUSED_PROTECTING"
+                        rt["protection_mode"] = "tick_sl_tp"
+                        rt["last_note"] = (
+                            f"Broker-side stop transfer failed ({'; '.join(stop_errs)}); keeping tick-driven SL/TP active."
+                        )
+                        self._persist_deployment_locked(rt)
+                        self._refresh_deploy_ws_scope()
+                        self._broadcast("deployments:update")
+                        raise ValueError(
+                            f"Failed to transfer all positions to broker-side stops ({'; '.join(stop_errs)}). "
+                            "Keeping deployment in PAUSED_PROTECTING so positions remain monitored."
+                        )
+                else:
+                    # DEFAULT SAFE PAUSE: DO NOT set stop_event while positions are open!
+                    # Block all new entries, keep tick-driven SL/TP/TSL/square-off active.
+                    rt["status"] = "PAUSED_PROTECTING"
+                    rt["protection_mode"] = "tick_sl_tp"
+                    rt["last_note"] = (
+                        f"Paused (Protect-Only): new entries blocked; tick-driven SL/TP/TSL monitoring "
+                        f"remains active for {len(rt['positions'])} open position(s)."
+                    )
                 self._persist_deployment_locked(rt)
             elif act == "resume":
                 if rt["status"] == "STOPPED":
                     raise ValueError("Stopped deployments cannot be resumed; deploy a fresh instance.")
-                rt["status"] = "WARMING_UP"
-                rt["last_note"] = "Resuming strategy stream..."
-                self._persist_deployment_locked(rt)
-                self._start_worker(deployment_id)
+                worker_alive = bool(rt.get("thread") is not None and rt["thread"].is_alive() and not rt["stop_event"].is_set())
+                if rt["status"] == "PAUSED_PROTECTING" and worker_alive:
+                    rt["status"] = "RUNNING"
+                    rt["protection_mode"] = "running"
+                    rt["last_note"] = "Resumed from protect-only pause; new entries re-enabled."
+                    self._persist_deployment_locked(rt)
+                else:
+                    rt["status"] = "WARMING_UP"
+                    rt["protection_mode"] = "running"
+                    rt["last_note"] = "Resuming strategy stream..."
+                    self._persist_deployment_locked(rt)
+                    self._start_worker(deployment_id)
             elif act == "square_off":
-                cfg = self._charges_cfg_for(rt["spec"])
-                for psym in list(rt["positions"].keys()):
-                    pos = rt["positions"][psym]
-                    signed_q = int(pos["qty"])
-                    abs_q = abs(signed_q)
-                    if abs_q <= 0:
-                        continue
-                    close_side = "COVER" if signed_q < 0 else "SELL"
-                    px = float(pos["last_price"] or pos["entry_price"])
-                    sq_coid = _deterministic_client_order_id(
-                        rt["id"], psym, close_side, "SQUARE_OFF", str(pos.get("entry_at_ist") or _now_ist())
-                    )
-                    if rt["exec_mode"] == "live_auto":
-                        if not self._oms.has_active_order(rt["id"], psym):
-                            self._dispatch_live_broker_order_locked(
-                                rt, psym, close_side, abs_q, px, "OPERATOR_SQUARE_OFF", cfg, client_order_id=sq_coid
-                            )
-                    elif rt["exec_mode"] == "live_alert":
-                        self._create_alert_db(
-                            deployment_id=rt["id"],
-                            deployment_name=rt["name"],
-                            symbol=psym,
-                            exchange=rt["exchange"],
-                            instrument_key=rt["instrument_keys"].get(psym, ""),
-                            side=close_side,
-                            qty=abs_q,
-                            signal_price=px,
-                            reason="OPERATOR_SQUARE_OFF",
-                            product=str(rt["spec"].get("product") or "MIS"),
-                        )
-                    else:
-                        self._execute_paper_fill_locked(rt, psym, close_side, abs_q, px, "OPERATOR_SQUARE_OFF", cfg)
-                rt["unrealized_pnl"] = 0.0
+                self._flatten_deployment_positions_locked(
+                    rt,
+                    reason="OPERATOR_SQUARE_OFF",
+                    broker_adapter=broker_adapter,
+                )
+                if rt["status"] == "PAUSED_PROTECTING" and not rt["positions"]:
+                    rt["status"] = "PAUSED"
+                    rt["protection_mode"] = "flat"
+                    rt["stop_event"].set()
                 rt["last_note"] = "Square-off processed."
                 self._persist_deployment_locked(rt)
+            elif act == "cancel_orders":
+                adapter = self._adapter_for_mode(rt["exec_mode"], broker_adapter=broker_adapter)
+                c_res = self._oms.cancel_all(
+                    adapter,
+                    deployment_id=deployment_id,
+                    reason="Operator cancelled deployment working orders",
+                    actor="operator",
+                )
+                rt["last_note"] = (
+                    f"Cancelled {c_res.get('cancelled_orders', 0)} working order(s) "
+                    f"({c_res.get('cancelled_slices', 0)} slice(s))."
+                )
+                self._persist_deployment_locked(rt)
             elif act == "stop":
+                try:
+                    adapter = self._adapter_for_mode(rt["exec_mode"], broker_adapter=broker_adapter)
+                    self._oms.cancel_all(
+                        adapter,
+                        deployment_id=deployment_id,
+                        reason="Deployment stopped by operator",
+                        actor="operator",
+                    )
+                except Exception as exc:
+                    logger.warning("Stop order cancel note for %s: %s", deployment_id, exc)
+                if flatten_on_pause or (pause_mode or "").strip().lower() == "flatten":
+                    self._flatten_deployment_positions_locked(
+                        rt,
+                        reason="OPERATOR_STOP_FLATTEN",
+                        broker_adapter=broker_adapter,
+                    )
                 rt["stop_event"].set()
                 rt["status"] = "STOPPED"
-                rt["last_note"] = "Stopped by operator."
+                rt["protection_mode"] = "stopped"
+                rt["last_note"] = "Stopped by operator (working orders cancelled)."
                 self._persist_deployment_locked(rt)
             elif act == "delete":
+                try:
+                    adapter = self._adapter_for_mode(rt["exec_mode"], broker_adapter=broker_adapter)
+                    self._oms.cancel_all(
+                        adapter,
+                        deployment_id=deployment_id,
+                        reason="Deployment deleted by operator",
+                        actor="operator",
+                    )
+                except Exception:
+                    pass
                 rt["stop_event"].set()
                 self._runtime.pop(deployment_id, None)
                 with self._connect() as conn:
@@ -2771,6 +4302,11 @@ class DeploymentManager:
             "name": rt["name"],
             "exec_mode": rt["exec_mode"],
             "status": rt["status"],
+            "protection_mode": rt.get(
+                "protection_mode",
+                "tick_sl_tp" if rt["status"] == "PAUSED_PROTECTING" else ("running" if rt["status"] == "RUNNING" else "flat"),
+            ),
+            "entries_blocked": rt["status"] in {"PAUSED_PROTECTING", "PAUSED", "STOPPED"},
             "strategy_id": rt["strategy_id"],
             "strategy_name": rt["spec"].get("strategy_name") or rt["strategy_id"],
             "strategy_mode": rt["strategy_mode"],
@@ -2786,6 +4322,17 @@ class DeploymentManager:
             "max_open_positions": int(rt["spec"].get("max_open_positions") or 5),
             "charges_profile": rt["spec"].get("charges_profile", "zerodha"),
             "segment": rt["spec"].get("segment", "equity_intraday"),
+            "indicator_backend": rt["spec"].get("indicator_backend", CANONICAL_INDICATOR_BACKEND),
+            "backtest_indicator_backend": rt["spec"].get(
+                "backtest_indicator_backend",
+                rt["spec"].get("indicator_backend", CANONICAL_INDICATOR_BACKEND),
+            ),
+            "indicator_library_versions": rt["spec"].get("indicator_library_versions")
+            or build_indicator_backend_manifest(
+                rt["spec"].get("indicator_backend", CANONICAL_INDICATOR_BACKEND)
+            )["library_versions"],
+            "ta_backends": rt["spec"].get("ta_backends") or available_backends(),
+            "warmup_bars_enforced": int(rt["spec"].get("warmup_bars_enforced") or 0),
             "stop_loss_pct": rt["spec"].get("stop_loss_pct", 0.0),
             "take_profit_pct": rt["spec"].get("take_profit_pct", 0.0),
             "trailing_sl_pct": rt["spec"].get("trailing_sl_pct", 0.0),

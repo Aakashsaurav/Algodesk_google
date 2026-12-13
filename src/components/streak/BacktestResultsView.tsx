@@ -11,6 +11,7 @@ import {
   Lock,
   Receipt,
   Rocket,
+  SlidersHorizontal,
   X,
 } from 'lucide-react';
 import { BarChart3 } from 'lucide-react';
@@ -27,6 +28,7 @@ interface BacktestResultsViewProps {
   autoOpenDeploy?: boolean;
   onBack?: () => void;
   onViewStrategy?: () => void;
+  onOptimize?: () => void;
   onCopyStrategy?: () => void;
   onDeployed?: () => void;
   onQuickOrder?: (target: QuickOrderTarget) => void;
@@ -35,141 +37,205 @@ interface BacktestResultsViewProps {
 const WEEKDAYS = ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday'];
 const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
 
-export function computeTradeAnalytics(trades: BacktestTradeRow[], includeCharges: boolean) {
-  let totalPnl = 0;
-  let wins = 0;
-  let losses = 0;
-  let maxGain = 0;
-  let maxLoss = 0;
-  let winSum = 0;
-  let lossSum = 0;
-  let curW = 0;
-  let curL = 0;
-  let maxWStreak = 0;
-  let maxLStreak = 0;
+export interface MonthlyBucketCell {
+  monthKey: string;
+  year: string;
+  label: string;
+  pnl: number;
+  retPct: number;
+  count: number;
+  hasEquity: boolean;
+}
 
-  let peak = 0;
-  let cum = 0;
-  let maxDdAbs = 0;
+export interface BacktestViewMetrics {
+  totalPnl: number;
+  wins: number;
+  losses: number;
+  breakevens: number;
+  totalTrades: number;
+  maxWStreak: number;
+  maxLStreak: number;
+  maxGain: number;
+  maxLoss: number;
+  winAvg: number;
+  lossAvg: number;
+  maxDdPct: number;
+  dailySummary: Array<{ day: string; avg: number; maxProfit: number; maxLoss: number; count: number }>;
+  availableYears: string[];
+  monthlyByYear: Record<string, MonthlyBucketCell[]>;
+  monthlyChronological: MonthlyBucketCell[];
+  cumSeries: Array<{ label: string; pnl: number; symbol?: string; tradePnl?: number }>;
+}
 
-  const dayBuckets: Record<number, number[]> = { 1: [], 2: [], 3: [], 4: [], 5: [] };
-  const monthBuckets: Record<number, { pnl: number; retSum: number; count: number }> = {};
-  for (let m = 0; m < 12; m += 1) monthBuckets[m] = { pnl: 0, retSum: 0, count: 0 };
-  const yearMonthBuckets: Record<string, Record<number, { pnl: number; retSum: number; count: number }>> = {};
+const EMPTY_DAILY_SUMMARY = WEEKDAYS.map((day) => ({
+  day,
+  avg: 0,
+  maxProfit: 0,
+  maxLoss: 0,
+  count: 0,
+}));
 
+export function selectBacktestViewMetrics(
+  result: BacktestFullResult | null | undefined,
+  selectedSymbol: string = 'COMBINED',
+  includeCharges: boolean = true
+): BacktestViewMetrics {
+  if (!result) {
+    return {
+      totalPnl: 0,
+      wins: 0,
+      losses: 0,
+      breakevens: 0,
+      totalTrades: 0,
+      maxWStreak: 0,
+      maxLStreak: 0,
+      maxGain: 0,
+      maxLoss: 0,
+      winAvg: 0,
+      lossAvg: 0,
+      maxDdPct: 0,
+      dailySummary: EMPTY_DAILY_SUMMARY,
+      availableYears: [],
+      monthlyByYear: {},
+      monthlyChronological: [],
+      cumSeries: [{ label: 'Start', pnl: 0 }],
+    };
+  }
+
+  const isCombined = !selectedSymbol || selectedSymbol === 'COMBINED';
+  const symRow = isCombined
+    ? undefined
+    : (result.per_symbol || []).find((s) => s.symbol.toUpperCase() === selectedSymbol.toUpperCase());
+
+  const backendStats = isCombined
+    ? includeCharges
+      ? result.stats_net
+      : result.stats_gross ?? result.stats_net
+    : includeCharges
+      ? symRow?.stats_net
+      : symRow?.stats_gross ?? symRow?.stats_net;
+
+  const totalPnl = isCombined
+    ? includeCharges
+      ? Number(result.net_pnl ?? backendStats?.total_pnl ?? 0)
+      : Number(result.gross_pnl ?? backendStats?.total_pnl ?? 0)
+    : includeCharges
+      ? Number(symRow?.net_pnl ?? backendStats?.total_pnl ?? 0)
+      : Number(symRow?.gross_pnl ?? backendStats?.total_pnl ?? 0);
+
+  const maxDdPct = isCombined
+    ? Number(result.max_drawdown_pct ?? 0)
+    : Number(symRow?.max_drawdown_pct ?? 0);
+
+  const dailySummary =
+    backendStats?.weekday_summary && backendStats.weekday_summary.length > 0
+      ? backendStats.weekday_summary.map((d) => ({
+          day: d.day,
+          avg: Number(d.avg ?? 0),
+          maxProfit: Number(d.max_profit ?? 0),
+          maxLoss: Number(d.max_loss ?? 0),
+          count: Number(d.count ?? 0),
+        }))
+      : EMPTY_DAILY_SUMMARY;
+
+  const rawMonthlyRows = isCombined
+    ? includeCharges
+      ? result.monthly_returns || []
+      : result.monthly_returns_gross || result.monthly_returns || []
+    : includeCharges
+      ? symRow?.monthly_returns || []
+      : symRow?.monthly_returns_gross || symRow?.monthly_returns || [];
+
+  const sortedRows = [...rawMonthlyRows].sort((a, b) =>
+    String(a.month_key || `${a.year}-${String(a.month).padStart(2, '0')}`).localeCompare(
+      String(b.month_key || `${b.year}-${String(b.month).padStart(2, '0')}`)
+    )
+  );
+
+  const yearsSet = new Set<string>();
+  const monthlyByYear: Record<string, MonthlyBucketCell[]> = {};
+  for (const r of sortedRows) {
+    const yr = String(r.year);
+    const mIdx = Math.max(0, Math.min(11, Number(r.month) - 1));
+    const monthKey = r.month_key || `${yr}-${String(mIdx + 1).padStart(2, '0')}`;
+    yearsSet.add(yr);
+    if (!monthlyByYear[yr]) {
+      monthlyByYear[yr] = MONTHS.map((label, idx) => ({
+        monthKey: `${yr}-${String(idx + 1).padStart(2, '0')}`,
+        year: yr,
+        label,
+        pnl: 0,
+        retPct: 0,
+        count: 0,
+        hasEquity: false,
+      }));
+    }
+    monthlyByYear[yr][mIdx] = {
+      monthKey,
+      year: yr,
+      label: MONTHS[mIdx],
+      pnl: Number(r.pnl ?? 0),
+      retPct: Number(r.return_pct ?? 0),
+      count: Number(r.trades ?? 0),
+      hasEquity: true,
+    };
+  }
+
+  const availableYears = Array.from(yearsSet).sort();
+  const isMultiYear = availableYears.length > 1;
+  const monthlyChronological: MonthlyBucketCell[] = sortedRows.map((r) => {
+    const yr = String(r.year);
+    const mIdx = Math.max(0, Math.min(11, Number(r.month) - 1));
+    const monthKey = r.month_key || `${yr}-${String(mIdx + 1).padStart(2, '0')}`;
+    return {
+      monthKey,
+      year: yr,
+      label: isMultiYear ? `${MONTHS[mIdx]} '${yr.slice(-2)}` : MONTHS[mIdx],
+      pnl: Number(r.pnl ?? 0),
+      retPct: Number(r.return_pct ?? 0),
+      count: Number(r.trades ?? 0),
+      hasEquity: true,
+    };
+  });
+
+  // Display-only cumulative realized P&L series for per-symbol chart plotting (not used for any KPI/returns)
+  const scopedTrades = isCombined
+    ? result.trades || []
+    : (result.trades || []).filter(
+        (t) => (t.symbol || '').toUpperCase() === selectedSymbol.toUpperCase()
+      );
   const cumSeries: Array<{ label: string; pnl: number; symbol?: string; tradePnl?: number }> = [
     { label: 'Start', pnl: 0 },
   ];
-
-  let breakevens = 0;
-
-  for (const t of trades) {
+  let runningPnl = 0;
+  for (const t of scopedTrades) {
     const val = includeCharges ? Number(t.pnl ?? 0) : Number(t.gross_pnl ?? t.pnl ?? 0);
-    const notional = Math.max(1, Number(t.entry_price || 0) * Math.max(1, Number(t.qty || 1)));
-    const retPct = (val / notional) * 100;
-
-    totalPnl += val;
-    cum += val;
-    if (cum > peak) peak = cum;
-    const dd = peak - cum;
-    if (dd > maxDdAbs) maxDdAbs = dd;
+    runningPnl += val;
     cumSeries.push({
       label: (t.exit_date || t.entry_date || '').slice(0, 10),
-      pnl: cum,
+      pnl: runningPnl,
       symbol: t.symbol,
       tradePnl: val,
     });
-
-    if (val > 0) {
-      wins += 1;
-      winSum += val;
-      if (val > maxGain) maxGain = val;
-      curW += 1;
-      curL = 0;
-      if (curW > maxWStreak) maxWStreak = curW;
-    } else if (val < 0) {
-      losses += 1;
-      lossSum += val;
-      if (val < maxLoss) maxLoss = val;
-      curL += 1;
-      curW = 0;
-      if (curL > maxLStreak) maxLStreak = curL;
-    } else {
-      breakevens += 1;
-      curW = 0;
-      curL = 0;
-    }
-
-    const dtStr = (t.exit_date || t.entry_date || '').slice(0, 10);
-    if (dtStr.length === 10) {
-      const dt = new Date(`${dtStr}T00:00:00Z`);
-      if (!Number.isNaN(dt.getTime())) {
-        const dow = dt.getUTCDay();
-        if (dayBuckets[dow]) dayBuckets[dow].push(retPct);
-        const mo = dt.getUTCMonth();
-        const yr = dtStr.slice(0, 4);
-        if (monthBuckets[mo]) {
-          monthBuckets[mo].pnl += val;
-          monthBuckets[mo].retSum += retPct;
-          monthBuckets[mo].count += 1;
-        }
-        if (!yearMonthBuckets[yr]) {
-          yearMonthBuckets[yr] = {};
-          for (let m = 0; m < 12; m += 1) yearMonthBuckets[yr][m] = { pnl: 0, retSum: 0, count: 0 };
-        }
-        if (yearMonthBuckets[yr][mo]) {
-          yearMonthBuckets[yr][mo].pnl += val;
-          yearMonthBuckets[yr][mo].retSum += retPct;
-          yearMonthBuckets[yr][mo].count += 1;
-        }
-      }
-    }
-  }
-
-  const dailySummary = WEEKDAYS.map((day, i) => {
-    const arr = dayBuckets[i + 1] || [];
-    if (!arr.length) return { day, avg: 0, maxProfit: 0, maxLoss: 0, count: 0 };
-    const avg = arr.reduce((a, b) => a + b, 0) / arr.length;
-    const maxProfit = Math.max(0, ...arr);
-    const maxLossDay = Math.min(0, ...arr);
-    return { day, avg, maxProfit, maxLoss: maxLossDay, count: arr.length };
-  });
-
-  const monthlySummary = MONTHS.map((label, m) => ({
-    label,
-    pnl: monthBuckets[m].pnl,
-    retPct: monthBuckets[m].retSum,
-    count: monthBuckets[m].count,
-  }));
-
-  const availableYears = Object.keys(yearMonthBuckets).sort();
-  const monthlyByYear: Record<string, typeof monthlySummary> = {};
-  for (const yr of availableYears) {
-    monthlyByYear[yr] = MONTHS.map((label, m) => ({
-      label,
-      pnl: yearMonthBuckets[yr][m].pnl,
-      retPct: yearMonthBuckets[yr][m].retSum,
-      count: yearMonthBuckets[yr][m].count,
-    }));
   }
 
   return {
     totalPnl,
-    wins,
-    losses,
-    breakevens,
-    totalTrades: trades.length,
-    maxWStreak,
-    maxLStreak,
-    maxGain,
-    maxLoss,
-    winAvg: wins > 0 ? winSum / wins : 0,
-    lossAvg: losses > 0 ? lossSum / losses : 0,
-    maxDdAbs,
+    wins: Number(backendStats?.winning_trades ?? (isCombined ? result.winning_trades : symRow?.wins) ?? 0),
+    losses: Number(backendStats?.losing_trades ?? (isCombined ? result.losing_trades : symRow?.losses) ?? 0),
+    breakevens: Number(backendStats?.breakeven_trades ?? (isCombined ? result.breakeven_trades : symRow?.breakeven_trades) ?? 0),
+    totalTrades: Number(backendStats?.total_trades ?? (isCombined ? result.total_trades : symRow?.trades) ?? 0),
+    maxWStreak: Number(backendStats?.max_winning_streak ?? (isCombined ? result.max_winning_streak : symRow?.max_win_streak) ?? 0),
+    maxLStreak: Number(backendStats?.max_losing_streak ?? (isCombined ? result.max_losing_streak : symRow?.max_loss_streak) ?? 0),
+    maxGain: Number(backendStats?.max_gain ?? 0),
+    maxLoss: Number(backendStats?.max_loss ?? 0),
+    winAvg: Number(backendStats?.avg_win ?? 0),
+    lossAvg: Number(backendStats?.avg_loss ?? 0),
+    maxDdPct,
     dailySummary,
-    monthlySummary,
     availableYears,
     monthlyByYear,
+    monthlyChronological,
     cumSeries,
   };
 }
@@ -180,6 +246,7 @@ export function BacktestResultsView({
   autoOpenDeploy = false,
   onBack,
   onViewStrategy,
+  onOptimize,
   onCopyStrategy,
   onDeployed,
   onQuickOrder,
@@ -247,38 +314,10 @@ export function BacktestResultsView({
     });
   }, [deployOpen, result, meta, deployUniverse, deployBasketId]);
 
-  const combinedTradeFallback = useMemo(
-    () => computeTradeAnalytics(result.trades || [], includeCharges),
-    [result.trades, includeCharges]
+  const combinedStats = useMemo(
+    () => selectBacktestViewMetrics(result, 'COMBINED', includeCharges),
+    [result, includeCharges]
   );
-
-  const combinedBackendStats = includeCharges ? result.stats_net : result.stats_gross;
-  const combinedStats = useMemo(() => {
-    if (!combinedBackendStats) return combinedTradeFallback;
-    return {
-      ...combinedTradeFallback,
-      totalPnl: includeCharges ? (result.net_pnl ?? combinedBackendStats.total_pnl) : (result.gross_pnl ?? combinedBackendStats.total_pnl),
-      wins: combinedBackendStats.winning_trades,
-      losses: combinedBackendStats.losing_trades,
-      breakevens: combinedBackendStats.breakeven_trades,
-      totalTrades: combinedBackendStats.total_trades,
-      maxWStreak: combinedBackendStats.max_winning_streak,
-      maxLStreak: combinedBackendStats.max_losing_streak,
-      maxGain: combinedBackendStats.max_gain,
-      maxLoss: combinedBackendStats.max_loss,
-      winAvg: combinedBackendStats.avg_win,
-      lossAvg: combinedBackendStats.avg_loss,
-      dailySummary: combinedBackendStats.weekday_summary
-        ? combinedBackendStats.weekday_summary.map((d) => ({
-            day: d.day,
-            avg: d.avg,
-            maxProfit: d.max_profit,
-            maxLoss: d.max_loss,
-            count: d.count,
-          }))
-        : combinedTradeFallback.dailySummary,
-    };
-  }, [combinedBackendStats, combinedTradeFallback, includeCharges, result.net_pnl, result.gross_pnl]);
 
   const activeTrades = useMemo(() => {
     const all = result.trades || [];
@@ -286,57 +325,17 @@ export function BacktestResultsView({
     return all.filter((t) => (t.symbol || '').toUpperCase() === selectedSymbol.toUpperCase());
   }, [result.trades, selectedSymbol]);
 
-  const activeSymbolRow = useMemo(
-    () => (result.per_symbol || []).find((s) => s.symbol === selectedSymbol),
-    [result.per_symbol, selectedSymbol]
+  const activeStats = useMemo(
+    () => selectBacktestViewMetrics(result, selectedSymbol, includeCharges),
+    [result, selectedSymbol, includeCharges]
   );
-
-  const activeTradeFallback = useMemo(
-    () => computeTradeAnalytics(activeTrades, includeCharges),
-    [activeTrades, includeCharges]
-  );
-
-  const activeStats = useMemo(() => {
-    if (selectedSymbol === 'COMBINED') return combinedStats;
-    const symBackend = includeCharges ? activeSymbolRow?.stats_net : activeSymbolRow?.stats_gross;
-    if (!symBackend) return activeTradeFallback;
-    return {
-      ...activeTradeFallback,
-      totalPnl: includeCharges
-        ? (activeSymbolRow?.net_pnl ?? symBackend.total_pnl)
-        : (activeSymbolRow?.gross_pnl ?? symBackend.total_pnl),
-      wins: symBackend.winning_trades,
-      losses: symBackend.losing_trades,
-      breakevens: symBackend.breakeven_trades,
-      totalTrades: symBackend.total_trades,
-      maxWStreak: symBackend.max_winning_streak,
-      maxLStreak: symBackend.max_losing_streak,
-      maxGain: symBackend.max_gain,
-      maxLoss: symBackend.max_loss,
-      winAvg: symBackend.avg_win,
-      lossAvg: symBackend.avg_loss,
-      dailySummary: symBackend.weekday_summary
-        ? symBackend.weekday_summary.map((d) => ({
-            day: d.day,
-            avg: d.avg,
-            maxProfit: d.max_profit,
-            maxLoss: d.max_loss,
-            count: d.count,
-          }))
-        : activeTradeFallback.dailySummary,
-    };
-  }, [selectedSymbol, combinedStats, activeSymbolRow, activeTradeFallback, includeCharges]);
 
   const chartSymbol = useMemo(() => {
     if (selectedSymbol !== 'COMBINED') return selectedSymbol;
     return result.per_symbol?.[0]?.symbol || result.symbols?.[0] || '';
   }, [selectedSymbol, result.per_symbol, result.symbols]);
 
-  const maxDdPctDisplay = useMemo(() => {
-    if (selectedSymbol === 'COMBINED') return result.max_drawdown_pct ?? 0;
-    if (activeSymbolRow?.max_drawdown_pct !== undefined) return activeSymbolRow.max_drawdown_pct;
-    return result.initial_capital > 0 ? (activeStats.maxDdAbs / result.initial_capital) * 100 : 0;
-  }, [selectedSymbol, result.max_drawdown_pct, result.initial_capital, activeSymbolRow, activeStats.maxDdAbs]);
+  const maxDdPctDisplay = activeStats.maxDdPct;
 
   const yearLabel = (result.to_date || result.from_date || '').slice(0, 4) || '—';
 
@@ -437,6 +436,12 @@ export function BacktestResultsView({
           initial_capital: deployCapital,
           capital_per_trade: allocMode === 'fixed_capital' ? deployCapPerTrade : result.deploy_spec?.capital_per_trade,
           max_open_positions: deployMaxPositions,
+          indicator_backend: result.deploy_spec?.indicator_backend || result.indicator_backend || 'builtin',
+          backtest_indicator_backend:
+            result.deploy_spec?.backtest_indicator_backend ||
+            result.deploy_spec?.indicator_backend ||
+            result.indicator_backend ||
+            'builtin',
         }),
       });
       const body = await res.json().catch(() => ({}));
@@ -483,71 +488,45 @@ export function BacktestResultsView({
     }
   };
 
-  // Prefer backend compounded equity-curve monthly returns when available (N-17)
-  const backendMonthlySource = useMemo(() => {
-    if (!includeCharges) return null;
-    const rows = selectedSymbol === 'COMBINED' ? result.monthly_returns : activeSymbolRow?.monthly_returns;
-    if (!rows || rows.length === 0) return null;
-    const yearsSet = new Set<string>();
-    const byYear: Record<string, Array<{ label: string; pnl: number; retPct: number; count: number; hasEquity: boolean }>> = {};
-    const allFactors = Array.from({ length: 12 }, () => ({ factor: 1, pnl: 0, count: 0, hasEquity: false }));
-
-    for (const r of rows) {
-      const yr = String(r.year);
-      const mIdx = Math.max(0, Math.min(11, r.month - 1));
-      yearsSet.add(yr);
-      if (!byYear[yr]) {
-        byYear[yr] = MONTHS.map((label) => ({ label, pnl: 0, retPct: 0, count: 0, hasEquity: false }));
-      }
-      byYear[yr][mIdx] = {
-        label: MONTHS[mIdx],
-        pnl: r.pnl,
-        retPct: r.return_pct,
-        count: r.trades,
-        hasEquity: true,
-      };
-      allFactors[mIdx].factor *= 1 + r.return_pct / 100;
-      allFactors[mIdx].pnl += r.pnl;
-      allFactors[mIdx].count += r.trades;
-      allFactors[mIdx].hasEquity = true;
-    }
-
-    const summary = MONTHS.map((label, mIdx) => ({
-      label,
-      pnl: allFactors[mIdx].pnl,
-      retPct: allFactors[mIdx].hasEquity ? (allFactors[mIdx].factor - 1) * 100 : 0,
-      count: allFactors[mIdx].count,
-      hasEquity: allFactors[mIdx].hasEquity,
-    }));
-
-    return {
-      availableYears: Array.from(yearsSet).sort(),
-      byYear,
-      summary,
-    };
-  }, [includeCharges, selectedSymbol, result.monthly_returns, activeSymbolRow?.monthly_returns]);
-
-  const monthlyAvailableYears = backendMonthlySource ? backendMonthlySource.availableYears : activeStats.availableYears;
+  const monthlyAvailableYears = activeStats.availableYears;
 
   const displayedMonthly = useMemo(() => {
-    if (backendMonthlySource) {
-      if (selectedYear !== 'ALL' && backendMonthlySource.byYear[selectedYear]) {
-        return backendMonthlySource.byYear[selectedYear];
-      }
-      return backendMonthlySource.summary;
-    }
     if (selectedYear !== 'ALL' && activeStats.monthlyByYear[selectedYear]) {
-      return activeStats.monthlyByYear[selectedYear].map((m) => ({ ...m, hasEquity: m.count > 0 }));
+      return activeStats.monthlyByYear[selectedYear];
     }
-    return activeStats.monthlySummary.map((m) => ({ ...m, hasEquity: m.count > 0 }));
-  }, [backendMonthlySource, selectedYear, activeStats.monthlyByYear, activeStats.monthlySummary]);
+    if (monthlyAvailableYears.length === 1 && activeStats.monthlyByYear[monthlyAvailableYears[0]]) {
+      return activeStats.monthlyByYear[monthlyAvailableYears[0]];
+    }
+    return activeStats.monthlyChronological;
+  }, [selectedYear, monthlyAvailableYears, activeStats.monthlyByYear, activeStats.monthlyChronological]);
 
   const displayedTrades = showAllTrades ? activeTrades : activeTrades.slice(0, 15);
   const cb = result.charges_breakdown;
   const costProfileLabel = (result.cost_model?.profile || result.charges_profile || 'zerodha').toUpperCase();
   const costSegmentLabel = result.cost_model?.segment_label || result.cost_model?.segment || result.segment;
   const costHoldingLabel = result.cost_model?.holding_type || result.holding_type || '';
-  const adjLabel = result.adjustment_mode ? ` · Prices: ${result.adjustment_mode.replace('_', ' ')}` : '';
+  const dataAdj = result.data_adjustment;
+  const effAdjMode = dataAdj?.mode || result.adjustment_mode || 'split_adjusted';
+  const adjStatus = dataAdj?.status || (effAdjMode === 'raw' ? 'RAW_UNADJUSTED' : 'ADJUSTED_VERIFIED');
+  const adjStatusLabel =
+    dataAdj?.status_label ||
+    (adjStatus === 'ADJUSTED_VERIFIED'
+      ? 'Split-Adjusted (Verified)'
+      : adjStatus === 'RAW_DISCONTINUITY_DETECTED'
+        ? 'Raw (Unadjusted — Split/Bonus Jump Detected)'
+        : adjStatus === 'RAW_UNADJUSTED'
+          ? 'Raw (Unadjusted)'
+          : 'Adjustment Unverified');
+  const isAdjVerified = adjStatus === 'ADJUSTED_VERIFIED' || adjStatus === 'ADJUSTED_NO_ACTIONS_IN_RANGE';
+  const adjToneClass = isAdjVerified
+    ? 'border-emerald-700/60 bg-emerald-950/30 text-emerald-300'
+    : adjStatus === 'ADJUSTED_UNVERIFIED_DISCONTINUITY'
+      ? 'border-red-700/70 bg-red-950/35 text-red-300'
+      : 'border-amber-700/60 bg-amber-950/30 text-amber-300';
+  const adjAsOfDate = dataAdj?.as_of_date || result.as_of_date || result.to_date;
+  const caAsOfDate = dataAdj?.corporate_actions_as_of;
+  const actionsApplied = dataAdj?.actions_applied_count ?? 0;
+  const datasetHashShort = (dataAdj?.dataset_hash || result.dataset_hash || '').slice(0, 10);
 
   return (
     <div className="space-y-4">
@@ -574,8 +553,60 @@ export function BacktestResultsView({
               </span>
             </div>
             <p className="mt-0.5 font-mono text-xs text-slate-400">
-              {result.from_date} to {result.to_date} · Capital ₹{result.initial_capital.toLocaleString('en-IN')} · Cost Model: {costProfileLabel} / {costSegmentLabel}{costHoldingLabel ? ` (${costHoldingLabel})` : ''}{adjLabel}
+              {result.from_date} to {result.to_date} · Capital ₹{result.initial_capital.toLocaleString('en-IN')} · Cost Model: {costProfileLabel} / {costSegmentLabel}{costHoldingLabel ? ` (${costHoldingLabel})` : ''}
             </p>
+            <div className="mt-1.5 flex flex-wrap items-center gap-2 font-mono text-[11px]">
+              <span className={`inline-flex items-center rounded border px-2 py-0.5 font-semibold ${adjToneClass}`}>
+                Data: {adjStatusLabel}
+              </span>
+              <span className="inline-flex items-center rounded border border-sky-700/50 bg-sky-950/30 px-2 py-0.5 font-semibold text-sky-300">
+                Exec: {(result.execution_profile || result.execution_assumptions?.execution_profile || 'realistic_nse').toUpperCase()}
+                {result.liquidity_tier ? ` · ${result.liquidity_tier}` : ''}
+              </span>
+              <span className="text-slate-400">
+                As of <strong className="text-slate-200">{adjAsOfDate}</strong>
+                {caAsOfDate ? ` · CA sync ${caAsOfDate}` : ''}
+                {actionsApplied > 0 ? ` · ${actionsApplied} CA applied` : ''}
+                {datasetHashShort ? ` · Hash ${datasetHashShort}` : ''}
+              </span>
+            </div>
+            {(() => {
+              const grossVal = Number(result.pnl_breakdown?.gross_pnl ?? result.gross_pnl ?? 0);
+              const slipCost = Number(result.pnl_breakdown?.slippage_cost ?? result.slippage_cost ?? cb?.slippage_cost ?? 0);
+              const statBrokerage = Number(
+                result.pnl_breakdown?.statutory_and_brokerage_charges ??
+                  result.statutory_and_brokerage_charges ??
+                  Math.max(0, Number(result.total_charges || 0) - slipCost),
+              );
+              const netBeforeSlip = Number(result.pnl_breakdown?.net_pnl_before_slippage ?? result.net_pnl_before_slippage ?? (grossVal - statBrokerage));
+              const netAfterSlip = Number(result.pnl_breakdown?.net_pnl_after_slippage ?? result.net_pnl ?? (netBeforeSlip - slipCost));
+              return (
+                <div className="mt-2 flex flex-wrap items-center gap-x-4 gap-y-1 rounded-lg border border-slate-800/90 bg-[#0b1120] px-3 py-1.5 font-mono text-[11px] tabular-nums">
+                  <span className="text-slate-400">
+                    Gross P&amp;L:{' '}
+                    <strong className={grossVal >= 0 ? 'text-emerald-300' : 'text-red-300'}>
+                      {grossVal >= 0 ? '+' : ''}₹{grossVal.toLocaleString('en-IN', { maximumFractionDigits: 2 })}
+                    </strong>
+                  </span>
+                  <span className="text-slate-500">→</span>
+                  <span className="text-slate-400">
+                    Net (pre-slippage):{' '}
+                    <strong className={netBeforeSlip >= 0 ? 'text-emerald-300' : 'text-red-300'}>
+                      {netBeforeSlip >= 0 ? '+' : ''}₹{netBeforeSlip.toLocaleString('en-IN', { maximumFractionDigits: 2 })}
+                    </strong>
+                    <span className="text-slate-500"> (−₹{statBrokerage.toLocaleString('en-IN', { maximumFractionDigits: 2 })} taxes/brok)</span>
+                  </span>
+                  <span className="text-slate-500">→</span>
+                  <span className="text-slate-400">
+                    Net (after slippage):{' '}
+                    <strong className={netAfterSlip >= 0 ? 'text-emerald-400' : 'text-red-400'}>
+                      {netAfterSlip >= 0 ? '+' : ''}₹{netAfterSlip.toLocaleString('en-IN', { maximumFractionDigits: 2 })}
+                    </strong>
+                    <span className="text-amber-300/80"> (−₹{slipCost.toLocaleString('en-IN', { maximumFractionDigits: 2 })} slip)</span>
+                  </span>
+                </div>
+              );
+            })()}
           </div>
         </div>
 
@@ -588,6 +619,16 @@ export function BacktestResultsView({
             >
               <Eye className="h-3.5 w-3.5" />
               <span>View Strategy</span>
+            </button>
+          )}
+          {onOptimize && (
+            <button
+              type="button"
+              onClick={onOptimize}
+              className="inline-flex min-h-[36px] items-center gap-1.5 rounded-lg border border-sky-700/70 bg-sky-950/30 px-3.5 text-xs font-semibold text-sky-300 hover:border-sky-400"
+            >
+              <SlidersHorizontal className="h-3.5 w-3.5" />
+              <span>Optimize</span>
             </button>
           )}
           {onCopyStrategy && (
@@ -728,6 +769,13 @@ export function BacktestResultsView({
                     {result.from_date} → {result.to_date}
                   </span>
                 )}
+                <span
+                  className="inline-flex items-center gap-1 rounded-md border border-slate-800 bg-[#0b1120] px-2 py-0.5 font-mono text-[11px] text-slate-400"
+                  title={`Canonical indicator backend: ${result.indicator_backend || 'builtin'}${result.warmup_bars_enforced ? ` · Min warm-up: ${result.warmup_bars_enforced} bars` : ''}`}
+                >
+                  Engine: {result.indicator_backend || 'builtin'}
+                  {result.warmup_bars_enforced ? ` · Warm-up ${result.warmup_bars_enforced}b` : ''}
+                </span>
               </div>
 
               <div className="flex items-center gap-3">
@@ -863,13 +911,18 @@ export function BacktestResultsView({
             {/* Sharpe (Daily √252) & Execution Realism Footnote */}
             <div className="flex flex-wrap items-center justify-between gap-2 border-t border-slate-800/80 bg-[#0b1120]/70 px-5 py-2 font-mono text-[11px] text-slate-400">
               <div className="flex flex-wrap items-center gap-3">
-                <span>
-                  Sharpe (Daily √252):{' '}
+                <span title={result.sharpe_warning || `Excess Sharpe using Rf=${result.risk_free_rate_pct ?? 6.5}%`}>
+                  Sharpe (Daily √252, Rf {result.risk_free_rate_pct ?? 6.5}%):{' '}
                   <strong className="text-slate-200">
-                    {Number(result.daily_sharpe_ratio ?? result.sharpe_daily ?? result.sharpe_ratio ?? 0).toFixed(2)}
+                    {(() => {
+                      const sh = result.daily_sharpe_ratio ?? result.sharpe_daily ?? result.sharpe_ratio;
+                      return typeof sh === 'number' && !result.sharpe_suppressed
+                        ? sh.toFixed(2)
+                        : 'N/A (<30d)';
+                    })()}
                   </strong>
                 </span>
-                {typeof (result.bar_sharpe_ratio ?? result.sharpe_bar) === 'number' && (
+                {typeof (result.bar_sharpe_ratio ?? result.sharpe_bar) === 'number' && !result.sharpe_suppressed && (
                   <span>
                     Bar Sharpe:{' '}
                     <strong className="text-slate-300">
@@ -888,9 +941,25 @@ export function BacktestResultsView({
                     <strong className="text-red-400">{result.short_trades ?? 0}</strong>
                   </span>
                 )}
+                {result.risk_gate?.enabled && (
+                  <span
+                    className={
+                      result.risk_gate.kill_switch_triggered
+                        ? 'text-red-300'
+                        : (result.risk_gate.total_rejected ?? 0) > 0
+                          ? 'text-amber-300'
+                          : 'text-emerald-400'
+                    }
+                  >
+                    Risk Gate:{' '}
+                    {result.risk_gate.kill_switch_triggered
+                      ? 'Daily-Loss Kill Switch Engaged'
+                      : `${result.risk_gate.total_rejected ?? 0} blocked`}
+                  </span>
+                )}
               </div>
               <span className="text-[10px] text-slate-500">
-                Next-bar open fills · Entry-bar protective stops · Stop before target
+                Next-bar open fills · Tick-aligned stops/targets · Stop before target
                 {(result.trail_trigger_pct ?? 0) > 0
                   ? ` · BE +${result.trail_trigger_pct}% / Step ${result.trail_step_pct ?? 0.1}%`
                   : ''}
@@ -941,7 +1010,7 @@ export function BacktestResultsView({
                 <div>
                   <h4 className="text-xs font-semibold text-slate-300">Monthly Equity Performance</h4>
                   <span className="font-mono text-[10px] text-slate-500">
-                    {backendMonthlySource ? 'Compounded equity-curve returns' : 'Trade-level gross returns'}
+                    Server equity-curve returns ({includeCharges ? 'Net' : 'Gross'})
                   </span>
                 </div>
                 {monthlyAvailableYears.length > 1 ? (
@@ -980,7 +1049,7 @@ export function BacktestResultsView({
               </div>
               <div className="grid grid-cols-6 gap-2.5">
                 {displayedMonthly.map((m) => {
-                  const hasData = m.hasEquity || m.count > 0;
+                  const hasData = m.hasEquity;
                   const pos = m.retPct >= 0;
                   const bg = !hasData
                     ? 'border-slate-800 bg-[#0b1120] text-slate-600'
@@ -988,10 +1057,10 @@ export function BacktestResultsView({
                       ? 'border-emerald-700/70 bg-emerald-600/25 text-emerald-300'
                       : 'border-red-800/70 bg-red-600/25 text-red-300';
                   return (
-                    <div key={m.label} className="flex flex-col items-center gap-1">
+                    <div key={m.monthKey} className="flex flex-col items-center gap-1">
                       <div
                         className={`flex h-12 w-full items-center justify-center rounded-lg border font-mono text-[11px] font-bold tabular-nums ${bg}`}
-                        title={`${m.label} (${selectedYear === 'ALL' ? monthlyAvailableYears.join(', ') || yearLabel : selectedYear}): ${m.count} trades, ₹${m.pnl.toFixed(2)}`}
+                        title={`${m.monthKey}: ${m.count} trades, ₹${m.pnl.toFixed(2)}`}
                       >
                         {hasData ? `${pos ? '+' : ''}${m.retPct.toFixed(1)}%` : '—'}
                       </div>
@@ -1405,7 +1474,9 @@ export function BacktestResultsView({
               <div className="rounded-lg border border-slate-800 bg-[#0b1120] px-3 py-2 font-mono text-[11px] text-slate-400">
                 <div>
                   {result.timeframe} · Side {result.deploy_spec?.side || result.side || 'BUY'} · SL{' '}
-                  {result.deploy_spec?.stop_loss_pct ?? 0}% · TP {result.deploy_spec?.take_profit_pct ?? 0}%
+                  {result.deploy_spec?.stop_loss_pct ?? 0}% · TP {result.deploy_spec?.take_profit_pct ?? 0}% · Engine{' '}
+                  {result.deploy_spec?.indicator_backend || result.indicator_backend || 'builtin'}
+                  {result.warmup_bars_enforced ? ` (Warm-up ${result.warmup_bars_enforced} bars)` : ''}
                 </div>
                 {((result.deploy_spec?.trail_trigger_pct ?? 0) > 0 || result.deploy_spec?.intraday_square_off_time) && (
                   <div className="mt-0.5 text-amber-300/90">

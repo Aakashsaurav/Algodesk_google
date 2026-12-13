@@ -17,6 +17,7 @@ import {
 import type { QuickOrderTarget } from './QuickOrderModal';
 import { ScannerResultsTable } from './ScannerResultsTable';
 import type {
+  DataAdjustmentSummary,
   ScannerColumnSpec,
   ScannerDraftPreset,
   ScannerResultRow,
@@ -141,6 +142,7 @@ export function DiscoverScannersView({
   const [scannedAt, setScannedAt] = useState('');
   const [evaluatedBarTs, setEvaluatedBarTs] = useState('');
   const [totalScanned, setTotalScanned] = useState<number | undefined>(undefined);
+  const [dataAdjustment, setDataAdjustment] = useState<DataAdjustmentSummary | null>(null);
   const scanSeqRef = useRef(0);
 
   // Live WS state
@@ -290,7 +292,7 @@ export function DiscoverScannersView({
           basket_id: target.basket_id,
           exchange: 'NSE',
           timeframe: effTf,
-          backend: 'auto',
+          backend: 'builtin',
           as_of_date: scanDateMode === 'as_of' && asOfDate ? asOfDate : undefined,
           as_of_time: scanDateMode === 'as_of' && asOfTime ? asOfTime : undefined,
         };
@@ -318,6 +320,7 @@ export function DiscoverScannersView({
         setEvaluatedBarTs(String(body.evaluated_bar_ts_ist || ''));
         setScannedAt(body.generated_at_ist || body.as_of_datetime || body.as_of_date || new Date().toISOString());
         setTotalScanned(body.total_scanned ?? body.symbols_scanned ?? body.scanned_count);
+        setDataAdjustment(body.data_adjustment || null);
       } catch (err) {
         if (reqSeq !== scanSeqRef.current) return;
         setError(err instanceof Error ? err.message : 'Scan failed.');
@@ -381,7 +384,7 @@ export function DiscoverScannersView({
           exchange: 'NSE',
           timeframe: effTf,
           closed_bars_only: true,
-          backend: 'auto',
+          backend: 'builtin',
         }),
       });
       const body = await res.json().catch(() => ({}));
@@ -907,6 +910,7 @@ export function DiscoverScannersView({
             timeframeLabel={selected?.pySpec?.supports_multi_timeframe ? 'Multi-TF' : formatTfLabel(tfOverride)}
             asOfDate={scanDateMode === 'as_of' ? asOfDate : undefined}
             asOfTime={scanDateMode === 'as_of' && asOfTime ? asOfTime : undefined}
+            dataAdjustment={dataAdjustment}
             isLive={Boolean(liveSessionId)}
             liveTickCount={liveTickCount}
             liveStatusText={liveStatusText}

@@ -607,8 +607,11 @@ class CompiledVisualScreen(BaseScreen):
     def evaluate(self, candles: List[Dict[str, Any]], params: Dict[str, Any], tk: IndicatorToolkit) -> ScreenMatch:
         chart_type = str(self.rule_def.get("chart_type") or "candlestick").strip().lower()
         eval_candles = to_heikin_ashi_candles(candles) if chart_type == "heikin_ashi" else candles
-        eval_tk = IndicatorToolkit(eval_candles, backend=getattr(tk, "backend", "auto")) if chart_type == "heikin_ashi" else tk
+        eval_backend = getattr(tk, "resolved_backend", getattr(tk, "backend", "builtin"))
+        eval_tk = IndicatorToolkit(eval_candles, backend=eval_backend) if chart_type == "heikin_ashi" else tk
         prep = _PreparedConditionGroup(self._group, eval_candles, eval_tk)
+        if eval_tk is not tk and getattr(eval_tk, "max_recursive_period", 0) > getattr(tk, "max_recursive_period", 0):
+            tk.max_recursive_period = eval_tk.max_recursive_period
         idx = len(eval_candles) - 1
         matched = prep.eval_at(idx)
         metrics: Dict[str, Any] = {}
@@ -651,9 +654,12 @@ class CompiledVisualStrategy(BacktestStrategy):
     def prepare(self, candles: List[Dict[str, Any]], params: Dict[str, Any], toolkit: IndicatorToolkit) -> None:
         chart_type = str(self.rule_def.get("chart_type") or "candlestick").strip().lower()
         eval_candles = to_heikin_ashi_candles(candles) if chart_type == "heikin_ashi" else candles
-        eval_tk = IndicatorToolkit(eval_candles, backend=getattr(toolkit, "backend", "auto")) if chart_type == "heikin_ashi" else toolkit
+        eval_backend = getattr(toolkit, "resolved_backend", getattr(toolkit, "backend", "builtin"))
+        eval_tk = IndicatorToolkit(eval_candles, backend=eval_backend) if chart_type == "heikin_ashi" else toolkit
         self._entry_prep = _PreparedConditionGroup(self._entry_group, eval_candles, eval_tk)
         self._exit_prep = _PreparedConditionGroup(self._exit_group, eval_candles, eval_tk)
+        if eval_tk is not toolkit and getattr(eval_tk, "max_recursive_period", 0) > getattr(toolkit, "max_recursive_period", 0):
+            toolkit.max_recursive_period = eval_tk.max_recursive_period
 
     def signal_at(self, index: int, bar: Dict[str, Any]) -> Tuple[bool, bool]:
         enter_sig = self._entry_prep.eval_at(index) if self._entry_prep else False

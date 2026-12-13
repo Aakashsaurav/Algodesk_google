@@ -21,13 +21,97 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass
 from datetime import datetime
+from decimal import Decimal, ROUND_CEILING, ROUND_FLOOR, ROUND_HALF_UP
 from typing import Any, Optional, Tuple
 
-from config import IST_TZ
+from config import IST_TZ, config
 from core.historical import normalize_timeframe
 
 NON_INTRADAY_TIMEFRAMES = frozenset({"1day", "1week", "1month"})
 _EPS = 1e-9
+
+
+def round_to_tick(
+    price: float,
+    tick_size: Optional[float] = None,
+    mode: str = "nearest",
+) -> float:
+    """
+    Round a price to an exact multiple of `tick_size` (default ₹0.05 NSE equity tick).
+    Uses Decimal arithmetic to eliminate floating-point drift (e.g. 1213.6499999999999).
+    - `mode="floor"`: largest valid tick <= price
+    - `mode="ceil"`: smallest valid tick >= price
+    - `mode="nearest"`: nearest valid tick (half-up)
+    """
+    px = float(price)
+    if not math.isfinite(px) or px <= 0.0:
+        return round(px, 2) if math.isfinite(px) else 0.0
+    tick = float(tick_size if tick_size is not None else config.DEFAULT_TICK_SIZE)
+    if tick <= 0.0 or not math.isfinite(tick):
+        return round(px, 2)
+    t = Decimal(str(tick))
+    p = Decimal(str(round(px, 8)))
+    ticks = p / t
+    nearest_int = ticks.to_integral_value(rounding=ROUND_HALF_UP)
+    if abs(ticks - nearest_int) <= Decimal("1e-6"):
+        snapped = nearest_int * t
+    elif mode == "floor":
+        snapped = ticks.to_integral_value(rounding=ROUND_FLOOR) * t
+    elif mode == "ceil":
+        snapped = ticks.to_integral_value(rounding=ROUND_CEILING) * t
+    else:
+        snapped = nearest_int * t
+    if snapped <= Decimal("0"):
+        snapped = t
+    return float(snapped)
+
+
+def _coerce_is_short(is_short: Any) -> bool:
+    if isinstance(is_short, bool):
+        return is_short
+    if isinstance(is_short, str):
+        return is_short.strip().upper() in {"SHORT", "SELL", "S", "TRUE", "1"}
+    return bool(is_short)
+
+
+def round_stop_price(
+    price: float,
+    is_short: Any,
+    tick_size: Optional[float] = None,
+) -> float:
+    """
+    Round a stop-loss level against the trader to the next valid exchange tick:
+    - LONG exit (SELL): floor to lower tick (worse exit / larger realized loss).
+    - SHORT exit (BUY): ceil to higher tick (worse exit / larger realized loss).
+    """
+    return round_to_tick(price, tick_size=tick_size, mode="ceil" if _coerce_is_short(is_short) else "floor")
+
+
+def round_target_price(
+    price: float,
+    is_short: Any,
+    tick_size: Optional[float] = None,
+) -> float:
+    """
+    Round a take-profit target to the less favourable valid exchange tick:
+    - LONG exit (SELL): floor to lower tick (less profit).
+    - SHORT exit (BUY): ceil to higher tick (less profit).
+    """
+    return round_to_tick(price, tick_size=tick_size, mode="ceil" if _coerce_is_short(is_short) else "floor")
+
+
+def round_fill_price(
+    price: float,
+    side: str,
+    tick_size: Optional[float] = None,
+) -> float:
+    """
+    Round an execution fill price conservatively against the trader to a valid exchange tick:
+    - BUY fill: ceil to higher tick (higher cost).
+    - SELL fill: floor to lower tick (lower proceeds).
+    """
+    s = str(side or "BUY").strip().upper()
+    return round_to_tick(price, tick_size=tick_size, mode="ceil" if s == "BUY" else "floor")
 
 
 def is_intraday_timeframe(timeframe: Optional[str]) -> bool:
@@ -140,12 +224,18 @@ class StepTrailState:
     fav_move_pct: float
 
 
-def initial_stop_price(entry_price: float, is_short: bool, sl_pct: float) -> Optional[float]:
+def initial_stop_price(
+    entry_price: float,
+    is_short: bool,
+    sl_pct: float,
+    tick_size: Optional[float] = None,
+) -> Optional[float]:
     if entry_price <= 0 or sl_pct <= 0:
         return None
-    if is_short:
-        return entry_price * (1.0 + sl_pct / 100.0)
-    return entry_price * (1.0 - sl_pct / 100.0)
+    raw = entry_price * (1.0 + sl_pct / 100.0) if is_short else entry_price * (1.0 - sl_pct / 100.0)
+    if tick_size is not None and tick_size > 0:
+        return round_stop_price(raw, is_short=is_short, tick_size=tick_size)
+    return raw
 
 
 def compute_step_trailing_stop(
@@ -158,6 +248,7 @@ def compute_step_trailing_stop(
     trail_step_pct: float,
     prev_active_stop: Optional[float] = None,
     prev_trail_steps: int = -1,
+    tick_size: Optional[float] = None,
 ) -> StepTrailState:
     """
     Compute the monotonic active stop-loss price using breakeven + discrete step trailing.
@@ -179,7 +270,9 @@ def compute_step_trailing_stop(
             fav_move_pct=0.0,
         )
 
-    base_stop = initial_stop_price(entry_price, is_short, max(0.0, float(sl_pct or 0.0)))
+    base_stop = initial_stop_price(
+        entry_price, is_short, max(0.0, float(sl_pct or 0.0)), tick_size=tick_size
+    )
     active_stop = prev_active_stop if prev_active_stop is not None else base_stop
     if active_stop is not None and base_stop is not None:
         active_stop = min(active_stop, base_stop) if is_short else max(active_stop, base_stop)
@@ -206,6 +299,8 @@ def compute_step_trailing_stop(
             if is_short
             else entry_price * (1.0 + locked_pct / 100.0)
         )
+        if tick_size is not None and tick_size > 0:
+            candidate_stop = round_stop_price(candidate_stop, is_short=is_short, tick_size=tick_size)
         if active_stop is None:
             active_stop = candidate_stop
             trail_steps = max(trail_steps, steps)
@@ -252,4 +347,8 @@ __all__ = [
     "is_intraday_timeframe",
     "parse_hhmm",
     "resolve_effective_entry_side",
+    "round_fill_price",
+    "round_stop_price",
+    "round_target_price",
+    "round_to_tick",
 ]

@@ -416,7 +416,26 @@ class TestRangeBreakoutStrategyAndPaper(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmpdir:
             tmp = Path(tmpdir)
             db_path = tmp / "deployments.db"
-            mgr = DeploymentManager(db_path=db_path, require_live_env_lock=True)
+            from execution.oms import PaperExecutionAdapter
+            from risk.limits import RiskLimitManager
+
+            risk_mgr = RiskLimitManager(limits_file=tmp / "risk.json")
+            risk_mgr.save_limits(
+                {
+                    "total_capital_inr": 500000.0,
+                    "max_capital_per_trade_pct": 25.0,
+                    "max_daily_loss_inr": 25000.0,
+                    "max_open_positions": 5,
+                    "max_gross_exposure_inr": 400000.0,
+                    "auto_engage_kill_switch": False,
+                }
+            )
+            mgr = DeploymentManager(
+                db_path=db_path,
+                risk_mgr=risk_mgr,
+                require_live_env_lock=True,
+            )
+            mgr._paper_adapter = PaperExecutionAdapter(profile="instant")
 
             dep = mgr.deploy(
                 name="Range Breakout Paper Test",

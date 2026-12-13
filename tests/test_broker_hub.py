@@ -1409,8 +1409,13 @@ class TestBrokerHubArchitecture(unittest.TestCase):
                 i = 0
                 while cur <= c_end:
                     if cur.weekday() < 5:
-                        # Down-then-up trend so EMA crossover & RSI & Supertrend fire cleanly
-                        px = 1000.0 - i * 4.0 if i < 35 else (860.0 + (i - 35) * 8.5)
+                        # Warm-up then down-then-up trend (past 5x EMA(50)=250 warm-up) so EMA, RSI & Supertrend fire cleanly
+                        if i < 220:
+                            px = 1200.0
+                        elif i < 260:
+                            px = 1200.0 - (i - 220) * 4.5
+                        else:
+                            px = 1020.0 + (i - 260) * 6.0
                         rows.append(
                             {
                                 "ts_ist": f"{cur.isoformat()}T15:30:00+05:30",
@@ -1428,7 +1433,7 @@ class TestBrokerHubArchitecture(unittest.TestCase):
                 return rows
 
             today_d = datetime.now(tz=IST_TZ).date()
-            from_d = (today_d - timedelta(days=150)).isoformat()
+            from_d = (today_d - timedelta(days=500)).isoformat()
             to_d = today_d.isoformat()
 
             for strat in ("ema_crossover", "rsi_mean_reversion", "supertrend_atr", "vcp_breakout"):

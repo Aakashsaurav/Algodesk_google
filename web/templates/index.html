@@ -2990,7 +2990,7 @@
             preset: p5.scPreset.value,
             params: readParamValuesP5(p5.scParamsBox),
             provider: p5.scProv.value === 'auto' ? null : p5.scProv.value,
-            backend: p5.scBackend.value || 'auto',
+            backend: p5.scBackend.value || 'builtin',
             async_job: true,
           }),
         });
@@ -3091,7 +3091,7 @@
             stop_loss_pct: Number(p5.btSl.value) || 0,
             take_profit_pct: Number(p5.btTp.value) || 0,
             provider: p5.btProv.value === 'auto' ? null : p5.btProv.value,
-            backend: p5.scBackend.value || 'auto',
+            backend: p5.scBackend.value || 'builtin',
             async_job: true,
           }),
         });
@@ -3227,7 +3227,7 @@
           screen_id: document.getElementById('p5LsPreset').value,
           params: readParamValuesP5(document.getElementById('p5LsParamsBox')),
           provider: prov === 'auto' ? null : prov,
-          backend: document.getElementById('p5LsBackend').value || 'auto',
+          backend: document.getElementById('p5LsBackend').value || 'builtin',
           poll_interval_sec: Math.max(1, Number(document.getElementById('p5LsInterval').value) || 2),
         }),
       });

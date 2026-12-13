@@ -19,7 +19,7 @@ from enum import Enum
 import hashlib
 import threading
 import time
-from typing import Any, Dict, List, Optional, Sequence
+from typing import Any, Dict, List, Optional, Sequence, Set
 
 from config import IST_TZ
 
@@ -385,6 +385,7 @@ class OrderStatus(str, Enum):
     OPEN = "OPEN"
     PENDING = "PENDING"
     PARTIALLY_FILLED = "PARTIALLY_FILLED"
+    CANCEL_PENDING = "CANCEL_PENDING"
     FILLED = "FILLED"
     CANCELLED = "CANCELLED"
     REJECTED = "REJECTED"
@@ -408,6 +409,7 @@ class OrderStatus(str, Enum):
             OrderStatus.OPEN,
             OrderStatus.PENDING,
             OrderStatus.PARTIALLY_FILLED,
+            OrderStatus.CANCEL_PENDING,
         }
 
 
@@ -533,6 +535,7 @@ class OrderRequest:
     tag: str = ""
     client_order_id: str = ""
     algo_tag: str = ""
+    market_protection: Optional[float] = None
     metadata: Dict[str, Any] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
@@ -550,6 +553,11 @@ class OrderRequest:
         self.tag = self.tag.strip()
         self.client_order_id = self.client_order_id.strip() or f"adk-{uuid.uuid4().hex[:14]}"
         self.algo_tag = self.algo_tag.strip()
+        if self.market_protection is not None:
+            mp = float(self.market_protection)
+            if mp < -1.0 or mp > 50.0:
+                raise ValueError(f"market_protection must be between -1 and 50, got {self.market_protection}")
+            self.market_protection = mp
 
         if self.quantity <= 0:
             raise ValueError(f"quantity must be > 0, got {self.quantity}")
@@ -656,6 +664,29 @@ class BrokerOrder:
     created_at: datetime = field(default_factory=_utc_now)
     updated_at: datetime = field(default_factory=_utc_now)
     raw: Dict[str, Any] = field(default_factory=dict)
+    order_ids: List[str] = field(default_factory=list)
+
+    @property
+    def all_order_ids(self) -> List[str]:
+        """Deduplicated list of all broker order IDs (handles auto-sliced multi-leg orders)."""
+        seen: Set[str] = set()
+        out: List[str] = []
+        candidates: List[Any] = [self.order_id, *(self.order_ids or [])]
+        raw = self.raw if isinstance(self.raw, dict) else {}
+        raw_ids = raw.get("order_ids")
+        if isinstance(raw_ids, (list, tuple)):
+            candidates.extend(raw_ids)
+        resp_obj = raw.get("response")
+        if isinstance(resp_obj, dict):
+            data_obj = resp_obj.get("data")
+            if isinstance(data_obj, dict) and isinstance(data_obj.get("order_ids"), (list, tuple)):
+                candidates.extend(data_obj["order_ids"])
+        for item in candidates:
+            s = str(item or "").strip()
+            if s and s not in seen:
+                seen.add(s)
+                out.append(s)
+        return out
 
     @property
     def symbol(self) -> str:

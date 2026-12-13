@@ -610,7 +610,7 @@ class UpstoxBroker(BrokerBase):
         unique_tag = make_broker_tag(order.client_order_id, max_len=20) or (order.tag or "")[:20] or None
         if unique_tag:
             order.tag = unique_tag
-        payload = {
+        payload: Dict[str, Any] = {
             "quantity": int(order.quantity),
             "product": normalized_product,
             "validity": order.validity,
@@ -624,20 +624,40 @@ class UpstoxBroker(BrokerBase):
             "trigger_price": float(order.trigger_price or 0.0),
             "is_amo": False,
         }
+        mp_val = (
+            order.market_protection
+            if order.market_protection is not None
+            else (order.metadata or {}).get("market_protection")
+        )
+        if mp_val is not None:
+            payload["market_protection"] = float(mp_val)
 
         if self._sdk is not None and self._order_api is not None:
             self._rate_limiter.acquire(timeout=3.0)
             try:
                 resp = self._order_api.place_order(payload)
                 data_obj = _safe_get(resp, "data", resp)
-                order_ids = _safe_get(data_obj, "order_ids")
-                first_id = order_ids[0] if isinstance(order_ids, list) and order_ids else None
+                raw_order_ids = _safe_get(data_obj, "order_ids")
+                all_ids = (
+                    [str(x).strip() for x in raw_order_ids if str(x or "").strip()]
+                    if isinstance(raw_order_ids, (list, tuple))
+                    else []
+                )
+                first_id = all_ids[0] if all_ids else None
                 oid = str(first_id or _safe_get(data_obj, "order_id") or _safe_get(resp, "order_id") or _safe_get(resp, "id") or order.client_order_id)
+                if not all_ids:
+                    all_ids = [oid]
+                raw_dict = (
+                    {**resp, "order_ids": all_ids, "is_sliced": len(all_ids) > 1, "tag": unique_tag}
+                    if isinstance(resp, dict)
+                    else {"order_ids": all_ids, "is_sliced": len(all_ids) > 1, "payload": payload, "tag": unique_tag}
+                )
                 broker_order = BrokerOrder(
                     order_id=oid,
                     request=order,
                     status=self._upstox_status(_safe_get(data_obj, "status") or "PENDING"),
-                    raw=resp if isinstance(resp, dict) else {"order_ids": order_ids or [oid], "payload": payload, "tag": unique_tag},
+                    raw=raw_dict,
+                    order_ids=all_ids,
                 )
                 self._orders.append(broker_order)
                 return broker_order
@@ -658,13 +678,27 @@ class UpstoxBroker(BrokerBase):
         try:
             raw_resp = self._rest_request_json(url, method="POST", payload=payload, timeout=6.0)
             data_obj = raw_resp.get("data") or {}
-            order_ids = data_obj.get("order_ids") or []
-            oid = str((order_ids[0] if order_ids else None) or data_obj.get("order_id") or order.client_order_id)
+            raw_order_ids = data_obj.get("order_ids") or []
+            all_ids = (
+                [str(x).strip() for x in raw_order_ids if str(x or "").strip()]
+                if isinstance(raw_order_ids, (list, tuple))
+                else []
+            )
+            oid = str((all_ids[0] if all_ids else None) or data_obj.get("order_id") or order.client_order_id)
+            if not all_ids:
+                all_ids = [oid]
             broker_order = BrokerOrder(
                 order_id=oid,
                 request=order,
                 status=self._upstox_status(data_obj.get("status") or "PENDING"),
-                raw={"response": raw_resp, "payload": payload, "tag": unique_tag},
+                raw={
+                    "response": raw_resp,
+                    "order_ids": all_ids,
+                    "is_sliced": len(all_ids) > 1,
+                    "payload": payload,
+                    "tag": unique_tag,
+                },
+                order_ids=all_ids,
             )
             self._orders.append(broker_order)
             return broker_order
@@ -691,7 +725,11 @@ class UpstoxBroker(BrokerBase):
         validity: Optional[str] = None,
     ) -> bool:
         """Modify an open Upstox order via Order API V3 (PUT /v3/order/modify)."""
-        if not order_id or (not self._connected and not self.connect()):
+        if not order_id:
+            logger.warning("Upstox modify_order rejected: empty order_id")
+            return False
+        if not self._connected and not self.connect():
+            logger.warning("Upstox modify_order failed for order_id=%s: broker not connected", order_id)
             return False
         payload: Dict[str, Any] = {"order_id": order_id}
         if quantity is not None:
@@ -709,40 +747,68 @@ class UpstoxBroker(BrokerBase):
             try:
                 self._order_api.modify_order(payload)
                 return True
-            except Exception:
+            except Exception as exc:
+                logger.error(
+                    "Upstox SDK modify_order failed for order_id=%s (payload=%s): %s",
+                    order_id,
+                    payload,
+                    exc,
+                    exc_info=True,
+                )
                 return False
 
         url = f"{config.UPSTOX_HFT_URL}/v3/order/modify"
         try:
             self._rest_request_json(url, method="PUT", payload=payload, timeout=6.0)
             return True
-        except Exception:
+        except Exception as exc:
+            logger.error(
+                "Upstox REST modify_order failed for order_id=%s (payload=%s): %s",
+                order_id,
+                payload,
+                exc,
+                exc_info=True,
+            )
             return False
 
     def cancel_order(self, order_id: str) -> bool:
         if not order_id:
+            logger.warning("Upstox cancel_order rejected: empty order_id")
             return False
         if not self._connected and not self.connect():
+            logger.warning("Upstox cancel_order failed for order_id=%s: broker not connected", order_id)
             return False
         cancelled = False
         if self._sdk is not None and self._order_api is not None:
             try:
                 self._order_api.cancel_order(order_id)
                 cancelled = True
-            except Exception:
+            except Exception as exc:
+                logger.error(
+                    "Upstox SDK cancel_order failed for order_id=%s: %s",
+                    order_id,
+                    exc,
+                    exc_info=True,
+                )
                 cancelled = False
         else:
             url = f"{config.UPSTOX_HFT_URL}/v3/order/cancel?order_id={order_id}"
             try:
                 self._rest_request_json(url, method="DELETE", timeout=6.0)
                 cancelled = True
-            except Exception:
+            except Exception as exc:
+                logger.error(
+                    "Upstox REST cancel_order failed for order_id=%s: %s",
+                    order_id,
+                    exc,
+                    exc_info=True,
+                )
                 cancelled = False
 
         if cancelled:
             for o in self._orders:
-                if o.order_id == order_id:
-                    o.status = OrderStatus.CANCELLED
+                if o.order_id == order_id and o.status.is_active:
+                    o.status = OrderStatus.CANCEL_PENDING
                     o.updated_at = _utc_now()
         return cancelled
 
@@ -1012,6 +1078,143 @@ class UpstoxBroker(BrokerBase):
             on_status=on_status,
             feed_mode=mode,
         )
+
+    def get_option_chain(
+        self,
+        instrument_key: str,
+        expiry_date: str,
+        *,
+        timeout: float = 6.0,
+    ) -> Optional[List[Dict[str, Any]]]:
+        """
+        Fetch live option chain from Upstox `/v2/option/chain` (supports both Analytics Token
+        and OAuth session token). Returns normalized strike rows with CE/PE LTP, bid/ask, IV, OI, volume.
+        """
+        from urllib.parse import quote as url_quote
+
+        ikey = (instrument_key or "").strip()
+        exp = str(expiry_date or "").strip()[:10]
+        if not ikey or not exp:
+            return None
+        if not (self.is_authenticated() or auth_manager.has_data_token()):
+            return None
+        url = (
+            f"{config.UPSTOX_BASE_URL}/v2/option/chain"
+            f"?instrument_key={url_quote(ikey, safe='')}&expiry_date={url_quote(exp, safe='')}"
+        )
+        try:
+            raw = self._rest_request_json(url, method="GET", timeout=timeout, use_data_token=True)
+            items = raw.get("data") or []
+            if not isinstance(items, list) or not items:
+                return None
+
+            def _norm_side(side_obj: Any) -> Optional[Dict[str, Any]]:
+                if not isinstance(side_obj, dict):
+                    return None
+                md = side_obj.get("market_data") or {}
+                gr = side_obj.get("option_greeks") or {}
+                ltp = float(md.get("ltp") or 0.0)
+                bid = float(md.get("bid_price") or 0.0)
+                ask = float(md.get("ask_price") or 0.0)
+                iv_raw = float(gr.get("iv") or 0.0)
+                iv_pct = iv_raw * 100.0 if 0.0 < iv_raw <= 3.0 else iv_raw
+                return {
+                    "instrument_key": str(side_obj.get("instrument_key") or ""),
+                    "ltp": round(ltp, 2),
+                    "bid": round(bid, 2),
+                    "ask": round(ask, 2),
+                    "oi": int(md.get("oi") or 0),
+                    "volume": int(md.get("volume") or 0),
+                    "iv_pct": round(iv_pct, 2) if iv_pct > 0 else None,
+                    "delta": round(float(gr.get("delta") or 0.0), 4),
+                    "gamma": round(float(gr.get("gamma") or 0.0), 6),
+                    "theta": round(float(gr.get("theta") or 0.0), 4),
+                    "vega": round(float(gr.get("vega") or 0.0), 4),
+                }
+
+            out: List[Dict[str, Any]] = []
+            for row in items:
+                if not isinstance(row, dict):
+                    continue
+                strike = float(row.get("strike_price") or 0.0)
+                if strike <= 0:
+                    continue
+                out.append(
+                    {
+                        "strike": strike,
+                        "expiry": str(row.get("expiry") or exp)[:10],
+                        "underlying_spot": float(row.get("underlying_spot_price") or 0.0),
+                        "CE": _norm_side(row.get("call_options")),
+                        "PE": _norm_side(row.get("put_options")),
+                    }
+                )
+            out.sort(key=lambda r: r["strike"])
+            return out
+        except Exception as exc:
+            self._log_read_warning("option_chain", "Upstox live option chain fetch failed", exc)
+            return None
+
+    def calculate_margin(
+        self,
+        orders: List[Dict[str, Any]],
+        *,
+        timeout: float = 6.0,
+    ) -> Optional[Dict[str, Any]]:
+        """
+        Compute live SPAN + Exposure margin via Upstox `POST /v2/charges/margin`.
+        Each item in `orders` should contain: instrument_key, quantity, transaction_type (BUY/SELL), product (D/I).
+        """
+        if not orders or not (self.is_authenticated() or auth_manager.has_data_token()):
+            return None
+        instruments_payload: List[Dict[str, Any]] = []
+        for o in orders:
+            ikey = str(o.get("instrument_key") or "").strip()
+            qty = int(o.get("quantity") or 0)
+            if not ikey or qty <= 0:
+                continue
+            prod = _normalize_product(str(o.get("product") or "D"))
+            instruments_payload.append(
+                {
+                    "instrument_key": ikey,
+                    "quantity": qty,
+                    "transaction_type": str(o.get("transaction_type") or o.get("side") or "BUY").strip().upper(),
+                    "product": prod,
+                }
+            )
+        if not instruments_payload:
+            return None
+        url = f"{config.UPSTOX_BASE_URL}/v2/charges/margin"
+        try:
+            raw = self._rest_request_json(
+                url,
+                method="POST",
+                payload={"instruments": instruments_payload},
+                timeout=timeout,
+                use_data_token=False if self.is_authenticated() else True,
+            )
+            data = raw.get("data") or {}
+            if not isinstance(data, dict) or not data:
+                return None
+            margins_list = data.get("margins") or []
+            span_total = sum(float(m.get("span_margin") or 0.0) for m in margins_list if isinstance(m, dict))
+            exposure_total = sum(float(m.get("exposure_margin") or 0.0) for m in margins_list if isinstance(m, dict))
+            req_margin = float(data.get("required_margin") or data.get("final_margin") or 0.0)
+            final_margin = float(data.get("final_margin") or req_margin)
+            if req_margin <= 0 and (span_total + exposure_total) > 0:
+                req_margin = span_total + exposure_total
+                final_margin = req_margin
+            return {
+                "source": "broker_span_api",
+                "broker": "upstox",
+                "total_margin": round(req_margin, 2),
+                "final_margin": round(final_margin, 2),
+                "span_margin": round(span_total, 2),
+                "exposure_margin": round(exposure_total, 2),
+                "raw": data,
+            }
+        except Exception as exc:
+            self._log_read_warning("margin", "Upstox margin API call failed", exc)
+            return None
 
     def sync_instruments(self, store: Any, **kwargs: Any) -> Optional[Dict[str, Any]]:
         if hasattr(store, "sync_upstox"):

@@ -22,6 +22,28 @@ import sys
 from collections import deque
 from typing import Any, Dict, List, Optional, Tuple
 
+CANONICAL_INDICATOR_BACKEND = "builtin"
+EXTERNAL_INDICATOR_BACKENDS = ("talib", "pandas_ta", "ta")
+VALID_INDICATOR_BACKENDS = ("builtin", "talib", "pandas_ta", "ta")
+BUILTIN_INDICATOR_VERSION = "1.1.0-talib-parity"
+MIN_RECURSIVE_WARMUP_MULTIPLIER = 5
+RECURSIVE_INDICATOR_TYPES = frozenset(
+    {
+        "ema",
+        "rsi",
+        "atr",
+        "atr_pct",
+        "adx",
+        "plus_di",
+        "minus_di",
+        "macd",
+        "macd_signal",
+        "macd_hist",
+        "supertrend",
+        "supertrend_dir",
+    }
+)
+
 
 _MODULE_PROBE_CACHE: Dict[str, Tuple[Any, str, str]] = {}
 
@@ -111,9 +133,194 @@ def backend_diagnostics() -> Dict[str, Any]:
             "ta": _entry(ta_mod, ta_ver, ta_err, dep_ok=pd_mod is not None, dep_name="pandas"),
             "pandas": _entry(pd_mod, pd_ver, pd_err),
             "numpy": _entry(np_mod, np_ver, np_err),
-            "builtin": {"available": True, "version": "pure-python-O(N)", "error": ""},
+            "builtin": {"available": True, "version": BUILTIN_INDICATOR_VERSION, "error": ""},
         },
+        "canonical_default": CANONICAL_INDICATOR_BACKEND,
     }
+
+
+def indicator_library_versions() -> Dict[str, str]:
+    """Return deterministic version map of canonical builtin and optional TA libraries."""
+    diag = backend_diagnostics()
+    versions: Dict[str, str] = {
+        "builtin": BUILTIN_INDICATOR_VERSION,
+        "python": str(diag.get("python_version") or platform.python_version()),
+    }
+    b_map = diag.get("backends") or {}
+    for lib in ("talib", "pandas_ta", "ta", "pandas", "numpy"):
+        info = b_map.get(lib) or {}
+        if info.get("available"):
+            versions[lib] = str(info.get("version") or "installed")
+        else:
+            versions[lib] = "not_installed"
+    return versions
+
+
+def resolve_indicator_backend(
+    backend: Optional[str] = None,
+    *,
+    strict_opt_in: bool = False,
+) -> Tuple[str, str, bool]:
+    """
+    Resolve an indicator backend name into `(resolved_backend, requested_backend, explicit_opt_in)`.
+
+    - `None`, `""`, `"builtin"`, and legacy `"auto"` ALWAYS resolve to canonical `"builtin"`,
+      guaranteeing identical TA-Lib-equivalent numbers regardless of installed packages.
+    - External libraries (`"talib"`, `"pandas_ta"`, `"ta"`) require explicit opt-in.
+    - If `strict_opt_in=True` and an explicitly requested external backend is not installed,
+      raises `ValueError` instead of silently changing semantics.
+    """
+    raw = str(backend or "").strip().lower()
+    if raw in {"", "builtin", "auto"}:
+        return CANONICAL_INDICATOR_BACKEND, (raw or CANONICAL_INDICATOR_BACKEND), False
+    if raw not in EXTERNAL_INDICATOR_BACKENDS:
+        raise ValueError(
+            f"Unknown indicator backend '{backend}'. "
+            f"Valid options: {', '.join(VALID_INDICATOR_BACKENDS)} (canonical default: '{CANONICAL_INDICATOR_BACKEND}')."
+        )
+    avail = bool(available_backends().get(raw, False))
+    if not avail:
+        if strict_opt_in:
+            raise ValueError(
+                f"Explicitly opted-in indicator backend '{raw}' is not installed in this environment. "
+                f"Use canonical '{CANONICAL_INDICATOR_BACKEND}' or install '{raw}'."
+            )
+        return CANONICAL_INDICATOR_BACKEND, raw, False
+    return raw, raw, True
+
+
+def build_indicator_backend_manifest(
+    requested: Optional[str] = None,
+    resolved: Optional[str] = None,
+    *,
+    warmup_bars_enforced: int = 0,
+    max_recursive_period: int = 0,
+    warmup_multiplier: int = MIN_RECURSIVE_WARMUP_MULTIPLIER,
+) -> Dict[str, Any]:
+    """Build a reproducible manifest entry capturing the exact indicator backend and library versions."""
+    res_auto, req_name, opt_in = resolve_indicator_backend(requested, strict_opt_in=False)
+    eff_resolved = str(resolved or res_auto).strip().lower() or CANONICAL_INDICATOR_BACKEND
+    eff_opt_in = eff_resolved in EXTERNAL_INDICATOR_BACKENDS
+    return {
+        "indicator_backend": eff_resolved,
+        "indicator_backend_requested": req_name,
+        "explicit_opt_in": bool(opt_in or eff_opt_in),
+        "canonical_default": CANONICAL_INDICATOR_BACKEND,
+        "library_versions": indicator_library_versions(),
+        "ta_backends": available_backends(),
+        "warmup_multiplier": int(warmup_multiplier),
+        "max_recursive_period": int(max_recursive_period),
+        "warmup_bars_enforced": int(warmup_bars_enforced),
+    }
+
+
+def _extract_recursive_period_from_rule(node: Any) -> int:
+    max_p = 0
+    if isinstance(node, dict):
+        ind_type = str(node.get("indicator") or node.get("type") or "").strip().lower()
+        if ind_type in RECURSIVE_INDICATOR_TYPES:
+            for k in ("period", "slow", "fast", "signal", "length", "window", "atr_period", "ema_period"):
+                v = node.get(k)
+                if isinstance(v, (int, float)) and not isinstance(v, bool) and int(v) > 0:
+                    max_p = max(max_p, int(v))
+        for val in node.values():
+            if isinstance(val, (dict, list)):
+                max_p = max(max_p, _extract_recursive_period_from_rule(val))
+    elif isinstance(node, list):
+        for item in node:
+            max_p = max(max_p, _extract_recursive_period_from_rule(item))
+    return max_p
+
+
+def extract_max_recursive_period(
+    params: Optional[Dict[str, Any]] = None,
+    rule_def: Optional[Dict[str, Any]] = None,
+) -> int:
+    """
+    Estimate the largest recursive indicator period (EMA, RSI, ATR, ADX, MACD, Supertrend)
+    from strategy/screen parameters and/or a visual rule definition.
+    """
+    max_p = _extract_recursive_period_from_rule(rule_def) if isinstance(rule_def, dict) else 0
+    if isinstance(params, dict):
+        recursive_key_hints = (
+            "ema",
+            "rsi",
+            "atr",
+            "adx",
+            "macd",
+            "supertrend",
+            "fast_period",
+            "slow_period",
+            "signal_period",
+            "fast_ema",
+            "slow_ema",
+            "trend_ema",
+            "ema_fast",
+            "ema_slow",
+            "fast",
+            "slow",
+        )
+        non_recursive_exclusions = (
+            "sma",
+            "bb_",
+            "bollinger",
+            "vol_",
+            "volume",
+            "range_",
+            "donchian",
+            "stoch",
+            "roc",
+            "mult",
+            "multiplier",
+            "std",
+            "dev",
+            "pct",
+            "ratio",
+            "threshold",
+            "oversold",
+            "overbought",
+            "entry",
+            "exit",
+            "min_",
+            "max_",
+            "stop",
+            "target",
+            "trail",
+        )
+        for raw_k, raw_v in params.items():
+            k = str(raw_k or "").strip().lower()
+            if not isinstance(raw_v, (int, float)) or isinstance(raw_v, bool):
+                continue
+            iv = int(raw_v)
+            if iv <= 1 or iv > 1000:
+                continue
+            if any(ex in k for ex in non_recursive_exclusions):
+                continue
+            if any(hint in k for hint in recursive_key_hints):
+                max_p = max(max_p, iv)
+    return max_p
+
+
+def compute_min_warmup_bars(
+    *,
+    params: Optional[Dict[str, Any]] = None,
+    rule_def: Optional[Dict[str, Any]] = None,
+    max_recursive_period: int = 0,
+    required_bars: int = 0,
+    multiplier: int = MIN_RECURSIVE_WARMUP_MULTIPLIER,
+) -> int:
+    """
+    Compute the minimum warm-up bars required before emitting trading signals so
+    recursive indicators (EMA/RSI/ATR/ADX/MACD/Supertrend) converge cleanly
+    between backtest and live execution (default: `5 * max_recursive_period`).
+    """
+    eff_rec = max(
+        int(max_recursive_period or 0),
+        extract_max_recursive_period(params=params, rule_def=rule_def),
+    )
+    eff_mult = max(1, int(multiplier or MIN_RECURSIVE_WARMUP_MULTIPLIER))
+    rec_warmup = eff_rec * eff_mult if eff_rec > 0 else 0
+    return max(int(required_bars or 0), rec_warmup)
 
 
 def _to_clean_list(seq: Any, expected_len: int) -> List[Optional[float]]:
@@ -204,25 +411,29 @@ def compute_atr_series(
     candles: List[Dict[str, Any]],
     period: int = 14,
 ) -> Tuple[List[Optional[float]], List[Optional[float]]]:
+    """
+    Wilder Average True Range matching exact TA-Lib `ATR(timeperiod=period)` convention:
+    - True Range is computed from bar index 1 onward using previous close.
+    - Indices `0 .. period - 1` are `None`.
+    - First valid ATR value is at index `period`: `mean(TR[1 .. period])`.
+    - Subsequent bars use Wilder smoothing: `ATR[i] = (ATR[i-1] * (period - 1) + TR[i]) / period`.
+    """
     n = len(candles)
     atr_out: List[Optional[float]] = [None] * n
     atr_pct_out: List[Optional[float]] = [None] * n
-    if n == 0 or period <= 0 or n < period:
+    if n == 0 or period <= 0 or n <= period:
         return atr_out, atr_pct_out
     trs: List[float] = [0.0] * n
-    for i in range(n):
+    for i in range(1, n):
         h = float(candles[i]["high"])
         l = float(candles[i]["low"])
-        if i == 0:
-            trs[i] = max(0.0, h - l)
-        else:
-            pc = float(candles[i - 1]["close"])
-            trs[i] = max(h - l, abs(h - pc), abs(l - pc))
-    atr = sum(trs[:period]) / float(period)
-    atr_out[period - 1] = atr
-    c0 = float(candles[period - 1]["close"])
-    atr_pct_out[period - 1] = (atr / c0) * 100.0 if c0 > 0 else None
-    for i in range(period, n):
+        pc = float(candles[i - 1]["close"])
+        trs[i] = max(h - l, abs(h - pc), abs(l - pc))
+    atr = sum(trs[1 : period + 1]) / float(period)
+    atr_out[period] = atr
+    c_seed = float(candles[period]["close"])
+    atr_pct_out[period] = (atr / c_seed) * 100.0 if c_seed > 0 else None
+    for i in range(period + 1, n):
         atr = ((atr * (period - 1)) + trs[i]) / float(period)
         atr_out[i] = atr
         close_i = float(candles[i]["close"])
@@ -562,10 +773,23 @@ class IndicatorToolkit:
     Also caches series per indicator call during a screen/backtest run.
     """
 
-    def __init__(self, candles: List[Dict[str, Any]], backend: str = "auto") -> None:
+    def __init__(
+        self,
+        candles: List[Dict[str, Any]],
+        backend: str = CANONICAL_INDICATOR_BACKEND,
+        *,
+        strict_opt_in: bool = False,
+    ) -> None:
         self.candles = candles
         self.n = len(candles)
-        self.backend_pref = (backend or "auto").strip().lower()
+        resolved, requested, explicit_opt_in = resolve_indicator_backend(
+            backend, strict_opt_in=strict_opt_in
+        )
+        self.backend_requested = requested
+        self.resolved_backend = resolved
+        self.backend = resolved
+        self.backend_pref = resolved
+        self.explicit_opt_in = explicit_opt_in
         self.opens = [float(c["open"]) for c in candles]
         self.highs = [float(c["high"]) for c in candles]
         self.lows = [float(c["low"]) for c in candles]
@@ -573,6 +797,8 @@ class IndicatorToolkit:
         self.volumes = [float(c.get("volume") or 0) for c in candles]
         self._cache: Dict[Tuple[Any, ...], Any] = {}
         self.recorded_series: Dict[str, List[Optional[float]]] = {}
+        self.max_recursive_period: int = 0
+        self._recursive_indicators_used: Dict[str, int] = {}
 
         self._talib = _try_import("talib")
         self._pta = _try_import("pandas_ta")
@@ -580,6 +806,29 @@ class IndicatorToolkit:
         self._pd = _try_import("pandas")
         self._np = _try_import("numpy")
         self._df_cached: Any = None
+
+    def _register_recursive_period(self, indicator_name: str, period: int) -> None:
+        p = max(0, int(period or 0))
+        if p <= 0:
+            return
+        prev = self._recursive_indicators_used.get(indicator_name, 0)
+        if p > prev:
+            self._recursive_indicators_used[indicator_name] = p
+        if p > self.max_recursive_period:
+            self.max_recursive_period = p
+
+    @property
+    def min_warmup_bars(self) -> int:
+        return self.max_recursive_period * MIN_RECURSIVE_WARMUP_MULTIPLIER if self.max_recursive_period > 0 else 0
+
+    def backend_manifest(self, *, warmup_bars_enforced: Optional[int] = None) -> Dict[str, Any]:
+        eff_warmup = self.min_warmup_bars if warmup_bars_enforced is None else int(warmup_bars_enforced)
+        return build_indicator_backend_manifest(
+            requested=self.backend_requested,
+            resolved=self.resolved_backend,
+            warmup_bars_enforced=eff_warmup,
+            max_recursive_period=self.max_recursive_period,
+        )
 
     @property
     def has_talib(self) -> bool:
@@ -622,13 +871,12 @@ class IndicatorToolkit:
         return self._np.asarray(data, dtype=float)
 
     def _use(self, lib_name: str) -> bool:
-        # Canonical builtin implementation is used for both "auto" and "builtin" so
+        # Canonical builtin implementation is used by default (and for legacy "auto") so
         # installing/removing external libraries never silently changes indicator numbers.
-        # External backends ("talib", "pandas_ta", "ta") remain available via explicit opt-in
-        # and cross-verification.
-        if self.backend_pref in {"builtin", "auto"}:
+        # External backends ("talib", "pandas_ta", "ta") require explicit opt-in.
+        if self.resolved_backend == CANONICAL_INDICATOR_BACKEND:
             return False
-        return self.backend_pref == lib_name
+        return self.resolved_backend == lib_name
 
     def _record_series(self, label: str, values: List[Optional[float]]) -> None:
         if label not in self.recorded_series:
@@ -659,6 +907,7 @@ class IndicatorToolkit:
         return out
 
     def ema(self, period: int = 20) -> List[Optional[float]]:
+        self._register_recursive_period("ema", period)
         key = ("ema", period)
         if key in self._cache:
             return self._cache[key]
@@ -680,6 +929,7 @@ class IndicatorToolkit:
         return out
 
     def rsi(self, period: int = 14) -> List[Optional[float]]:
+        self._register_recursive_period("rsi", period)
         key = ("rsi", period)
         if key in self._cache:
             return self._cache[key]
@@ -701,6 +951,7 @@ class IndicatorToolkit:
         return out
 
     def atr(self, period: int = 14) -> Tuple[List[Optional[float]], List[Optional[float]]]:
+        self._register_recursive_period("atr", period)
         key = ("atr", period)
         if key in self._cache:
             return self._cache[key]
@@ -732,7 +983,7 @@ class IndicatorToolkit:
             atr_vals = _to_clean_list(s.tolist(), self.n)
         if atr_vals is None:
             atr_vals, _ = compute_atr_series(self.candles, period)
-        atr_vals = _mask_warmup(atr_vals, period - 1)
+        atr_vals = _mask_warmup(atr_vals, period)
         atr_pct = [
             ((atr_vals[i] / self.closes[i]) * 100.0 if (atr_vals[i] is not None and self.closes[i] > 0) else None)
             for i in range(self.n)
@@ -744,6 +995,7 @@ class IndicatorToolkit:
         return res
 
     def macd(self, fast: int = 12, slow: int = 26, signal: int = 9) -> Dict[str, List[Optional[float]]]:
+        self._register_recursive_period("macd", max(fast, slow, signal))
         key = ("macd", fast, slow, signal)
         if key in self._cache:
             return self._cache[key]
@@ -844,6 +1096,7 @@ class IndicatorToolkit:
         return out
 
     def supertrend(self, period: int = 10, multiplier: float = 3.0) -> Tuple[List[int], List[Optional[float]]]:
+        self._register_recursive_period("supertrend", period)
         key = ("supertrend", period, multiplier)
         if key in self._cache:
             return self._cache[key]
@@ -854,6 +1107,7 @@ class IndicatorToolkit:
         return res
 
     def adx(self, period: int = 14) -> Dict[str, List[Optional[float]]]:
+        self._register_recursive_period("adx", period)
         key = ("adx", period)
         if key in self._cache:
             return self._cache[key]
@@ -1095,20 +1349,31 @@ class IndicatorToolkit:
 
 
 __all__ = [
+    "BUILTIN_INDICATOR_VERSION",
+    "CANONICAL_INDICATOR_BACKEND",
+    "EXTERNAL_INDICATOR_BACKENDS",
     "IndicatorToolkit",
+    "MIN_RECURSIVE_WARMUP_MULTIPLIER",
+    "RECURSIVE_INDICATOR_TYPES",
+    "VALID_INDICATOR_BACKENDS",
     "available_backends",
     "backend_diagnostics",
-    "refresh_backend_cache",
+    "build_indicator_backend_manifest",
     "compute_adx_series",
     "compute_atr_series",
     "compute_bbands_series",
     "compute_ema_series",
     "compute_macd_series",
+    "compute_min_warmup_bars",
     "compute_roc_series",
     "compute_rsi_wilder_series",
     "compute_sma_series",
     "compute_stoch_series",
     "compute_supertrend_series",
     "compute_vcp_metrics",
+    "extract_max_recursive_period",
+    "indicator_library_versions",
+    "refresh_backend_cache",
+    "resolve_indicator_backend",
     "rolling_extrema",
 ]

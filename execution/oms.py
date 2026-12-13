@@ -49,10 +49,18 @@ from broker.base import (
     OrderRequest,
     OrderStatus,
     TransientBrokerError,
+    build_position_identity,
     make_broker_tag,
 )
 from config import IST_TZ, config
 from core.audit import AuditTrail, audit_trail
+from execution.simulator import (
+    DEFAULT_REALISTIC_SLIPPAGE_BPS,
+    DEFAULT_REALISTIC_SPREAD_BPS,
+    DEFAULT_REALISTIC_VOLUME_CAP_PCT,
+    compute_stop_fill_price,
+    simulate_order_fill,
+)
 from notifications.telegram import TelegramNotifier, telegram_notifier
 
 logger = logging.getLogger(__name__)
@@ -64,6 +72,7 @@ _ACTIVE_STATUSES: Tuple[str, ...] = (
     OrderStatus.OPEN.value,
     OrderStatus.PENDING.value,
     OrderStatus.PARTIALLY_FILLED.value,
+    OrderStatus.CANCEL_PENDING.value,
 )
 
 _TERMINAL_STATUSES: Set[OrderStatus] = {
@@ -73,7 +82,9 @@ _TERMINAL_STATUSES: Set[OrderStatus] = {
     OrderStatus.EXPIRED,
 }
 
-# Strict allowed transitions: terminal states have NO outgoing transitions.
+# Strict allowed transitions: terminal states have NO outgoing transitions for stale
+# snapshots (late fills with strictly higher filled_quantity are handled explicitly
+# with audit alerts so an exchange fill racing a cancel is never dropped).
 _ALLOWED_TRANSITIONS: Dict[OrderStatus, Set[OrderStatus]] = {
     OrderStatus.CREATED: {
         OrderStatus.VALIDATED,
@@ -81,6 +92,7 @@ _ALLOWED_TRANSITIONS: Dict[OrderStatus, Set[OrderStatus]] = {
         OrderStatus.OPEN,
         OrderStatus.PENDING,
         OrderStatus.PARTIALLY_FILLED,
+        OrderStatus.CANCEL_PENDING,
         OrderStatus.FILLED,
         OrderStatus.CANCELLED,
         OrderStatus.REJECTED,
@@ -91,6 +103,7 @@ _ALLOWED_TRANSITIONS: Dict[OrderStatus, Set[OrderStatus]] = {
         OrderStatus.OPEN,
         OrderStatus.PENDING,
         OrderStatus.PARTIALLY_FILLED,
+        OrderStatus.CANCEL_PENDING,
         OrderStatus.FILLED,
         OrderStatus.CANCELLED,
         OrderStatus.REJECTED,
@@ -101,6 +114,7 @@ _ALLOWED_TRANSITIONS: Dict[OrderStatus, Set[OrderStatus]] = {
         OrderStatus.OPEN,
         OrderStatus.PENDING,
         OrderStatus.PARTIALLY_FILLED,
+        OrderStatus.CANCEL_PENDING,
         OrderStatus.FILLED,
         OrderStatus.CANCELLED,
         OrderStatus.REJECTED,
@@ -110,6 +124,7 @@ _ALLOWED_TRANSITIONS: Dict[OrderStatus, Set[OrderStatus]] = {
         OrderStatus.OPEN,
         OrderStatus.PENDING,
         OrderStatus.PARTIALLY_FILLED,
+        OrderStatus.CANCEL_PENDING,
         OrderStatus.FILLED,
         OrderStatus.CANCELLED,
         OrderStatus.REJECTED,
@@ -119,6 +134,7 @@ _ALLOWED_TRANSITIONS: Dict[OrderStatus, Set[OrderStatus]] = {
         OrderStatus.PENDING,
         OrderStatus.OPEN,
         OrderStatus.PARTIALLY_FILLED,
+        OrderStatus.CANCEL_PENDING,
         OrderStatus.FILLED,
         OrderStatus.CANCELLED,
         OrderStatus.REJECTED,
@@ -126,8 +142,19 @@ _ALLOWED_TRANSITIONS: Dict[OrderStatus, Set[OrderStatus]] = {
     },
     OrderStatus.PARTIALLY_FILLED: {
         OrderStatus.PARTIALLY_FILLED,
+        OrderStatus.CANCEL_PENDING,
         OrderStatus.FILLED,
         OrderStatus.CANCELLED,
+        OrderStatus.EXPIRED,
+    },
+    OrderStatus.CANCEL_PENDING: {
+        OrderStatus.CANCEL_PENDING,
+        OrderStatus.OPEN,
+        OrderStatus.PENDING,
+        OrderStatus.PARTIALLY_FILLED,
+        OrderStatus.FILLED,
+        OrderStatus.CANCELLED,
+        OrderStatus.REJECTED,
         OrderStatus.EXPIRED,
     },
     OrderStatus.FILLED: set(),
@@ -167,11 +194,15 @@ def _parse_meta(rec: Dict[str, Any]) -> Dict[str, Any]:
 
 class PaperExecutionAdapter(BrokerBase):
     """
-    Simulated execution adapter sharing the canonical BrokerBase & OMS contract.
-    Supports configurable simulation profiles (§6.3):
-    - `instant`: immediate full fill at reference/limit price (deterministic baseline)
-    - `realistic_spread`: applies half-spread slippage (`spread_bps`) and optional partial fills
-    - `depth_aware`: walks live L5/L30 `MarketDepth` order book when available
+    Simulated execution adapter sharing the canonical BrokerBase, OMS, and
+    `execution.simulator` contract (C-06):
+    - `realistic_spread` (DEFAULT): uses the exact same liquidity-tier slippage,
+      half-spread, exchange tick-rounding, volume participation cap, and adverse
+      stop-market slippage as backtests.
+    - `depth_aware`: walks live L5/L30 `MarketDepth` order book when available.
+    - `instant`: deterministic zero-slippage immediate fill (explicit opt-in).
+    Maintains real simulated positions (`get_positions()`) and re-evaluates resting
+    LIMIT, SL/SL-M, and PARTIALLY_FILLED orders on every tick via `evaluate_working_orders`.
     """
 
     name = "paper"
@@ -192,9 +223,12 @@ class PaperExecutionAdapter(BrokerBase):
         self,
         initial_balance: float = 500000.0,
         *,
-        profile: str = "instant",
-        spread_bps: float = 5.0,
+        profile: str = "realistic_spread",
+        slippage_bps: Optional[float] = None,
+        spread_bps: Optional[float] = None,
+        max_volume_participation_pct: float = DEFAULT_REALISTIC_VOLUME_CAP_PCT,
         partial_fill_ratio: float = 1.0,
+        use_liquidity_tiers: bool = True,
         depth_provider: Optional[Callable[[str, str], Optional[MarketDepth]]] = None,
     ) -> None:
         self._connected = True
@@ -202,9 +236,20 @@ class PaperExecutionAdapter(BrokerBase):
         self._orders: List[BrokerOrder] = []
         self._trades: List[ExecutionFill] = []
         self._positions: Dict[str, BrokerPosition] = {}
-        self.profile = str(profile or "instant").strip().lower()
-        self.spread_bps = max(0.0, float(spread_bps or 0.0))
+        self.profile = str(profile or "realistic_spread").strip().lower()
+        self.slippage_bps = (
+            max(0.0, float(slippage_bps))
+            if slippage_bps is not None
+            else (0.0 if self.profile == "instant" else None)
+        )
+        self.spread_bps = (
+            max(0.0, float(spread_bps))
+            if spread_bps is not None
+            else (0.0 if self.profile == "instant" else DEFAULT_REALISTIC_SPREAD_BPS)
+        )
+        self.max_volume_participation_pct = max(0.0, min(100.0, float(max_volume_participation_pct or 0.0)))
         self.partial_fill_ratio = max(0.05, min(1.0, float(partial_fill_ratio or 1.0)))
+        self.use_liquidity_tiers = bool(use_liquidity_tiers)
         self._depth_provider = depth_provider
 
     def connect(self) -> bool:
@@ -221,9 +266,93 @@ class PaperExecutionAdapter(BrokerBase):
             message=f"Paper simulator ready (profile={self.profile}).",
         )
 
+    def _effective_sim_slippage_bps(self, order: OrderRequest) -> Optional[float]:
+        if self.profile == "instant":
+            return 0.0
+        if self.slippage_bps is not None:
+            return self.slippage_bps
+        if not self.use_liquidity_tiers:
+            return DEFAULT_REALISTIC_SLIPPAGE_BPS
+        return None  # Let simulator resolve per-symbol liquidity tier
+
+    def _effective_sim_spread_bps(self) -> float:
+        if self.profile == "instant":
+            return 0.0
+        return float(self.spread_bps or 0.0)
+
+    def _apply_position_fill(self, order: OrderRequest, exch: str, fill_qty: int, fill_px: float) -> None:
+        """Maintain real simulated paper positions & cash balance on every fill (C-06)."""
+        if fill_qty <= 0 or fill_px <= 0:
+            return
+        side_u = str(order.side or "BUY").strip().upper()
+        signed_delta = int(fill_qty) if side_u in {"BUY", "COVER"} else -int(fill_qty)
+        ident = build_position_identity(
+            symbol=order.symbol,
+            exchange=exch,
+            instrument_key=order.instrument_key,
+            product=order.product,
+        )
+        pos = self._positions.get(ident)
+        if pos is None:
+            self._positions[ident] = BrokerPosition(
+                symbol=order.symbol,
+                exchange=exch,
+                quantity=abs(signed_delta),
+                average_price=round(fill_px, 4),
+                direction=1 if signed_delta > 0 else -1,
+                market_price=round(fill_px, 4),
+                product=order.product,
+                instrument_key=order.instrument_key,
+                realized_pnl=0.0,
+                unrealized_pnl=0.0,
+            )
+            self._balance.cash = round(self._balance.cash - abs(signed_delta) * fill_px, 2)
+            return
+
+        cur_signed = int(pos.signed_quantity)
+        new_signed = cur_signed + signed_delta
+        if cur_signed == 0 or (cur_signed > 0 and signed_delta > 0) or (cur_signed < 0 and signed_delta < 0):
+            # Adding to same direction
+            old_abs = abs(cur_signed)
+            new_abs = abs(new_signed)
+            avg_px = ((old_abs * float(pos.average_price)) + (abs(signed_delta) * fill_px)) / float(max(1, new_abs))
+            pos.quantity = new_abs
+            pos.average_price = round(avg_px, 4)
+            pos.market_price = round(fill_px, 4)
+            pos.direction = 1 if new_signed > 0 else -1
+            self._balance.cash = round(self._balance.cash - abs(signed_delta) * fill_px, 2)
+        else:
+            # Reducing / closing / flipping
+            close_qty = min(abs(cur_signed), abs(signed_delta))
+            realized_delta = (
+                (fill_px - float(pos.average_price)) * close_qty
+                if cur_signed > 0
+                else (float(pos.average_price) - fill_px) * close_qty
+            )
+            pos.realized_pnl = round(float(pos.realized_pnl) + realized_delta, 2)
+            self._balance.cash = round(self._balance.cash + (close_qty * float(pos.average_price)) + realized_delta, 2)
+            if new_signed == 0:
+                self._positions.pop(ident, None)
+            elif (cur_signed > 0 and new_signed > 0) or (cur_signed < 0 and new_signed < 0):
+                pos.quantity = abs(new_signed)
+                pos.market_price = round(fill_px, 4)
+                pos.unrealized_pnl = round(
+                    (fill_px - float(pos.average_price)) * new_signed, 2
+                )
+            else:
+                # Flipped to opposite direction
+                rem = abs(new_signed)
+                pos.quantity = rem
+                pos.average_price = round(fill_px, 4)
+                pos.market_price = round(fill_px, 4)
+                pos.direction = 1 if new_signed > 0 else -1
+                pos.unrealized_pnl = 0.0
+                self._balance.cash = round(self._balance.cash - rem * fill_px, 2)
+
     def place_order(self, order: OrderRequest) -> Optional[BrokerOrder]:
         exch = order.require_exchange()
-        ref_px = float(order.price or (order.metadata or {}).get("reference_price") or 0.0)
+        meta = order.metadata or {}
+        ref_px = float(meta.get("reference_price") or order.price or order.trigger_price or 0.0)
         if ref_px <= 0:
             return BrokerOrder(
                 order_id=order.client_order_id,
@@ -233,32 +362,64 @@ class PaperExecutionAdapter(BrokerBase):
             )
 
         req_qty = int(order.quantity)
-        fill_qty = req_qty
-        fill_px = ref_px
-        slip_bps = 0.0
+        tick_sz = float(meta.get("tick_size") or config.DEFAULT_TICK_SIZE)
+        lot_sz = max(1, int(meta.get("lot_size") or 1))
+        bar_vol = int(meta.get("bar_volume") or 0)
+        segment = str(meta.get("segment") or ("FUT" if exch in {"NFO", "BFO", "MCX"} else "EQUITY"))
+        is_intraday = bool(meta.get("is_intraday", False))
 
+        # Resting stop-loss / trigger orders remain OPEN until triggered by market ticks
+        if order.order_type in {"SL", "SL-M", "STOP", "STOP_LIMIT"} and order.trigger_price is not None and float(order.trigger_price) > 0:
+            oid = f"PAPER-{uuid.uuid4().hex[:10]}"
+            bo = BrokerOrder(
+                order_id=oid,
+                request=order,
+                status=OrderStatus.OPEN,
+                filled_quantity=0,
+                average_fill_price=None,
+                raw={
+                    "simulated": True,
+                    "profile": self.profile,
+                    "exchange": exch,
+                    "tag": order.tag,
+                    "trigger_price": float(order.trigger_price),
+                    "limit_price": float(order.price) if order.price is not None else None,
+                    "resting_stop": True,
+                },
+            )
+            self._orders.append(bo)
+            return bo
+
+        depth_obj = None
         if self.profile == "depth_aware" and callable(self._depth_provider):
             try:
-                depth = self._depth_provider(order.symbol, exch)
-                if isinstance(depth, MarketDepth):
-                    walked = depth.walk_book(order.side, req_qty)
-                    if int(walked.get("filled_qty") or 0) > 0 and float(walked.get("vwap") or 0.0) > 0:
-                        fill_qty = int(walked["filled_qty"])
-                        fill_px = float(walked["vwap"])
-                        slip_bps = float(walked.get("slippage_bps") or 0.0)
+                depth_obj = self._depth_provider(order.symbol, exch)
             except Exception:
-                pass
-        elif self.profile == "realistic_spread":
-            half_spread = self.spread_bps / 20000.0
-            if order.side in {"BUY", "COVER"}:
-                fill_px = round(ref_px * (1.0 + half_spread), 4)
-            else:
-                fill_px = round(max(0.01, ref_px * (1.0 - half_spread)), 4)
-            slip_bps = self.spread_bps / 2.0
-            if self.partial_fill_ratio < 0.999 and req_qty > 1:
-                fill_qty = max(1, int(req_qty * self.partial_fill_ratio))
+                depth_obj = None
 
-        # Respect limit price if specified
+        sim = simulate_order_fill(
+            order.side,
+            ref_px,
+            req_qty,
+            symbol=order.symbol,
+            exchange=exch,
+            segment=segment,
+            tick_size=tick_sz,
+            lot_size=lot_sz,
+            slippage_bps=self._effective_sim_slippage_bps(order),
+            spread_bps=self._effective_sim_spread_bps(),
+            max_volume_participation_pct=0.0 if self.profile == "instant" else self.max_volume_participation_pct,
+            bar_volume=bar_vol,
+            is_stop_trigger=False,
+            is_intraday=is_intraday,
+            partial_fill_ratio=1.0 if self.profile == "instant" else self.partial_fill_ratio,
+            depth=depth_obj,
+        )
+        fill_qty = sim.filled_qty
+        fill_px = sim.fill_price
+        slip_bps = sim.total_adverse_bps
+
+        # Respect limit price if specified: non-crossing LIMIT rests OPEN until tick crosses
         if order.order_type == "LIMIT" and order.price is not None and float(order.price) > 0:
             lim = float(order.price)
             if (order.side in {"BUY", "COVER"} and fill_px > lim) or (
@@ -271,7 +432,14 @@ class PaperExecutionAdapter(BrokerBase):
                     status=OrderStatus.OPEN,
                     filled_quantity=0,
                     average_fill_price=None,
-                    raw={"simulated": True, "profile": self.profile, "exchange": exch, "tag": order.tag},
+                    raw={
+                        "simulated": True,
+                        "profile": self.profile,
+                        "exchange": exch,
+                        "tag": order.tag,
+                        "limit_price": lim,
+                        "resting_limit": True,
+                    },
                 )
                 self._orders.append(bo)
                 return bo
@@ -288,6 +456,8 @@ class PaperExecutionAdapter(BrokerBase):
                 "simulated": True,
                 "profile": self.profile,
                 "slippage_bps": round(slip_bps, 2),
+                "liquidity_tier": sim.liquidity_tier,
+                "reference_price": ref_px,
                 "exchange": exch,
                 "tag": order.tag,
             },
@@ -306,7 +476,208 @@ class PaperExecutionAdapter(BrokerBase):
                 product=order.product,
             )
         )
+        self._apply_position_fill(order, exch, fill_qty, fill_px)
         return bo
+
+    def evaluate_working_orders(
+        self,
+        symbol: str,
+        ltp: float,
+        *,
+        high: Optional[float] = None,
+        low: Optional[float] = None,
+        volume: int = 0,
+        exchange: str = "NSE",
+        is_intraday: bool = False,
+    ) -> List[Dict[str, Any]]:
+        """
+        Re-evaluate ALL active resting paper orders (LIMIT, SL/SL-M, PARTIALLY_FILLED)
+        against an incoming tick/bar and execute fills through the shared simulator (C-06).
+        Also updates simulated position mark-to-market prices.
+        """
+        sym_u = (symbol or "").strip().upper()
+        exch_u = (exchange or "NSE").strip().upper()
+        px_ltp = float(ltp or 0.0)
+        if not sym_u or px_ltp <= 0:
+            return []
+        px_high = max(px_ltp, float(high)) if high is not None and float(high) > 0 else px_ltp
+        px_low = min(px_ltp, float(low)) if low is not None and float(low) > 0 else px_ltp
+
+        # Update MTM on open simulated positions
+        for pos in self._positions.values():
+            if pos.symbol == sym_u and (not exch_u or pos.exchange == exch_u):
+                pos.market_price = round(px_ltp, 4)
+                pos.unrealized_pnl = round((px_ltp - float(pos.average_price)) * int(pos.signed_quantity), 2)
+
+        events: List[Dict[str, Any]] = []
+        for bo in self._orders:
+            if not bo.status.is_active:
+                continue
+            req = bo.request
+            if req.symbol != sym_u:
+                continue
+            ord_exch = req.exchange or exch_u
+            rem_qty = max(0, int(req.quantity) - int(bo.filled_quantity))
+            if rem_qty <= 0:
+                bo.status = OrderStatus.FILLED
+                continue
+
+            meta = req.metadata or {}
+            tick_sz = float(meta.get("tick_size") or config.DEFAULT_TICK_SIZE)
+            lot_sz = max(1, int(meta.get("lot_size") or 1))
+            segment = str(meta.get("segment") or ("FUT" if ord_exch in {"NFO", "BFO", "MCX"} else "EQUITY"))
+            side_u = str(req.side or "BUY").strip().upper()
+            is_buy = side_u in {"BUY", "COVER"}
+
+            delta_qty = 0
+            exec_px = 0.0
+            fill_reason = ""
+
+            # 1) Resting SL / SL-M / STOP / STOP_LIMIT orders
+            if req.order_type in {"SL", "SL-M", "STOP", "STOP_LIMIT"} and req.trigger_price is not None and float(req.trigger_price) > 0:
+                trig = float(req.trigger_price)
+                triggered = (px_high >= trig) if is_buy else (px_low <= trig)
+                if not triggered:
+                    continue
+                stop_px = compute_stop_fill_price(
+                    trig,
+                    side_u,
+                    tick_size=tick_sz,
+                    slippage_bps=float(self._effective_sim_slippage_bps(req) or DEFAULT_REALISTIC_SLIPPAGE_BPS) if self.profile != "instant" else 0.0,
+                    spread_bps=self._effective_sim_spread_bps(),
+                    is_intraday=is_intraday,
+                    bar_low=px_low,
+                    bar_high=px_high,
+                )
+                # For SL / STOP_LIMIT, honor limit price band
+                if req.order_type in {"SL", "STOP_LIMIT"} and req.price is not None and float(req.price) > 0:
+                    lim = float(req.price)
+                    if (is_buy and stop_px > lim) or ((not is_buy) and stop_px < lim):
+                        # Triggered, check if market price traded within limit
+                        if (is_buy and px_low <= lim) or ((not is_buy) and px_high >= lim):
+                            stop_px = lim
+                        else:
+                            continue
+                delta_qty = rem_qty
+                exec_px = stop_px
+                fill_reason = "PAPER_STOP_TRIGGERED"
+
+            # 2) Resting LIMIT orders (or PARTIALLY_FILLED limit orders)
+            elif req.order_type == "LIMIT" and req.price is not None and float(req.price) > 0:
+                lim = float(req.price)
+                crossed = (px_low <= lim) if is_buy else (px_high >= lim)
+                if not crossed:
+                    continue
+                sim = simulate_order_fill(
+                    side_u,
+                    lim,
+                    rem_qty,
+                    symbol=req.symbol,
+                    exchange=ord_exch,
+                    segment=segment,
+                    tick_size=tick_sz,
+                    lot_size=lot_sz,
+                    slippage_bps=0.0,
+                    spread_bps=0.0,
+                    max_volume_participation_pct=0.0 if self.profile == "instant" else self.max_volume_participation_pct,
+                    bar_volume=volume,
+                    partial_fill_ratio=1.0 if self.profile == "instant" else self.partial_fill_ratio,
+                )
+                delta_qty = sim.filled_qty
+                # Limit fills at limit price or better (never worse than limit)
+                exec_px = min(lim, px_ltp) if (is_buy and px_ltp <= lim) else (max(lim, px_ltp) if ((not is_buy) and px_ltp >= lim) else lim)
+                fill_reason = "PAPER_LIMIT_CROSSED"
+
+            # 3) PARTIALLY_FILLED MARKET orders completing on subsequent ticks
+            elif bo.status == OrderStatus.PARTIALLY_FILLED:
+                sim = simulate_order_fill(
+                    side_u,
+                    px_ltp,
+                    rem_qty,
+                    symbol=req.symbol,
+                    exchange=ord_exch,
+                    segment=segment,
+                    tick_size=tick_sz,
+                    lot_size=lot_sz,
+                    slippage_bps=self._effective_sim_slippage_bps(req),
+                    spread_bps=self._effective_sim_spread_bps(),
+                    max_volume_participation_pct=0.0 if self.profile == "instant" else self.max_volume_participation_pct,
+                    bar_volume=volume,
+                    is_intraday=is_intraday,
+                    partial_fill_ratio=1.0 if self.profile == "instant" else self.partial_fill_ratio,
+                )
+                delta_qty = sim.filled_qty
+                exec_px = sim.fill_price
+                fill_reason = "PAPER_PARTIAL_CONTINUATION"
+
+            if delta_qty <= 0 or exec_px <= 0:
+                continue
+
+            prev_qty = int(bo.filled_quantity)
+            prev_avg = float(bo.average_fill_price or 0.0)
+            new_filled = min(int(req.quantity), prev_qty + delta_qty)
+            actual_delta = new_filled - prev_qty
+            if actual_delta <= 0:
+                continue
+            new_avg = ((prev_qty * prev_avg) + (actual_delta * exec_px)) / float(new_filled)
+            bo.filled_quantity = new_filled
+            bo.average_fill_price = round(new_avg, 4)
+            bo.status = OrderStatus.FILLED if new_filled >= int(req.quantity) else OrderStatus.PARTIALLY_FILLED
+            bo.updated_at = datetime.now(tz=IST_TZ)
+
+            self._trades.append(
+                ExecutionFill(
+                    fill_id=f"PF-{uuid.uuid4().hex[:10]}",
+                    order_id=bo.order_id,
+                    client_order_id=req.client_order_id,
+                    symbol=req.symbol,
+                    exchange=ord_exch,
+                    side=side_u,
+                    quantity=actual_delta,
+                    price=round(exec_px, 4),
+                    product=req.product,
+                )
+            )
+            self._apply_position_fill(req, ord_exch, actual_delta, exec_px)
+            events.append(
+                {
+                    "order_id": bo.order_id,
+                    "client_order_id": req.client_order_id,
+                    "symbol": req.symbol,
+                    "side": side_u,
+                    "delta_qty": actual_delta,
+                    "fill_price": round(exec_px, 4),
+                    "status": bo.status.value,
+                    "reason": fill_reason,
+                }
+            )
+        return events
+
+    def modify_order(
+        self,
+        order_id: str,
+        *,
+        quantity: Optional[int] = None,
+        price: Optional[float] = None,
+        trigger_price: Optional[float] = None,
+        order_type: Optional[str] = None,
+        validity: Optional[str] = None,
+    ) -> bool:
+        for o in self._orders:
+            if o.order_id == order_id and o.status.is_active:
+                if quantity is not None and int(quantity) > 0:
+                    o.request.quantity = int(quantity)
+                if price is not None:
+                    o.request.price = float(price)
+                if trigger_price is not None:
+                    o.request.trigger_price = float(trigger_price)
+                if order_type is not None:
+                    o.request.order_type = str(order_type).strip().upper()
+                if validity is not None:
+                    o.request.validity = str(validity).strip().upper()
+                o.updated_at = datetime.now(tz=IST_TZ)
+                return True
+        return False
 
     def cancel_order(self, order_id: str) -> bool:
         for o in self._orders:
@@ -404,6 +775,7 @@ class OrderManagementSystem:
                 client_order_id TEXT PRIMARY KEY,
                 broker_order_id TEXT DEFAULT '',
                 deployment_id TEXT DEFAULT '',
+                tenant_id TEXT DEFAULT '',
                 broker_id TEXT NOT NULL,
                 exec_mode TEXT NOT NULL,
                 symbol TEXT NOT NULL,
@@ -454,6 +826,11 @@ class OrderManagementSystem:
             CREATE INDEX IF NOT EXISTS idx_oms_events_order ON oms_order_events (client_order_id, recorded_at_ist);
             """
         )
+        # Idempotent migration for pre-existing databases lacking tenant_id
+        cols = {str(r["name"]) for r in conn.execute("PRAGMA table_info(oms_orders)").fetchall()}
+        if "tenant_id" not in cols:
+            conn.execute("ALTER TABLE oms_orders ADD COLUMN tenant_id TEXT DEFAULT ''")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_oms_orders_tenant ON oms_orders (tenant_id, status)")
         conn.commit()
 
     def _record_order_event(
@@ -584,21 +961,38 @@ class OrderManagementSystem:
         deployment_id: str,
         symbol: str,
         side: Optional[str] = None,
+        *,
+        exclude_protective_stops: bool = False,
     ) -> bool:
         """Return True if any non-terminal OMS order is working for (deployment_id, symbol[, side])."""
         sym_u = (symbol or "").strip().upper()
         dep = (deployment_id or "").strip()
         placeholders = ",".join("?" for _ in _ACTIVE_STATUSES)
-        sql = f"SELECT 1 FROM oms_orders WHERE deployment_id = ? AND symbol = ? AND status IN ({placeholders})"
+        sql = f"SELECT order_type, reason, metadata_json FROM oms_orders WHERE deployment_id = ? AND symbol = ? AND status IN ({placeholders})"
         params: List[Any] = [dep, sym_u, *_ACTIVE_STATUSES]
         if side:
             sql += " AND side = ?"
             params.append(side.strip().upper())
-        sql += " LIMIT 1"
         with self._lock:
             conn = self._connect()
-            row = conn.execute(sql, params).fetchone()
-        return row is not None
+            rows = conn.execute(sql, params).fetchall()
+        if not rows:
+            return False
+        if not exclude_protective_stops:
+            return True
+        for r in rows:
+            meta = _parse_meta(dict(r))
+            reason_u = str(r["reason"] or "").upper()
+            is_prot = bool(
+                meta.get("protective_stop")
+                or meta.get("broker_side_stop")
+                or reason_u.startswith("AUTO_PROTECTIVE_STOP")
+                or reason_u.startswith("PAUSE_TRANSFER_BROKER_STOP")
+                or reason_u.startswith("STARTUP_RECONCILE_STOP")
+            )
+            if not is_prot:
+                return True
+        return False
 
     def get_pending_exposure_inr(
         self,
@@ -626,31 +1020,118 @@ class OrderManagementSystem:
             total += qty * px
         return round(total, 2)
 
+    def get_order_by_broker_id(self, broker_order_id: str) -> Optional[Dict[str, Any]]:
+        oid = str(broker_order_id or "").strip()
+        if not oid:
+            return None
+        with self._lock:
+            conn = self._connect()
+            row = conn.execute(
+                "SELECT * FROM oms_orders WHERE broker_order_id = ? ORDER BY created_at_ist DESC LIMIT 1",
+                (oid,),
+            ).fetchone()
+            if row:
+                return dict(row)
+            # Check child slice IDs persisted in metadata_json
+            cand_rows = conn.execute(
+                "SELECT * FROM oms_orders WHERE metadata_json LIKE ? ORDER BY created_at_ist DESC LIMIT 20",
+                (f"%{oid}%",),
+            ).fetchall()
+            for r in cand_rows:
+                rec = dict(r)
+                meta = _parse_meta(rec)
+                if oid in [str(x) for x in (meta.get("slice_order_ids") or [])]:
+                    return rec
+        return None
+
     def list_orders(
         self,
         *,
         deployment_id: Optional[str] = None,
+        tenant_id: Optional[str] = None,
+        broker_id: Optional[str] = None,
+        symbol: Optional[str] = None,
+        side: Optional[str] = None,
         active_only: bool = False,
-        limit: int = 100,
+        limit: Optional[int] = 100,
     ) -> List[Dict[str, Any]]:
         clauses: List[str] = []
         params: List[Any] = []
         if deployment_id:
             clauses.append("deployment_id = ?")
             params.append(deployment_id)
+        if tenant_id is not None and str(tenant_id).strip() != "":
+            clauses.append("tenant_id = ?")
+            params.append(str(tenant_id).strip())
+        if broker_id:
+            clauses.append("broker_id = ?")
+            params.append(str(broker_id).strip().lower())
+        if symbol:
+            clauses.append("symbol = ?")
+            params.append(str(symbol).strip().upper())
+        if side:
+            clauses.append("side = ?")
+            params.append(str(side).strip().upper())
         if active_only:
             placeholders = ",".join("?" for _ in _ACTIVE_STATUSES)
             clauses.append(f"status IN ({placeholders})")
             params.extend(_ACTIVE_STATUSES)
         where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
-        params.append(max(1, int(limit)))
+        sql = f"SELECT * FROM oms_orders {where_sql} ORDER BY created_at_ist DESC"
+        if limit is not None:
+            sql += " LIMIT ?"
+            params.append(max(1, int(limit)))
         with self._lock:
             conn = self._connect()
-            rows = conn.execute(
-                f"SELECT * FROM oms_orders {where_sql} ORDER BY created_at_ist DESC LIMIT ?",
-                params,
-            ).fetchall()
+            rows = conn.execute(sql, params).fetchall()
         return [dict(r) for r in rows]
+
+    def _list_recent_unfilled_terminal_orders(
+        self,
+        *,
+        deployment_id: Optional[str] = None,
+        broker_id: Optional[str] = None,
+        watch_window_sec: float = 900.0,
+    ) -> List[Dict[str, Any]]:
+        """
+        Return recently terminal orders whose filled_quantity < quantity (CANCELLED /
+        REJECTED / EXPIRED) so reconcile_orders catches late exchange fills even if
+        an order was prematurely marked terminal before broker confirmation.
+        """
+        clauses = [
+            "status IN (?, ?, ?)",
+            "filled_quantity < quantity",
+        ]
+        params: List[Any] = [
+            OrderStatus.CANCELLED.value,
+            OrderStatus.REJECTED.value,
+            OrderStatus.EXPIRED.value,
+        ]
+        if deployment_id:
+            clauses.append("deployment_id = ?")
+            params.append(deployment_id)
+        if broker_id and broker_id != "paper":
+            clauses.append("broker_id = ?")
+            params.append(broker_id)
+        sql = f"SELECT * FROM oms_orders WHERE {' AND '.join(clauses)} ORDER BY updated_at_ist DESC"
+        with self._lock:
+            conn = self._connect()
+            rows = [dict(r) for r in conn.execute(sql, params).fetchall()]
+        if watch_window_sec <= 0:
+            return rows
+        now_dt = datetime.now(tz=IST_TZ)
+        out: List[Dict[str, Any]] = []
+        for rec in rows:
+            meta = _parse_meta(rec)
+            has_broker_touch = bool(str(rec.get("broker_order_id") or "").strip()) or bool(
+                meta.get("cancel_requested_at_ist") or meta.get("uncertain")
+            )
+            if not has_broker_touch:
+                continue
+            upd_dt = _parse_iso_ist(str(rec.get("updated_at_ist") or rec.get("created_at_ist") or ""))
+            if upd_dt is None or (now_dt - upd_dt).total_seconds() <= watch_window_sec:
+                out.append(rec)
+        return out
 
     def list_fills(self, deployment_id: Optional[str] = None, limit: int = 100) -> List[Dict[str, Any]]:
         with self._lock:
@@ -708,6 +1189,7 @@ class OrderManagementSystem:
         broker: BrokerBase,
         *,
         deployment_id: str = "",
+        tenant_id: str = "",
         exec_mode: str = "live_auto",
         reason: str = "",
         reference_price: float = 0.0,
@@ -727,7 +1209,10 @@ class OrderManagementSystem:
             if broker_tag and not req.tag:
                 req.tag = broker_tag
             meta = dict(req.metadata or {})
+            eff_tenant = str(tenant_id or meta.get("tenant_id") or "").strip()
             meta["broker_tag"] = broker_tag
+            if eff_tenant:
+                meta["tenant_id"] = eff_tenant
             meta["uncertain"] = False
             meta["needs_manual_intervention"] = False
 
@@ -757,6 +1242,7 @@ class OrderManagementSystem:
                 "client_order_id": req.client_order_id,
                 "broker_order_id": "",
                 "deployment_id": deployment_id,
+                "tenant_id": eff_tenant,
                 "broker_id": broker.name,
                 "exec_mode": exec_mode,
                 "symbol": req.symbol,
@@ -785,17 +1271,18 @@ class OrderManagementSystem:
                 cur = conn.execute(
                     """
                     INSERT OR IGNORE INTO oms_orders (
-                        client_order_id, broker_order_id, deployment_id, broker_id, exec_mode,
+                        client_order_id, broker_order_id, deployment_id, tenant_id, broker_id, exec_mode,
                         symbol, exchange, side, transaction_type, product, order_type,
                         quantity, filled_quantity, pending_quantity, average_fill_price,
                         limit_price, status, reason, rejection_reason, metadata_json,
                         created_at_ist, updated_at_ist
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         order_rec["client_order_id"],
                         order_rec["broker_order_id"],
                         order_rec["deployment_id"],
+                        order_rec["tenant_id"],
                         order_rec["broker_id"],
                         order_rec["exec_mode"],
                         order_rec["symbol"],
@@ -1021,43 +1508,605 @@ class OrderManagementSystem:
                 ),
             )
 
+    @staticmethod
+    def _slice_ids_for_record(rec: Dict[str, Any], bo: Optional[BrokerOrder] = None) -> List[str]:
+        """Return deduplicated list of all broker order IDs belonging to an OMS order (including auto-slices)."""
+        meta = _parse_meta(rec)
+        seen: Set[str] = set()
+        out: List[str] = []
+        candidates: List[Any] = [rec.get("broker_order_id"), *(meta.get("slice_order_ids") or [])]
+        if bo is not None:
+            candidates.extend(getattr(bo, "all_order_ids", None) or [getattr(bo, "order_id", "")])
+        for item in candidates:
+            s = str(item or "").strip()
+            if s and s not in seen:
+                seen.add(s)
+                out.append(s)
+        return out
+
+    @staticmethod
+    def _aggregate_slice_snapshots(
+        rec: Dict[str, Any],
+        slices: Sequence[BrokerOrder],
+    ) -> Tuple[BrokerOrder, List[Dict[str, Any]]]:
+        """
+        Aggregate multiple broker child orders (e.g., Upstox auto-sliced orders sharing
+        a client tag or returned in `order_ids`) into one canonical BrokerOrder snapshot.
+        Sums filled quantities, computes weighted average fill price, and derives combined status.
+        """
+        ordered = list(slices)
+        primary = ordered[0]
+        total_qty = int(rec.get("quantity") or 0) or sum(int(getattr(s.request, "quantity", 0) or 0) for s in ordered)
+        all_ids: List[str] = []
+        seen_ids: Set[str] = set()
+        total_filled = 0
+        weighted_val = 0.0
+        weighted_qty = 0
+        statuses: List[OrderStatus] = []
+        rejection_reasons: List[str] = []
+        slice_summaries: List[Dict[str, Any]] = []
+
+        for s in ordered:
+            for sid in (getattr(s, "all_order_ids", None) or [s.order_id]):
+                sid_s = str(sid or "").strip()
+                if sid_s and sid_s not in seen_ids:
+                    seen_ids.add(sid_s)
+                    all_ids.append(sid_s)
+            st = s.status if isinstance(s.status, OrderStatus) else OrderStatus(str(s.status).upper())
+            statuses.append(st)
+            s_qty = int(getattr(s.request, "quantity", 0) or 0)
+            s_filled = max(0, int(s.filled_quantity or 0))
+            if st == OrderStatus.FILLED and s_filled == 0 and s_qty > 0:
+                s_filled = s_qty
+            total_filled += s_filled
+            s_avg = float(s.average_fill_price or 0.0)
+            if s_filled > 0 and s_avg > 0:
+                weighted_val += s_filled * s_avg
+                weighted_qty += s_filled
+            if s.rejection_reason:
+                rejection_reasons.append(str(s.rejection_reason))
+            slice_summaries.append(
+                {
+                    "order_id": str(s.order_id or ""),
+                    "quantity": s_qty,
+                    "filled_quantity": s_filled,
+                    "average_fill_price": round(s_avg, 4) if s_avg > 0 else 0.0,
+                    "status": st.value,
+                    "rejection_reason": str(s.rejection_reason or ""),
+                }
+            )
+
+        total_filled = min(total_qty, total_filled) if total_qty > 0 else total_filled
+        avg_px = (weighted_val / float(weighted_qty)) if weighted_qty > 0 else None
+
+        if total_qty > 0 and total_filled >= total_qty:
+            agg_status = OrderStatus.FILLED
+        elif any(st.is_active for st in statuses):
+            if total_filled > 0:
+                agg_status = OrderStatus.PARTIALLY_FILLED
+            elif any(st == OrderStatus.CANCEL_PENDING for st in statuses):
+                agg_status = OrderStatus.CANCEL_PENDING
+            elif any(st == OrderStatus.OPEN for st in statuses):
+                agg_status = OrderStatus.OPEN
+            else:
+                agg_status = OrderStatus.PENDING
+        else:
+            # All slices are terminal and total_filled < total_qty
+            if all(st == OrderStatus.REJECTED for st in statuses) and total_filled == 0:
+                agg_status = OrderStatus.REJECTED
+            elif any(st == OrderStatus.CANCELLED for st in statuses):
+                agg_status = OrderStatus.CANCELLED
+            elif any(st == OrderStatus.EXPIRED for st in statuses):
+                agg_status = OrderStatus.EXPIRED
+            elif total_filled > 0:
+                agg_status = OrderStatus.CANCELLED
+            else:
+                agg_status = statuses[0] if statuses else OrderStatus.CANCELLED
+
+        composite = BrokerOrder(
+            order_id=all_ids[0] if all_ids else str(primary.order_id),
+            request=primary.request,
+            status=agg_status,
+            filled_quantity=total_filled,
+            average_fill_price=round(avg_px, 4) if avg_px is not None else None,
+            rejection_reason="; ".join(rejection_reasons[:3]),
+            raw={"aggregated_slices": slice_summaries, "order_ids": all_ids, "is_sliced": len(all_ids) > 1},
+            order_ids=all_ids,
+        )
+        return composite, slice_summaries
+
+    def cancel_order(
+        self,
+        order_identifier: str,
+        broker: BrokerBase,
+        *,
+        reason: str = "Operator cancel",
+        actor: str = "operator",
+        confirm_from_broker: bool = False,
+        on_fill: Optional[Callable[[Dict[str, Any], int, float], None]] = None,
+    ) -> Dict[str, Any]:
+        """
+        Cancel a working OMS order (including ALL child slices for auto-sliced orders).
+
+        Transitions the order to `CANCEL_PENDING` (non-terminal) rather than `CANCELLED`
+        so a concurrent exchange fill racing the cancel is still tracked and applied on
+        the next reconciliation snapshot.
+        """
+        ident = str(order_identifier or "").strip()
+        if not ident:
+            raise ValueError("order_identifier is required to cancel an order.")
+
+        with self._lock:
+            rec = self.get_order_by_client_id(ident) or self.get_order_by_broker_id(ident)
+            if rec is None:
+                raise ValueError(f"OMS order '{ident}' not found.")
+
+            current_status = OrderStatus(str(rec.get("status") or OrderStatus.VALIDATED.value).upper())
+            if current_status in _TERMINAL_STATUSES:
+                return {
+                    "ok": False,
+                    "already_terminal": True,
+                    "client_order_id": rec["client_order_id"],
+                    "broker_order_id": rec.get("broker_order_id") or "",
+                    "status": current_status.value,
+                    "detail": f"Order is already terminal ({current_status.value}).",
+                }
+
+            meta = _parse_meta(rec)
+            slice_ids = self._slice_ids_for_record(rec)
+            broker_tag = str(meta.get("broker_tag") or make_broker_tag(rec["client_order_id"], max_len=20))
+
+            # Discover any additional active child slices on the broker sharing this tag
+            try:
+                for bo in list(broker.get_orders() or []):
+                    bo_cid = str(getattr(bo.request, "client_order_id", "") or "").strip()
+                    bo_tag = str(getattr(bo.request, "tag", "") or "").strip()
+                    bo_raw_tag = str((getattr(bo, "raw", None) or {}).get("tag") or "").strip()
+                    if bo_cid == rec["client_order_id"] or (broker_tag and (bo_tag == broker_tag or bo_raw_tag == broker_tag)):
+                        for sid in (getattr(bo, "all_order_ids", None) or [bo.order_id]):
+                            sid_s = str(sid or "").strip()
+                            if sid_s and sid_s not in slice_ids:
+                                slice_ids.append(sid_s)
+            except Exception as exc:
+                logger.warning("OMS cancel_order slice discovery note for %s: %s", rec["client_order_id"], exc)
+
+            if not slice_ids:
+                # Never dispatched with a broker_order_id (e.g., still VALIDATED/uncertain)
+                prev_status = rec["status"]
+                meta["cancel_requested_at_ist"] = _now_ist()
+                meta["cancel_reason"] = reason
+                meta["cancel_actor"] = actor
+                rec["metadata_json"] = json.dumps(meta)
+                rec["status"] = OrderStatus.CANCEL_PENDING.value
+                rec["updated_at_ist"] = _now_ist()
+                self._update_order_db(rec)
+                self._record_order_event(
+                    client_order_id=rec["client_order_id"],
+                    broker_order_id="",
+                    from_status=prev_status,
+                    to_status=OrderStatus.CANCEL_PENDING.value,
+                    event_type="CANCEL_REQUESTED_NO_BROKER_ID",
+                    detail=f"Cancel requested by {actor} ({reason}); awaiting tag reconciliation.",
+                )
+                return {
+                    "ok": False,
+                    "cancel_requested": True,
+                    "client_order_id": rec["client_order_id"],
+                    "broker_order_id": "",
+                    "slice_ids": [],
+                    "cancelled_slices": [],
+                    "failed_slices": [],
+                    "status": rec["status"],
+                    "detail": "No broker_order_id recorded yet; marked CANCEL_PENDING pending tag reconciliation.",
+                }
+
+            cancelled_slices: List[str] = []
+            failed_slices: List[Dict[str, str]] = []
+            for sid in slice_ids:
+                try:
+                    ok_slice = bool(broker.cancel_order(sid))
+                    if ok_slice:
+                        cancelled_slices.append(sid)
+                    else:
+                        failed_slices.append({"order_id": sid, "error": "Broker returned False"})
+                except Exception as exc:
+                    logger.error(
+                        "OMS cancel_order broker error for client_order_id=%s slice=%s: %s",
+                        rec["client_order_id"],
+                        sid,
+                        exc,
+                        exc_info=True,
+                    )
+                    failed_slices.append({"order_id": sid, "error": str(exc)})
+
+            prev_status = rec["status"]
+            meta["slice_order_ids"] = slice_ids
+            meta["is_sliced"] = len(slice_ids) > 1
+            meta["cancel_requested_at_ist"] = _now_ist()
+            meta["cancel_reason"] = reason
+            meta["cancel_actor"] = actor
+            meta["cancel_ack_slices"] = cancelled_slices
+            if failed_slices:
+                meta["cancel_failed_slices"] = failed_slices
+            rec["metadata_json"] = json.dumps(meta)
+            # Stay NON-TERMINAL (CANCEL_PENDING) until broker confirms CANCELLED (or late FILLED!)
+            rec["status"] = OrderStatus.CANCEL_PENDING.value
+            rec["updated_at_ist"] = _now_ist()
+            self._update_order_db(rec)
+            self._record_order_event(
+                client_order_id=rec["client_order_id"],
+                broker_order_id=rec.get("broker_order_id") or "",
+                from_status=prev_status,
+                to_status=OrderStatus.CANCEL_PENDING.value,
+                event_type="CANCEL_REQUESTED",
+                detail=(
+                    f"Cancel sent by {actor} ({reason}): ack={len(cancelled_slices)}/{len(slice_ids)} slice(s)"
+                    + (f"; failed={failed_slices}" if failed_slices else "")
+                ),
+            )
+            self._audit.log(
+                event_type="OMS_ORDER_CANCEL_REQUESTED",
+                actor=actor,
+                payload={
+                    "client_order_id": rec["client_order_id"],
+                    "broker_order_id": rec.get("broker_order_id") or "",
+                    "deployment_id": rec.get("deployment_id") or "",
+                    "tenant_id": rec.get("tenant_id") or "",
+                    "broker": broker.name,
+                    "symbol": rec["symbol"],
+                    "side": rec["side"],
+                    "reason": reason,
+                    "slice_ids": slice_ids,
+                    "cancelled_slices": cancelled_slices,
+                    "failed_slices": failed_slices,
+                    "status": rec["status"],
+                },
+            )
+
+            reconcile_summary: Optional[Dict[str, Any]] = None
+            if confirm_from_broker:
+                reconcile_summary = self.reconcile_orders(
+                    broker,
+                    deployment_id=rec.get("deployment_id") or None,
+                    on_fill=on_fill,
+                )
+                refreshed = self.get_order_by_client_id(rec["client_order_id"])
+                if refreshed:
+                    rec = refreshed
+
+            return {
+                "ok": len(cancelled_slices) > 0 and len(failed_slices) == 0,
+                "cancel_requested": True,
+                "client_order_id": rec["client_order_id"],
+                "broker_order_id": rec.get("broker_order_id") or "",
+                "slice_ids": slice_ids,
+                "cancelled_slices": cancelled_slices,
+                "failed_slices": failed_slices,
+                "status": rec["status"],
+                "reconcile": reconcile_summary,
+            }
+
+    def modify_order(
+        self,
+        order_identifier: str,
+        broker: BrokerBase,
+        *,
+        quantity: Optional[int] = None,
+        price: Optional[float] = None,
+        trigger_price: Optional[float] = None,
+        order_type: Optional[str] = None,
+        reason: str = "Trailing stop ratchet",
+        actor: str = "deploy_engine",
+    ) -> Dict[str, Any]:
+        """Modify an active OMS order on the broker (e.g. trailing protective stop ratchet)."""
+        ident = str(order_identifier or "").strip()
+        if not ident:
+            return {"ok": False, "detail": "order_identifier is required."}
+        with self._lock:
+            rec = self.get_order_by_client_id(ident) or self.get_order_by_broker_id(ident)
+            if rec is None:
+                return {"ok": False, "detail": f"OMS order '{ident}' not found."}
+            cur_st = OrderStatus(str(rec.get("status") or OrderStatus.VALIDATED.value).upper())
+            if cur_st in _TERMINAL_STATUSES:
+                return {
+                    "ok": False,
+                    "already_terminal": True,
+                    "status": cur_st.value,
+                    "detail": f"Cannot modify terminal order ({cur_st.value}).",
+                }
+            oid = str(rec.get("broker_order_id") or "").strip()
+            if not oid:
+                return {"ok": False, "detail": "Order has no broker_order_id yet."}
+            ok = False
+            err_detail = ""
+            try:
+                ok = bool(
+                    broker.modify_order(
+                        oid,
+                        quantity=quantity,
+                        price=price,
+                        trigger_price=trigger_price,
+                        order_type=order_type,
+                    )
+                )
+                if not ok:
+                    err_detail = "Broker modify_order returned False"
+            except Exception as exc:
+                logger.error("OMS modify_order failed for %s (broker_id=%s): %s", rec["client_order_id"], oid, exc, exc_info=True)
+                err_detail = str(exc)
+
+            if ok:
+                meta = _parse_meta(rec)
+                if quantity is not None and int(quantity) > 0:
+                    rec["quantity"] = int(quantity)
+                    rec["pending_quantity"] = max(0, int(quantity) - int(rec.get("filled_quantity") or 0))
+                if price is not None:
+                    rec["limit_price"] = float(price)
+                    meta["limit_price"] = float(price)
+                if trigger_price is not None:
+                    meta["trigger_price"] = float(trigger_price)
+                if order_type is not None:
+                    rec["order_type"] = str(order_type).strip().upper()
+                meta["last_modified_at_ist"] = _now_ist()
+                meta["last_modify_reason"] = reason
+                rec["metadata_json"] = json.dumps(meta)
+                rec["updated_at_ist"] = _now_ist()
+                self._update_order_db(rec)
+                self._record_order_event(
+                    client_order_id=rec["client_order_id"],
+                    broker_order_id=oid,
+                    from_status=rec["status"],
+                    to_status=rec["status"],
+                    event_type="ORDER_MODIFIED",
+                    detail=f"Modified by {actor} ({reason}): qty={quantity}, price={price}, trigger={trigger_price}",
+                )
+            return {
+                "ok": ok,
+                "client_order_id": rec["client_order_id"],
+                "broker_order_id": oid,
+                "status": rec["status"],
+                "trigger_price": trigger_price,
+                "price": price,
+                "detail": err_detail or "Modified",
+            }
+
+    def cancel_all(
+        self,
+        broker: BrokerBase,
+        *,
+        deployment_id: Optional[str] = None,
+        tenant_id: Optional[str] = None,
+        broker_id: Optional[str] = None,
+        symbol: Optional[str] = None,
+        side: Optional[str] = None,
+        reason: str = "Cancel all working orders",
+        actor: str = "operator",
+        include_untracked_broker_orders: bool = False,
+        confirm_from_broker: bool = False,
+        on_fill: Optional[Callable[[Dict[str, Any], int, float], None]] = None,
+    ) -> Dict[str, Any]:
+        """
+        Cancel ALL active OMS orders matching the requested scope (deployment, tenant,
+        broker, symbol, or global). Never truncates at 250 orders; cancels every slice.
+        Optionally also cancels untracked live broker orders (used by Kill Switch).
+        """
+        with self._lock:
+            eff_broker_filter = broker_id or (None if broker.name == "paper" else broker.name)
+            active_orders = self.list_orders(
+                deployment_id=deployment_id,
+                tenant_id=tenant_id,
+                broker_id=eff_broker_filter,
+                symbol=symbol,
+                side=side,
+                active_only=True,
+                limit=None,
+            )
+            matching = [
+                rec
+                for rec in active_orders
+                if rec["broker_id"] == broker.name or broker.name == "paper"
+            ]
+
+            results: List[Dict[str, Any]] = []
+            attempted_broker_oids: Set[str] = set()
+            cancelled_orders = 0
+            cancelled_slices_total = 0
+            failed: List[Dict[str, Any]] = []
+
+            for rec in matching:
+                res = self.cancel_order(
+                    rec["client_order_id"],
+                    broker,
+                    reason=reason,
+                    actor=actor,
+                    confirm_from_broker=False,
+                )
+                results.append(res)
+                for sid in res.get("slice_ids") or []:
+                    attempted_broker_oids.add(str(sid))
+                if rec.get("broker_order_id"):
+                    attempted_broker_oids.add(str(rec["broker_order_id"]))
+                cancelled_slices_total += len(res.get("cancelled_slices") or [])
+                if res.get("ok"):
+                    cancelled_orders += 1
+                elif res.get("failed_slices") or not res.get("already_terminal"):
+                    failed.append(
+                        {
+                            "client_order_id": rec["client_order_id"],
+                            "broker_order_id": rec.get("broker_order_id") or "",
+                            "failed_slices": res.get("failed_slices") or [],
+                            "detail": res.get("detail") or "",
+                        }
+                    )
+
+            # For global emergency cancel (Kill Switch), also cancel any untracked active orders on broker
+            untracked_cancelled: List[str] = []
+            untracked_failed: List[Dict[str, str]] = []
+            if include_untracked_broker_orders and not any([deployment_id, tenant_id, symbol, side]):
+                try:
+                    for bo in list(broker.get_orders() or []):
+                        st = bo.status if isinstance(bo.status, OrderStatus) else OrderStatus(str(bo.status).upper())
+                        if st.is_terminal:
+                            continue
+                        for sid in (getattr(bo, "all_order_ids", None) or [bo.order_id]):
+                            sid_s = str(sid or "").strip()
+                            if not sid_s or sid_s in attempted_broker_oids:
+                                continue
+                            attempted_broker_oids.add(sid_s)
+                            try:
+                                if broker.cancel_order(sid_s):
+                                    untracked_cancelled.append(sid_s)
+                                    cancelled_slices_total += 1
+                                else:
+                                    untracked_failed.append({"order_id": sid_s, "error": "Broker returned False"})
+                            except Exception as exc:
+                                logger.error(
+                                    "OMS cancel_all untracked broker cancel failed for order_id=%s: %s",
+                                    sid_s,
+                                    exc,
+                                    exc_info=True,
+                                )
+                                untracked_failed.append({"order_id": sid_s, "error": str(exc)})
+                except Exception as exc:
+                    logger.warning("OMS cancel_all untracked broker order scan failed: %s", exc)
+
+            reconcile_res: Optional[Dict[str, Any]] = None
+            if confirm_from_broker and (matching or untracked_cancelled):
+                reconcile_res = self.reconcile_orders(
+                    broker,
+                    deployment_id=deployment_id,
+                    on_fill=on_fill,
+                )
+
+            scope = {
+                "deployment_id": deployment_id,
+                "tenant_id": tenant_id,
+                "broker_id": broker.name,
+                "symbol": symbol,
+                "side": side,
+            }
+            summary = {
+                "ok": len(failed) == 0 and len(untracked_failed) == 0,
+                "scope": scope,
+                "attempted": len(matching),
+                "cancel_requested": len(results),
+                "cancelled_orders": cancelled_orders,
+                "cancelled_slices": cancelled_slices_total,
+                "untracked_cancelled": untracked_cancelled,
+                "failed": failed,
+                "untracked_failed": untracked_failed,
+                "orders": results,
+                "reconcile": reconcile_res,
+                "cancelled_at_ist": _now_ist(),
+            }
+            self._audit.log(
+                event_type="OMS_CANCEL_ALL",
+                actor=actor,
+                payload={
+                    "scope": scope,
+                    "reason": reason,
+                    "attempted": len(matching),
+                    "cancelled_orders": cancelled_orders,
+                    "cancelled_slices": cancelled_slices_total,
+                    "untracked_cancelled_count": len(untracked_cancelled),
+                    "failed_count": len(failed) + len(untracked_failed),
+                },
+            )
+            return summary
+
     def _apply_broker_snapshot_locked(
         self,
         rec: Dict[str, Any],
         bo: BrokerOrder,
         *,
         order_trades: Optional[Sequence[ExecutionFill]] = None,
+        slice_summaries: Optional[List[Dict[str, Any]]] = None,
     ) -> Tuple[int, float]:
         current_status = OrderStatus(str(rec.get("status") or OrderStatus.VALIDATED.value).upper())
-        # STRICT STATE TRANSITION INVARIANT: terminal states can NEVER be reopened!
-        if current_status in _TERMINAL_STATUSES:
-            logger.debug(
-                "Ignoring broker snapshot for terminal order %s (current=%s, incoming=%s).",
-                rec["client_order_id"],
-                current_status.value,
-                bo.status,
-            )
-            return 0, 0.0
-
         prev_filled = int(rec.get("filled_quantity") or 0)
         prev_avg_px = float(rec.get("average_fill_price") or 0.0)
         total_qty = int(rec["quantity"])
         new_status = bo.status if isinstance(bo.status, OrderStatus) else OrderStatus(str(bo.status).upper())
 
-        if bo.order_id:
+        # Compute broker-reported filled quantity BEFORE checking terminal status so a
+        # late fill (or cancel-raced-fill) on a prematurely terminal order is NEVER dropped!
+        new_trade_fills: List[ExecutionFill] = []
+        if order_trades:
+            recorded_ids = self._recorded_fill_ids(rec["client_order_id"])
+            for tr in order_trades:
+                if tr.fill_id and tr.fill_id not in recorded_ids and int(tr.quantity) > 0 and float(tr.price) > 0:
+                    new_trade_fills.append(tr)
+
+        reported_filled = max(0, min(total_qty, int(bo.filled_quantity or 0)))
+        if new_status == OrderStatus.FILLED and reported_filled == 0:
+            reported_filled = total_qty
+        # Monotonic filled_quantity: never shrink due to stale broker snapshots!
+        effective_filled = max(prev_filled, reported_filled)
+        if new_trade_fills:
+            trades_qty_sum = sum(int(t.quantity) for t in new_trade_fills)
+            effective_filled = min(total_qty, max(effective_filled, trades_qty_sum))
+
+        delta_qty = max(0, effective_filled - prev_filled)
+        is_late_fill_after_terminal = current_status in _TERMINAL_STATUSES and delta_qty > 0
+
+        # STRICT STATE TRANSITION INVARIANT: stale snapshots with NO new fill delta can
+        # NEVER reopen a terminal order; ONLY a verified higher filled_quantity (late fill)
+        # is processed so an exchange fill is never lost as an untracked position.
+        if current_status in _TERMINAL_STATUSES and not is_late_fill_after_terminal:
+            logger.debug(
+                "Ignoring stale broker snapshot for terminal order %s (current=%s, incoming=%s, filled=%s/%s).",
+                rec["client_order_id"],
+                current_status.value,
+                new_status.value,
+                reported_filled,
+                prev_filled,
+            )
+            return 0, 0.0
+
+        # Persist primary broker_order_id plus ALL slice_order_ids
+        all_slice_ids = self._slice_ids_for_record(rec, bo)
+        if bo.order_id and not rec.get("broker_order_id"):
             rec["broker_order_id"] = str(bo.order_id)
+        elif bo.order_id and (not all_slice_ids or str(bo.order_id) == all_slice_ids[0]):
+            rec["broker_order_id"] = str(bo.order_id)
+        elif all_slice_ids and not rec.get("broker_order_id"):
+            rec["broker_order_id"] = all_slice_ids[0]
+
+        meta = _parse_meta(rec)
+        meta_dirty = False
+        if all_slice_ids and meta.get("slice_order_ids") != all_slice_ids:
+            meta["slice_order_ids"] = all_slice_ids
+            meta["is_sliced"] = len(all_slice_ids) > 1
+            meta_dirty = True
+        if slice_summaries is not None:
+            meta["slices"] = slice_summaries
+            meta_dirty = True
 
         # Clear uncertain marker once matched to a real broker snapshot
-        meta = _parse_meta(rec)
         if meta.get("uncertain"):
             meta["uncertain"] = False
             meta["recovered_at_ist"] = _now_ist()
-            rec["metadata_json"] = json.dumps(meta)
+            meta_dirty = True
             if str(rec.get("rejection_reason") or "").startswith("Submission uncertain"):
                 rec["rejection_reason"] = ""
 
+        is_cancel_race_fill = current_status == OrderStatus.CANCEL_PENDING and delta_qty > 0
+        if is_late_fill_after_terminal:
+            meta["late_fill_detected"] = True
+            meta["late_fill_from_status"] = current_status.value
+            meta["late_fill_at_ist"] = _now_ist()
+            meta["late_fill_delta_qty"] = int(meta.get("late_fill_delta_qty") or 0) + delta_qty
+            meta_dirty = True
+        if is_cancel_race_fill:
+            meta["cancel_raced_fill"] = True
+            meta["cancel_raced_fill_at_ist"] = _now_ist()
+            meta_dirty = True
+
+        if meta_dirty:
+            rec["metadata_json"] = json.dumps(meta)
+
         # Rejections cannot override an order that already received partial fills
-        if new_status == OrderStatus.REJECTED and prev_filled == 0:
+        if new_status == OrderStatus.REJECTED and prev_filled == 0 and delta_qty == 0:
             if new_status not in _ALLOWED_TRANSITIONS.get(current_status, set()):
                 return 0, 0.0
             rec["status"] = OrderStatus.REJECTED.value
@@ -1065,6 +2114,14 @@ class OrderManagementSystem:
             rec["pending_quantity"] = 0
             rec["updated_at_ist"] = _now_ist()
             self._update_order_db(rec)
+            self._record_order_event(
+                client_order_id=rec["client_order_id"],
+                broker_order_id=rec["broker_order_id"],
+                from_status=current_status.value,
+                to_status=OrderStatus.REJECTED.value,
+                event_type="BROKER_REJECTED",
+                detail=rec["rejection_reason"],
+            )
             self._audit.log(
                 event_type="OMS_ORDER_REJECTED",
                 actor="oms",
@@ -1086,26 +2143,6 @@ class OrderManagementSystem:
                 )
             return 0, 0.0
 
-        # Check broker trade book fills matched by broker_order_id for exact per-fill pricing
-        new_trade_fills: List[ExecutionFill] = []
-        if order_trades:
-            recorded_ids = self._recorded_fill_ids(rec["client_order_id"])
-            for tr in order_trades:
-                if tr.fill_id and tr.fill_id not in recorded_ids and int(tr.quantity) > 0 and float(tr.price) > 0:
-                    new_trade_fills.append(tr)
-
-        reported_filled = max(0, min(total_qty, int(bo.filled_quantity or 0)))
-        if new_status == OrderStatus.FILLED and reported_filled == 0:
-            reported_filled = total_qty
-        # Monotonic filled_quantity: never shrink due to stale broker snapshots!
-        effective_filled = max(prev_filled, reported_filled)
-        if new_trade_fills:
-            trades_qty_sum = sum(int(t.quantity) for t in new_trade_fills)
-            # If broker returns full order trades (not just unseen ones), effective_filled
-            # is bounded by max(effective_filled, trades_qty_sum) when prior fills lacked trade IDs.
-            effective_filled = min(total_qty, max(effective_filled, trades_qty_sum))
-
-        delta_qty = max(0, effective_filled - prev_filled)
         reported_avg_px = float(bo.average_fill_price or 0.0)
 
         # Isolate only the incremental trade fills corresponding to delta_qty
@@ -1148,11 +2185,18 @@ class OrderManagementSystem:
             final_status = OrderStatus.FILLED
         elif effective_filled > 0 and new_status not in {OrderStatus.CANCELLED, OrderStatus.EXPIRED}:
             final_status = OrderStatus.PARTIALLY_FILLED
+        elif current_status == OrderStatus.CANCEL_PENDING and new_status in {OrderStatus.OPEN, OrderStatus.PENDING, OrderStatus.SUBMITTED}:
+            # Keep CANCEL_PENDING while broker still shows order open after cancel request
+            final_status = OrderStatus.CANCEL_PENDING
         else:
             final_status = new_status
 
-        # Validate state transition legality
-        if final_status != current_status and final_status not in _ALLOWED_TRANSITIONS.get(current_status, set()):
+        # Validate state transition legality (late fills after terminal are explicitly allowed for safety)
+        if (
+            not is_late_fill_after_terminal
+            and final_status != current_status
+            and final_status not in _ALLOWED_TRANSITIONS.get(current_status, set())
+        ):
             logger.debug(
                 "Blocked illegal OMS state transition %s -> %s for %s",
                 current_status.value,
@@ -1175,12 +2219,21 @@ class OrderManagementSystem:
         rec["updated_at_ist"] = _now_ist()
         self._update_order_db(rec)
         if final_status != current_status or delta_qty > 0:
+            ev_type = (
+                "LATE_FILL_AFTER_TERMINAL"
+                if is_late_fill_after_terminal
+                else (
+                    "CANCEL_RACE_FILL"
+                    if is_cancel_race_fill
+                    else ("FILL_DELTA" if delta_qty > 0 else "BROKER_STATUS_UPDATE")
+                )
+            )
             self._record_order_event(
                 client_order_id=rec["client_order_id"],
                 broker_order_id=rec["broker_order_id"],
                 from_status=current_status.value,
                 to_status=final_status.value,
-                event_type="FILL_DELTA" if delta_qty > 0 else "BROKER_STATUS_UPDATE",
+                event_type=ev_type,
                 detail=(
                     f"filled +{delta_qty} ({effective_filled}/{total_qty}) @ {fill_px:.4f}"
                     if delta_qty > 0
@@ -1195,11 +2248,16 @@ class OrderManagementSystem:
             else:
                 self._record_fill_db(rec, delta_qty, fill_px)
             self._audit.log(
-                event_type="OMS_ORDER_FILL_DELTA",
+                event_type=(
+                    "OMS_LATE_FILL_DETECTED"
+                    if is_late_fill_after_terminal
+                    else ("OMS_CANCEL_RACE_FILL" if is_cancel_race_fill else "OMS_ORDER_FILL_DELTA")
+                ),
                 actor="oms",
                 payload={
                     "client_order_id": rec["client_order_id"],
                     "broker_order_id": rec["broker_order_id"],
+                    "slice_order_ids": all_slice_ids,
                     "deployment_id": rec["deployment_id"],
                     "symbol": rec["symbol"],
                     "exchange": rec["exchange"],
@@ -1208,13 +2266,31 @@ class OrderManagementSystem:
                     "filled_total": effective_filled,
                     "order_qty": total_qty,
                     "fill_price": round(fill_px, 4),
+                    "from_status": current_status.value,
                     "status": final_status.value,
+                    "late_fill_after_terminal": is_late_fill_after_terminal,
+                    "cancel_raced_fill": is_cancel_race_fill,
                 },
             )
+            if is_late_fill_after_terminal:
+                logger.warning(
+                    "CRITICAL LATE FILL RECOVERED: order=%s was %s locally but broker reported +%d filled (%d/%d @ %.4f); position updated.",
+                    rec["client_order_id"],
+                    current_status.value,
+                    delta_qty,
+                    effective_filled,
+                    total_qty,
+                    fill_px,
+                )
             if rec["exec_mode"] != "paper":
+                title_prefix = (
+                    "LATE FILL RECOVERED"
+                    if is_late_fill_after_terminal
+                    else ("CANCEL RACED FILL" if is_cancel_race_fill else "FILL")
+                )
                 self._notifier.notify_event(
                     "FILL",
-                    f"{rec['side']} {delta_qty}/{total_qty} {rec['exchange']}:{rec['symbol']} @ ₹{fill_px:,.2f}",
+                    f"{title_prefix}: {rec['side']} {delta_qty}/{total_qty} {rec['exchange']}:{rec['symbol']} @ ₹{fill_px:,.2f}",
                     [f"Status: {final_status.value}", f"Order ID: {rec['broker_order_id']}"],
                 )
         return delta_qty, fill_px
@@ -1225,31 +2301,47 @@ class OrderManagementSystem:
         *,
         deployment_id: Optional[str] = None,
         on_fill: Optional[Callable[[Dict[str, Any], int, float], None]] = None,
+        late_fill_watch_sec: float = 900.0,
     ) -> Dict[str, Any]:
         """
-        Reconcile all non-terminal OMS orders for `broker` against the authoritative
-        live `broker.get_orders()` & `broker.get_trades()` snapshots.
-        Also recovers uncertain submissions via `broker.find_order_by_tag()` and
-        alerts on stale unmatched SUBMITTED orders.
+        Reconcile ALL non-terminal OMS orders (no 250-order cap) plus recently terminal
+        non-fully-filled orders (to catch late exchange fills racing cancel/reject) for
+        `broker` against the authoritative `broker.get_orders()` & `broker.get_trades()`.
+
+        Slice-aware: groups all broker orders sharing a client tag / `slice_order_ids`
+        and sums fills across every child slice rather than last-wins overwrites.
         """
         with self._lock:
-            active_orders = self.list_orders(deployment_id=deployment_id, active_only=True, limit=250)
+            # Query ALL active orders (limit=None removes the silent 250-order truncation)
+            active_orders = self.list_orders(deployment_id=deployment_id, active_only=True, limit=None)
             matching_active = [
                 rec
                 for rec in active_orders
                 if rec["broker_id"] == broker.name or broker.name == "paper"
             ]
-            if not matching_active:
+            # Also watch recently cancelled/rejected/expired orders with unfilled qty for late fills
+            recent_terminal_watch = self._list_recent_unfilled_terminal_orders(
+                deployment_id=deployment_id,
+                broker_id=broker.name,
+                watch_window_sec=late_fill_watch_sec,
+            )
+            if not matching_active and not recent_terminal_watch:
                 return {
                     "ok": True,
                     "checked": 0,
+                    "active_checked": 0,
+                    "terminal_watched": 0,
                     "reconciled": 0,
+                    "reconciled_count": 0,
                     "recovered": 0,
+                    "recovered_count": 0,
                     "fills_applied": [],
+                    "late_fills_recovered": [],
                     "stale_unmatched": [],
                     "manual_intervention_required": [],
                     "skipped_idle": True,
                 }
+
             broker_orders = list(broker.get_orders() or [])
             try:
                 broker_trades = list(broker.get_trades() or [])
@@ -1261,45 +2353,71 @@ class OrderManagementSystem:
                 if tr.order_id:
                     trades_by_oid.setdefault(str(tr.order_id), []).append(tr)
 
-            by_oid: Dict[str, BrokerOrder] = {str(o.order_id): o for o in broker_orders if o.order_id}
-            by_client: Dict[str, BrokerOrder] = {}
+            by_oid: Dict[str, BrokerOrder] = {}
+            # Slice-aware grouping: keep ALL broker orders per client_order_id / tag (NOT last-wins!)
+            by_client: Dict[str, List[BrokerOrder]] = {}
             for o in broker_orders:
+                for sid in (getattr(o, "all_order_ids", None) or [o.order_id]):
+                    sid_s = str(sid or "").strip()
+                    if sid_s:
+                        by_oid[sid_s] = o
                 cid = str(getattr(o.request, "client_order_id", "") or "").strip()
                 tag = str(getattr(o.request, "tag", "") or "").strip()
                 raw_tag = str((getattr(o, "raw", None) or {}).get("tag") or "").strip()
-                if cid:
-                    by_client[cid] = o
-                if tag:
-                    by_client[tag] = o
-                if raw_tag:
-                    by_client[raw_tag] = o
+                for key in {k for k in (cid, tag, raw_tag) if k}:
+                    by_client.setdefault(key, []).append(o)
 
             now_dt = datetime.now(tz=IST_TZ)
             reconciled_count = 0
             recovered_count = 0
             fills_applied: List[Dict[str, Any]] = []
+            late_fills_recovered: List[Dict[str, Any]] = []
             stale_unmatched: List[Dict[str, Any]] = []
             manual_intervention_required: List[Dict[str, Any]] = []
 
-            for rec in active_orders:
+            active_cids = {str(r["client_order_id"]) for r in matching_active}
+            combined_records: List[Dict[str, Any]] = list(matching_active) + [
+                r for r in recent_terminal_watch if str(r["client_order_id"]) not in active_cids
+            ]
+
+            for rec in combined_records:
                 if rec["broker_id"] != broker.name and broker.name != "paper":
                     continue
+                is_active_rec = str(rec["client_order_id"]) in active_cids
                 meta = _parse_meta(rec)
                 broker_tag = str(meta.get("broker_tag") or make_broker_tag(rec["client_order_id"], max_len=20))
                 was_uncertain = bool(meta.get("uncertain")) or not str(rec.get("broker_order_id") or "").strip()
 
-                matched = (
-                    by_oid.get(str(rec.get("broker_order_id") or ""))
-                    or by_client.get(rec["client_order_id"])
-                    or by_client.get(broker_tag)
-                )
-                if matched is None and was_uncertain and broker_tag:
-                    try:
-                        matched = broker.find_order_by_tag(broker_tag)
-                    except Exception:
-                        matched = None
+                # Collect ALL matching broker slices (by every known slice ID + client ID + broker tag)
+                matched_slices: List[BrokerOrder] = []
+                seen_slice_keys: Set[str] = set()
 
-                if matched is None:
+                def _add_slice(cand: Optional[BrokerOrder]) -> None:
+                    if cand is None:
+                        return
+                    k = str(cand.order_id or id(cand))
+                    if k not in seen_slice_keys:
+                        seen_slice_keys.add(k)
+                        matched_slices.append(cand)
+
+                for known_oid in self._slice_ids_for_record(rec):
+                    _add_slice(by_oid.get(known_oid))
+                for cand in by_client.get(rec["client_order_id"], []):
+                    _add_slice(cand)
+                if broker_tag:
+                    for cand in by_client.get(broker_tag, []):
+                        _add_slice(cand)
+
+                if not matched_slices and is_active_rec and was_uncertain and broker_tag:
+                    try:
+                        found = broker.find_order_by_tag(broker_tag)
+                        _add_slice(found)
+                    except Exception:
+                        pass
+
+                if not matched_slices:
+                    if not is_active_rec:
+                        continue
                     # Detect stale unmatched SUBMITTED orders & escalate past manual_intervention_sec
                     created_dt = _parse_iso_ist(str(rec.get("created_at_ist") or ""))
                     age_sec = (now_dt - created_dt).total_seconds() if created_dt is not None else 0.0
@@ -1367,28 +2485,51 @@ class OrderManagementSystem:
                             self._update_order_db(rec)
                     continue
 
+                if len(matched_slices) == 1:
+                    matched_snapshot = matched_slices[0]
+                    slice_summaries = None
+                else:
+                    matched_snapshot, slice_summaries = self._aggregate_slice_snapshots(rec, matched_slices)
+
                 reconciled_count += 1
-                if was_uncertain and matched.order_id:
+                if is_active_rec and was_uncertain and matched_snapshot.order_id:
                     recovered_count += 1
-                oid_key = str(matched.order_id or rec.get("broker_order_id") or "")
+
+                # Collect trades across EVERY slice ID belonging to this order
+                all_oid_keys = self._slice_ids_for_record(rec, matched_snapshot)
+                combined_trades: List[ExecutionFill] = []
+                seen_fill_ids: Set[str] = set()
+                for oid_k in all_oid_keys:
+                    for tr in trades_by_oid.get(oid_k, []):
+                        fid = str(tr.fill_id or id(tr))
+                        if fid not in seen_fill_ids:
+                            seen_fill_ids.add(fid)
+                            combined_trades.append(tr)
+
+                prev_status_before = str(rec.get("status") or "")
                 delta_qty, fill_px = self._apply_broker_snapshot_locked(
                     rec,
-                    matched,
-                    order_trades=trades_by_oid.get(oid_key),
+                    matched_snapshot,
+                    order_trades=combined_trades or None,
+                    slice_summaries=slice_summaries,
                 )
                 if delta_qty > 0:
-                    fills_applied.append(
-                        {
-                            "client_order_id": rec["client_order_id"],
-                            "broker_order_id": rec["broker_order_id"],
-                            "deployment_id": rec["deployment_id"],
-                            "symbol": rec["symbol"],
-                            "side": rec["side"],
-                            "delta_qty": delta_qty,
-                            "fill_price": fill_px,
-                            "status": rec["status"],
-                        }
-                    )
+                    fill_info = {
+                        "client_order_id": rec["client_order_id"],
+                        "broker_order_id": rec["broker_order_id"],
+                        "slice_order_ids": all_oid_keys,
+                        "deployment_id": rec["deployment_id"],
+                        "symbol": rec["symbol"],
+                        "side": rec["side"],
+                        "delta_qty": delta_qty,
+                        "fill_price": fill_px,
+                        "status": rec["status"],
+                        "late_fill_recovered": not is_active_rec,
+                        "from_status": prev_status_before,
+                    }
+                    fills_applied.append(fill_info)
+                    if not is_active_rec:
+                        late_fills_recovered.append(fill_info)
                     if on_fill is not None:
                         on_fill(rec, delta_qty, fill_px)
 
@@ -1400,10 +2541,15 @@ class OrderManagementSystem:
                     else ""
                 ),
                 "broker": broker.name,
-                "active_checked": len(active_orders),
+                "checked": len(matching_active) + len(recent_terminal_watch),
+                "active_checked": len(matching_active),
+                "terminal_watched": len(recent_terminal_watch),
+                "reconciled": reconciled_count,
                 "reconciled_count": reconciled_count,
+                "recovered": recovered_count,
                 "recovered_count": recovered_count,
                 "fills_applied": fills_applied,
+                "late_fills_recovered": late_fills_recovered,
                 "stale_unmatched": stale_unmatched,
                 "manual_intervention_required": manual_intervention_required,
                 "reconciled_at_ist": _now_ist(),

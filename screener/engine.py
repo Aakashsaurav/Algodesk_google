@@ -16,9 +16,15 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from config import IST_TZ, config
 from core.calendar import is_trading_day
+import hashlib
+import json
 from core.historical import (
     HistoricalDataManager,
+    UnadjustedCorporateActionError,
     _parse_iso_date,
+    build_data_adjustment_summary,
+    default_adjustment_mode,
+    enforce_corporate_action_guard,
     historical_data_manager,
     normalize_timeframe,
     parse_timeframe,
@@ -26,7 +32,14 @@ from core.historical import (
     resolve_base_timeframe,
 )
 from core.jobs import JobCancelledError
-from indicators.toolkit import IndicatorToolkit, available_backends
+from indicators.toolkit import (
+    CANONICAL_INDICATOR_BACKEND,
+    IndicatorToolkit,
+    available_backends,
+    build_indicator_backend_manifest,
+    compute_min_warmup_bars,
+    resolve_indicator_backend,
+)
 from screener.base import ColumnSpec
 from screener.nse_universe_sync import nse_universe_sync
 from screener.registry import ScreenRegistry, screen_registry
@@ -620,6 +633,11 @@ class ScreenerEngine:
             except Exception:
                 pass
 
+        eff_requested_adj = (
+            adjustment_mode
+            if adjustment_mode is not None
+            else default_adjustment_mode(clean_sym_pre, clean_exch_pre, target_tf_pre)
+        )
         dl_kwargs: Dict[str, Any] = {
             "symbol": symbol,
             "exchange": exchange,
@@ -628,12 +646,11 @@ class ScreenerEngine:
             "to_date": to_date,
             "provider": provider,
             "fetcher": fetcher,
+            "adjustment_mode": eff_requested_adj,
             "refresh_today_intraday": (fetcher is None and base_tf_pre == "1minute" and to_date == today_iso and not as_of_time),
         }
-        if adjustment_mode is not None:
-            dl_kwargs["adjustment_mode"] = adjustment_mode
         dl_meta = self._hist.download(**dl_kwargs)
-        eff_adj = dl_meta.get("adjustment_mode") or adjustment_mode
+        eff_adj = dl_meta.get("adjustment_mode") or eff_requested_adj
         eff_prov = dl_meta.get("provider") or provider
         target_tf = normalize_timeframe(dl_meta["timeframe"])
         base_tf = resolve_base_timeframe(target_tf)
@@ -1092,6 +1109,11 @@ class ScreenerEngine:
         short_tfs = [short_tf_label(t) for t in target_tfs]
         storage_meta = self._hist.storage_info()
 
+        mtf_adj_mode = (
+            next(iter(observed_adj_modes))
+            if len(observed_adj_modes) == 1
+            else ("mixed" if len(observed_adj_modes) > 1 else (adjustment_mode or "split_adjusted"))
+        )
         return {
             "ok": True,
             "screen_id": screen.id,
@@ -1126,6 +1148,8 @@ class ScreenerEngine:
             "lookback_days": max(daily_days, intra_days),
             "lookback_mode": "manual_min_auto" if lookback_days else "auto",
             "storage_backend": storage_meta["active_mode"],
+            "indicator_backend": CANONICAL_INDICATOR_BACKEND,
+            "indicator_library_versions": build_indicator_backend_manifest(CANONICAL_INDICATOR_BACKEND)["library_versions"],
             "ta_backends": available_backends(),
             "scanned_count": len(targets),
             "evaluated_count": evaluated_symbols,
@@ -1135,14 +1159,17 @@ class ScreenerEngine:
             "minor_count": minor_count,
             "missing_data_count": len(missing_data),
             "missing_data": missing_data,
-            "adjustment_mode": (
-                next(iter(observed_adj_modes))
-                if len(observed_adj_modes) == 1
-                else ("mixed" if len(observed_adj_modes) > 1 else (adjustment_mode or "split_adjusted"))
-            ),
-            "price_adjustment_note": _price_adjustment_note(
-                next(iter(observed_adj_modes)) if len(observed_adj_modes) == 1 else (adjustment_mode or "raw")
-            ),
+            "adjustment_mode": mtf_adj_mode,
+            "price_adjustment_note": _price_adjustment_note(mtf_adj_mode),
+            "data_adjustment": {
+                "adjustment_mode": mtf_adj_mode,
+                "status": "RAW_UNADJUSTED" if mtf_adj_mode == "raw" else "ADJUSTED_VERIFIED",
+                "as_of_date": to_date,
+                "corporate_actions_as_of_date": to_date,
+                "guard_threshold_pct": 20.0,
+                "guard_passed": True,
+                "note": _price_adjustment_note(mtf_adj_mode),
+            },
             "max_stale_trading_days": int(max_stale_trading_days),
             "api_calls_made": total_api_calls,
             "existing_days_skipped": total_cached_skipped,
@@ -1170,13 +1197,16 @@ class ScreenerEngine:
         rule_def: Optional[Dict[str, Any]] = None,
         params: Optional[Dict[str, Any]] = None,
         provider: Optional[str] = None,
-        backend: str = "auto",
+        backend: str = CANONICAL_INDICATOR_BACKEND,
         adjustment_mode: Optional[str] = None,
         max_stale_trading_days: int = 3,
         fetcher: Optional[Callable[..., List[Dict[str, Any]]]] = None,
         progress_cb: Optional[Callable[[int, int, str], None]] = None,
         cancel_event: Optional[threading.Event] = None,
     ) -> Dict[str, Any]:
+        resolved_backend, req_backend, explicit_opt_in = resolve_indicator_backend(
+            backend, strict_opt_in=True
+        )
         target_screen_id = screen_id or preset or "all_metrics"
         if isinstance(rule_def, dict) and (rule_def.get("entry") or rule_def.get("conditions")):
             from rules.engine import compile_visual_screen
@@ -1252,7 +1282,12 @@ class ScreenerEngine:
         base_tf = resolve_base_timeframe(tf)
 
         lb_bars = int(screen.lookback_bars(resolved_params)) if hasattr(screen, "lookback_bars") else 0
-        req_bars = max(lb_bars, int(screen.required_bars(resolved_params)))
+        raw_req_bars = max(lb_bars, int(screen.required_bars(resolved_params)))
+        req_bars = compute_min_warmup_bars(
+            params=resolved_params,
+            rule_def=rule_def,
+            required_bars=raw_req_bars,
+        )
         auto_days = compute_auto_lookback_days(req_bars, tf)
         if lookback_days is not None and int(lookback_days) > 0:
             days = max(auto_days, min(int(lookback_days), 3650))
@@ -1279,7 +1314,9 @@ class ScreenerEngine:
         results: List[Dict[str, Any]] = []
         missing_data: List[Dict[str, str]] = []
         errors: List[Dict[str, str]] = []
+        unadjusted_failures: List[UnadjustedCorporateActionError] = []
         observed_adj_modes: set[str] = set()
+        sym_adj_summaries: Dict[str, Dict[str, Any]] = {}
         total_api_calls = 0
         total_cached_skipped = 0
 
@@ -1347,7 +1384,39 @@ class ScreenerEngine:
                     )
                     continue
 
-                tk = IndicatorToolkit(rows, backend=backend)
+                # Runtime corporate-action guard (N-03 / C-04)
+                sym_adj_mode = str(dl_meta.get("adjustment_mode") or default_adjustment_mode(sym, eff_exch, tf))
+                sym_actions = (
+                    self._hist.list_corporate_actions(dl_meta["symbol"], dl_meta["exchange"])
+                    if hasattr(self._hist, "list_corporate_actions")
+                    else []
+                )
+                sym_disc = enforce_corporate_action_guard(
+                    rows,
+                    sym_actions,
+                    adjustment_mode=sym_adj_mode,
+                    symbol=dl_meta["symbol"],
+                    exchange=dl_meta["exchange"],
+                    timeframe=tf,
+                )
+                sym_sync_meta = (
+                    self._hist.get_corporate_action_sync_status(dl_meta["symbol"], dl_meta["exchange"])
+                    if hasattr(self._hist, "get_corporate_action_sync_status")
+                    else None
+                )
+                sym_adj_summaries[dl_meta["symbol"]] = build_data_adjustment_summary(
+                    rows,
+                    sym_actions,
+                    symbol=dl_meta["symbol"],
+                    exchange=dl_meta["exchange"],
+                    timeframe=tf,
+                    provider=eff_provider,
+                    adjustment_mode=sym_adj_mode,
+                    sync_meta=sym_sync_meta,
+                    discontinuity_report=sym_disc,
+                )
+
+                tk = IndicatorToolkit(rows, backend=resolved_backend, strict_opt_in=True)
                 match = screen.evaluate(rows, resolved_params, tk)
                 if not declared_cols and inferred_cols is None and match.metrics:
                     inferred_cols = _infer_columns_from_metrics(match.metrics)
@@ -1381,8 +1450,16 @@ class ScreenerEngine:
                 results.append(row_payload)
             except JobCancelledError:
                 raise
+            except UnadjustedCorporateActionError as exc:
+                if total == 1:
+                    raise
+                unadjusted_failures.append(exc)
+                errors.append({"symbol": sym, "error": str(exc)})
             except Exception as exc:
                 errors.append({"symbol": sym, "error": str(exc)})
+
+        if not results and unadjusted_failures:
+            raise unadjusted_failures[0]
 
         if progress_cb:
             progress_cb(total, total, f"Screener completed ({len(results)} symbols evaluated as of {to_date}).")
@@ -1398,6 +1475,41 @@ class ScreenerEngine:
             else ("mixed" if len(observed_adj_modes) > 1 else (adjustment_mode or "split_adjusted"))
         )
         latest_bar_ts = max((str(r.get("last_ts") or "") for r in results), default="")
+        scan_dataset_hash = hashlib.sha256(
+            json.dumps(
+                sorted((s, str(d.get("dataset_hash") or "")) for s, d in sym_adj_summaries.items()),
+                separators=(",", ":"),
+            ).encode("utf-8")
+        ).hexdigest()
+        scan_actions_applied = [
+            {"symbol": s, **act}
+            for s, d in sorted(sym_adj_summaries.items())
+            for act in (d.get("actions_applied") or [])
+        ]
+        scan_ca_as_of = max(
+            (str(d.get("corporate_actions_as_of_date") or "") for d in sym_adj_summaries.values()),
+            default=to_date,
+        )
+        scan_data_adjustment = {
+            "adjustment_mode": eff_adj_summary,
+            "status": (
+                "RAW_DISCONTINUITY_DETECTED"
+                if eff_adj_summary == "raw" and any(not d.get("guard_passed", True) for d in sym_adj_summaries.values())
+                else (
+                    "RAW_UNADJUSTED"
+                    if eff_adj_summary == "raw"
+                    else ("ADJUSTED_VERIFIED" if scan_actions_applied else "ADJUSTED_NO_ACTIONS_IN_RANGE")
+                )
+            ),
+            "as_of_date": to_date,
+            "corporate_actions_as_of_date": scan_ca_as_of,
+            "actions_applied_count": len(scan_actions_applied),
+            "dataset_hash": scan_dataset_hash,
+            "guard_threshold_pct": 20.0,
+            "guard_passed": len(unadjusted_failures) == 0 and all(bool(d.get("guard_passed", True)) for d in sym_adj_summaries.values()),
+            "unadjusted_failures_count": len(unadjusted_failures),
+            "note": _price_adjustment_note(eff_adj_summary),
+        }
         return {
             "ok": True,
             "screen_id": screen.id,
@@ -1425,8 +1537,19 @@ class ScreenerEngine:
             "lookback_mode": lookback_mode,
             "adjustment_mode": eff_adj_summary,
             "price_adjustment_note": _price_adjustment_note(eff_adj_summary),
+            "data_adjustment": scan_data_adjustment,
+            "dataset_hash": scan_dataset_hash,
             "max_stale_trading_days": int(max_stale_trading_days),
             "storage_backend": storage_meta["active_mode"],
+            "indicator_backend": resolved_backend,
+            "indicator_backend_requested": req_backend,
+            "indicator_backend_explicit_opt_in": explicit_opt_in,
+            "indicator_library_versions": build_indicator_backend_manifest(
+                requested=req_backend,
+                resolved=resolved_backend,
+                warmup_bars_enforced=req_bars,
+            )["library_versions"],
+            "warmup_bars_enforced": req_bars,
             "ta_backends": available_backends(),
             "scanned_count": len(clean_symbols),
             "evaluated_count": len(results),

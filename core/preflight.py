@@ -25,9 +25,9 @@ import urllib.request
 from dataclasses import asdict, dataclass
 from datetime import datetime, time
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional
 
-from broker.base import OrderStatus
+from broker.base import OrderRequest, OrderStatus
 from broker.registry import BrokerRegistry
 from broker.upstox.auth import auth_manager as upstox_auth
 from broker.zerodha.auth import zerodha_auth_manager as zerodha_auth
@@ -99,6 +99,28 @@ class KillSwitchController:
         self._explicit_path = state_file
         self._audit = audit or audit_trail
         self._lock = threading.RLock()
+        self._engage_handlers: List[Callable[[Dict[str, Any]], Dict[str, Any]]] = []
+
+    def register_engage_handler(
+        self,
+        handler: Callable[[Dict[str, Any]], Dict[str, Any]],
+    ) -> None:
+        """Register a handler invoked whenever the kill switch engages (cancels orders / flattens / protects deployments)."""
+        with self._lock:
+            if handler not in self._engage_handlers:
+                self._engage_handlers.append(handler)
+
+    def unregister_engage_handler(
+        self,
+        handler: Callable[[Dict[str, Any]], Dict[str, Any]],
+    ) -> None:
+        with self._lock:
+            if handler in self._engage_handlers:
+                self._engage_handlers.remove(handler)
+
+    def clear_engage_handlers(self) -> None:
+        with self._lock:
+            self._engage_handlers.clear()
 
     @property
     def state_file(self) -> Path:
@@ -128,6 +150,9 @@ class KillSwitchController:
                     "reason": str(data.get("reason", "")),
                     "engaged_at_ist": data.get("engaged_at_ist"),
                     "actor": str(data.get("actor", "system")),
+                    "orders_cancelled": int(data.get("orders_cancelled") or 0),
+                    "positions_flattened": int(data.get("positions_flattened") or 0),
+                    "flatten_positions": bool(data.get("flatten_positions", False)),
                 }
             except (OSError, json.JSONDecodeError, ValueError) as exc:
                 # Fail CLOSED: corrupted or unreadable state file must halt new entries!
@@ -151,31 +176,188 @@ class KillSwitchController:
         actor: str = "operator",
         trading_broker: str = "upstox",
         broker_adapter: Optional[Any] = None,
+        cancel_open_orders: bool = True,
+        flatten_positions: bool = False,
+        oms: Optional[Any] = None,
+        deployment_manager: Optional[Any] = None,
+        tenant_id: Optional[str] = None,
     ) -> Dict[str, Any]:
         clean_reason = (reason or "").strip() or "Manual emergency kill switch triggered"
         now_ist = datetime.now(tz=IST_TZ).isoformat(timespec="seconds")
 
+        # 1) Persist engaged=True IMMEDIATELY (fail-closed before network cancel/flatten)
+        initial_payload: Dict[str, Any] = {
+            "armed": True,
+            "engaged": True,
+            "reason": clean_reason,
+            "engaged_at_ist": now_ist,
+            "actor": actor,
+            "cancel_open_orders": bool(cancel_open_orders),
+            "flatten_positions": bool(flatten_positions),
+            "orders_cancelled": 0,
+            "cancel_errors": [],
+            "positions_flattened": 0,
+            "flatten_errors": [],
+            "deployments_affected": [],
+        }
+        with self._lock:
+            _atomic_write_json(self.state_file, initial_payload)
+            handlers = list(self._engage_handlers)
+
         orders_cancelled = 0
         cancel_errors: List[str] = []
-        try:
-            adapter = broker_adapter or BrokerRegistry.get(trading_broker)
-            if adapter.capabilities.supports_trading:
-                open_orders = adapter.get_orders() or []
-                for ord_obj in open_orders:
-                    st = getattr(ord_obj, "status", OrderStatus.OPEN)
-                    if isinstance(st, OrderStatus) and st.is_terminal:
-                        continue
-                    if isinstance(st, str) and st.upper() in {"FILLED", "CANCELLED", "REJECTED", "EXPIRED", "COMPLETE"}:
-                        continue
-                    oid = getattr(ord_obj, "order_id", "")
-                    if oid:
+        positions_flattened = 0
+        flatten_errors: List[str] = []
+        deployments_affected: List[str] = []
+        handler_results: List[Dict[str, Any]] = []
+        handled_broker_cancel = False
+        handled_broker_flatten = False
+
+        adapter: Optional[Any] = broker_adapter
+        if adapter is None:
+            try:
+                adapter = BrokerRegistry.get(trading_broker)
+            except Exception as exc:
+                logger.warning("Kill-switch broker lookup failed for %s: %s", trading_broker, exc)
+
+        # 2) Run OMS-level cancel_all first if an OMS instance was explicitly supplied
+        if cancel_open_orders and oms is not None and adapter is not None:
+            try:
+                if getattr(getattr(adapter, "capabilities", None), "supports_trading", True):
+                    c_res = oms.cancel_all(
+                        adapter,
+                        tenant_id=tenant_id,
+                        reason=f"KILL_SWITCH: {clean_reason}",
+                        actor=actor,
+                        include_untracked_broker_orders=True,
+                    )
+                    orders_cancelled += int(c_res.get("cancelled_slices") or 0)
+                    for item in c_res.get("failed") or []:
+                        cancel_errors.append(
+                            f"{item.get('client_order_id') or item.get('broker_order_id')}: {item.get('detail') or item.get('failed_slices')}"
+                        )
+                    for item in c_res.get("untracked_failed") or []:
+                        cancel_errors.append(f"{item.get('order_id')}: {item.get('error')}")
+                    handled_broker_cancel = True
+            except Exception as exc:
+                logger.error("Kill-switch OMS cancel_all failed: %s", exc, exc_info=True)
+                cancel_errors.append(f"oms.cancel_all: {exc}")
+
+        # 3) Execute deployment_manager / registered emergency handlers (OMS cancel + configurable flatten + protect)
+        ctx = {
+            "reason": clean_reason,
+            "actor": actor,
+            "trading_broker": trading_broker,
+            "broker_adapter": adapter,
+            "cancel_open_orders": bool(cancel_open_orders),
+            "flatten_positions": bool(flatten_positions),
+            "tenant_id": tenant_id,
+            "already_cancelled_broker": handled_broker_cancel,
+        }
+        all_callbacks: List[Callable[[Dict[str, Any]], Dict[str, Any]]] = []
+        if deployment_manager is not None and hasattr(deployment_manager, "on_kill_switch_engaged"):
+            all_callbacks.append(deployment_manager.on_kill_switch_engaged)
+        for h in handlers:
+            if h not in all_callbacks:
+                all_callbacks.append(h)
+
+        for cb in all_callbacks:
+            try:
+                res = cb(ctx) or {}
+                if isinstance(res, dict):
+                    handler_results.append(res)
+                    orders_cancelled += int(res.get("orders_cancelled") or 0)
+                    positions_flattened += int(res.get("positions_flattened") or 0)
+                    cancel_errors.extend(str(e) for e in (res.get("cancel_errors") or []))
+                    flatten_errors.extend(str(e) for e in (res.get("flatten_errors") or []))
+                    deployments_affected.extend(str(d) for d in (res.get("deployments_affected") or []))
+                    if res.get("handled_broker_cancel"):
+                        handled_broker_cancel = True
+                    if res.get("handled_broker_flatten"):
+                        handled_broker_flatten = True
+            except Exception as exc:
+                logger.error("Kill-switch engage handler failed: %s", exc, exc_info=True)
+                cancel_errors.append(f"handler: {exc}")
+
+        # 4) Fallback direct broker-adapter cancel (covers standalone KillSwitchController usage without OMS/handlers)
+        if cancel_open_orders and not handled_broker_cancel and adapter is not None:
+            try:
+                if getattr(getattr(adapter, "capabilities", None), "supports_trading", True):
+                    open_orders = adapter.get_orders() or []
+                    seen_oids = set()
+                    for ord_obj in open_orders:
+                        st = getattr(ord_obj, "status", OrderStatus.OPEN)
+                        if isinstance(st, OrderStatus) and st.is_terminal:
+                            continue
+                        if isinstance(st, str) and st.upper() in {"FILLED", "CANCELLED", "REJECTED", "EXPIRED", "COMPLETE"}:
+                            continue
+                        oids = getattr(ord_obj, "all_order_ids", None) or [getattr(ord_obj, "order_id", "")]
+                        for oid in oids:
+                            oid_s = str(oid or "").strip()
+                            if not oid_s or oid_s in seen_oids:
+                                continue
+                            seen_oids.add(oid_s)
+                            try:
+                                if adapter.cancel_order(oid_s):
+                                    orders_cancelled += 1
+                            except Exception as cancel_exc:
+                                logger.error("Kill-switch cancel_order failed for %s: %s", oid_s, cancel_exc, exc_info=True)
+                                cancel_errors.append(f"{oid_s}: {cancel_exc}")
+            except Exception as exc:
+                logger.warning("Kill-switch open order cancel probe note: %s", exc)
+
+        # 5) Fallback direct broker-adapter flatten when flatten_positions=True and no handler flattened broker positions
+        if flatten_positions and not handled_broker_flatten and adapter is not None:
+            try:
+                if getattr(getattr(adapter, "capabilities", None), "supports_trading", True):
+                    for pos in list(adapter.get_positions() or []):
+                        signed_q = int(getattr(pos, "signed_quantity", 0) or 0)
+                        abs_q = abs(signed_q)
+                        if abs_q <= 0:
+                            continue
+                        close_side = "COVER" if signed_q < 0 else "SELL"
+                        sym = str(getattr(pos, "symbol", "") or "").strip().upper()
+                        exch = str(getattr(pos, "exchange", "NSE") or "NSE").strip().upper()
+                        prod = str(getattr(pos, "product", "MIS") or "MIS").strip().upper()
+                        ikey = str(getattr(pos, "instrument_key", "") or "")
+                        ref_px = float(getattr(pos, "last_price", 0.0) or getattr(pos, "average_price", 0.0) or 0.0)
                         try:
-                            if adapter.cancel_order(oid):
-                                orders_cancelled += 1
-                        except Exception as cancel_exc:
-                            cancel_errors.append(f"{oid}: {cancel_exc}")
-        except Exception as exc:
-            logger.warning("Kill-switch open order cancel probe note: %s", exc)
+                            req = OrderRequest(
+                                symbol=sym,
+                                side=close_side,
+                                quantity=abs_q,
+                                exchange=exch,
+                                instrument_key=ikey,
+                                order_type="MARKET",
+                                product=prod,
+                                tag="KS_FLATTEN",
+                                metadata={"reference_price": ref_px, "exchange": exch, "kill_switch_flatten": True},
+                            )
+                            if oms is not None:
+                                rec, _dq, _px = oms.submit_order(
+                                    req,
+                                    adapter,
+                                    tenant_id=str(tenant_id or ""),
+                                    exec_mode="live_auto",
+                                    reason=f"KILL_SWITCH_FLATTEN: {clean_reason}",
+                                    reference_price=ref_px,
+                                )
+                                if str(rec.get("status") or "") != OrderStatus.REJECTED.value:
+                                    positions_flattened += 1
+                                else:
+                                    flatten_errors.append(f"{sym}: {rec.get('rejection_reason') or 'rejected'}")
+                            else:
+                                bo = adapter.place_order(req)
+                                if bo is not None and bo.status != OrderStatus.REJECTED:
+                                    positions_flattened += 1
+                                else:
+                                    flatten_errors.append(f"{sym}: {getattr(bo, 'rejection_reason', 'rejected')}")
+                        except Exception as fl_exc:
+                            logger.error("Kill-switch flatten failed for %s: %s", sym, fl_exc, exc_info=True)
+                            flatten_errors.append(f"{sym}: {fl_exc}")
+            except Exception as exc:
+                logger.warning("Kill-switch direct position flatten probe note: %s", exc)
+                flatten_errors.append(str(exc))
 
         payload = {
             "armed": True,
@@ -183,8 +365,13 @@ class KillSwitchController:
             "reason": clean_reason,
             "engaged_at_ist": now_ist,
             "actor": actor,
+            "cancel_open_orders": bool(cancel_open_orders),
+            "flatten_positions": bool(flatten_positions),
             "orders_cancelled": orders_cancelled,
             "cancel_errors": cancel_errors,
+            "positions_flattened": positions_flattened,
+            "flatten_errors": flatten_errors,
+            "deployments_affected": sorted(set(deployments_affected)),
         }
         with self._lock:
             _atomic_write_json(self.state_file, payload)
@@ -203,12 +390,12 @@ class KillSwitchController:
                 [
                     f"Reason: {clean_reason}",
                     f"Actor: {actor} | Broker: {trading_broker.upper()}",
-                    f"Open Orders Cancelled: {orders_cancelled}",
+                    f"Open Orders Cancelled: {orders_cancelled} | Positions Flattened: {positions_flattened}",
                 ],
             )
         except Exception:
             pass
-        return {**payload, "audit_event": audit_event}
+        return {**payload, "handler_results": handler_results, "audit_event": audit_event}
 
     def reset(
         self,

@@ -485,6 +485,16 @@ class TestDeploymentManagerLifecycle(unittest.TestCase):
             audit=self.audit,
             kill_switch=self.kill_switch,
         )
+        self.risk_mgr.save_limits(
+            {
+                "total_capital_inr": 500000.0,
+                "max_capital_per_trade_pct": 30.0,
+                "max_daily_loss_inr": 25000.0,
+                "max_open_positions": 5,
+                "max_gross_exposure_inr": 400000.0,
+                "auto_engage_kill_switch": False,
+            }
+        )
         self.bars = _make_synthetic_candles(n=120, start_price=1000.0, drift=1.0, wave_amp=20.0)
         self.mgr = DeploymentManager(
             db_path=self.db_path,
@@ -532,8 +542,10 @@ class TestDeploymentManagerLifecycle(unittest.TestCase):
         self.assertEqual(rec["open_positions_count"], 1)
         self.assertGreater(rec["total_charges"], 0.0)
 
-        # Feed live tick at ₹1050 -> verify positive MTM unrealized P&L
-        self.mgr.process_ticks(dep_id, {"RELIANCE": {"ltp": 1050.0, "volume": 10000}})
+        # Feed fresh live tick at ₹1050 -> verify positive MTM unrealized P&L
+        from datetime import datetime, timezone, timedelta
+        fresh_ts = datetime.now(tz=timezone(timedelta(hours=5, minutes=30))).isoformat(timespec="seconds")
+        self.mgr.process_ticks(dep_id, {"RELIANCE": {"ltp": 1050.0, "volume": 10000, "ts_ist": fresh_ts}})
         snap2 = self.mgr.list_deployments()
         rec2 = next(d for d in snap2["deployments"] if d["id"] == dep_id)
         self.assertGreater(rec2["unrealized_pnl"], 0.0)
@@ -558,6 +570,9 @@ class TestDeploymentManagerLifecycle(unittest.TestCase):
         self.assertEqual(rec_reloaded["status"], "PAUSED")
 
     def test_paper_intraday_charges_exclude_slippage_and_match_calculator(self) -> None:
+        from execution.oms import PaperExecutionAdapter
+        # Use instant zero-slippage profile so fill prices stay exact (301.35 / 301.20) for Zerodha calculator parity
+        self.mgr._paper_adapter = PaperExecutionAdapter(profile="instant")
         res = self.mgr.deploy(
             name="Paper ITC Intraday",
             exec_mode="paper",

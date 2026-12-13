@@ -22,6 +22,8 @@ from fastapi.responses import HTMLResponse, JSONResponse, Response, StreamingRes
 from pydantic import BaseModel
 
 from config import install_log_redaction
+from core.historical import UnadjustedCorporateActionError
+from risk.schema import RiskLimitsUpdateRequest, RiskLimitsValidationError
 from web.security import RateLimitError, security_manager, validate_oauth_redirect_origin
 from web.service import hub_service
 from web.spa import ensure_spa_bundle, has_spa_bundle, render_spa_html, resolve_spa_asset
@@ -102,6 +104,8 @@ class PreflightRequest(BaseModel):
 class KillSwitchRequest(BaseModel):
     engaged: bool
     reason: Optional[str] = ""
+    cancel_open_orders: bool = True
+    flatten_positions: Optional[bool] = None
 
 
 class LiveSubscriptionRequest(BaseModel):
@@ -128,7 +132,7 @@ class ScreenerRequest(BaseModel):
     rule_def: Optional[Dict[str, Any]] = None
     params: Optional[Dict[str, Any]] = None
     provider: Optional[str] = None
-    backend: str = "auto"
+    backend: str = "builtin"
     adjustment_mode: Optional[str] = None
     max_stale_trading_days: int = 3
     async_job: bool = False
@@ -164,7 +168,7 @@ class LiveScreenerStartRequest(BaseModel):
     rule_def: Optional[Dict[str, Any]] = None
     params: Optional[Dict[str, Any]] = None
     provider: Optional[str] = None
-    backend: str = "auto"
+    backend: str = "builtin"
     poll_interval_sec: float = 2.0
     closed_bars_only: bool = True
 
@@ -178,24 +182,21 @@ class BacktestRequest(BaseModel):
     from_date: Optional[str] = None
     to_date: Optional[str] = None
     initial_capital: float = 500000.0
-    slippage_bps: float = 0.0
+    capital_per_trade: Optional[float] = None
+    max_position_pct: Optional[float] = None
+    slippage_bps: Optional[float] = None
+    spread_bps: Optional[float] = None
+    max_volume_participation_pct: Optional[float] = None
+    execution_profile: str = "realistic_nse"
     fee_bps: float = 0.0
     stop_loss_pct: float = 5.0
     take_profit_pct: float = 12.0
     provider: Optional[str] = None
-    backend: str = "auto"
+    backend: str = "builtin"
+    adjustment_mode: Optional[str] = None
     instrument_type: Optional[str] = None
     instrument_key: Optional[str] = None
     async_job: bool = False
-
-
-class RiskLimitsUpdateRequest(BaseModel):
-    total_capital_inr: Optional[float] = None
-    max_capital_per_trade_pct: Optional[float] = None
-    max_daily_loss_inr: Optional[float] = None
-    max_open_positions: Optional[int] = None
-    max_gross_exposure_inr: Optional[float] = None
-    auto_engage_kill_switch: Optional[bool] = None
 
 
 def _render_callback_page(
@@ -758,6 +759,8 @@ def create_app() -> FastAPI:
         return hub_service.set_kill_switch(
             engaged=payload.engaged,
             reason=payload.reason or "",
+            cancel_open_orders=payload.cancel_open_orders,
+            flatten_positions=payload.flatten_positions,
         )
 
     @app.get("/api/audit/verify")
@@ -805,7 +808,7 @@ def create_app() -> FastAPI:
                             preset=str(cmd.get("preset", "all_metrics")),
                             params=cmd.get("params") if isinstance(cmd.get("params"), dict) else None,
                             provider=cmd.get("provider"),
-                            backend=str(cmd.get("backend", "auto")),
+                            backend=str(cmd.get("backend", "builtin")),
                             poll_interval_sec=float(cmd.get("poll_interval_sec", 2.0) or 2.0),
                             closed_bars_only=bool(cmd.get("closed_bars_only", True)),
                         )
@@ -918,6 +921,8 @@ def create_app() -> FastAPI:
                 max_stale_trading_days=req.max_stale_trading_days,
                 async_job=is_async,
             )
+        except UnadjustedCorporateActionError as exc:
+            return JSONResponse(status_code=422, content={"detail": str(exc), **exc.to_dict()})
         except Exception as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -955,16 +960,24 @@ def create_app() -> FastAPI:
                 from_date=payload.from_date,
                 to_date=payload.to_date,
                 initial_capital=payload.initial_capital,
+                capital_per_trade=payload.capital_per_trade,
+                max_position_pct=payload.max_position_pct,
                 slippage_bps=payload.slippage_bps,
+                spread_bps=payload.spread_bps,
+                max_volume_participation_pct=payload.max_volume_participation_pct,
+                execution_profile=payload.execution_profile,
                 fee_bps=payload.fee_bps,
                 stop_loss_pct=payload.stop_loss_pct,
                 take_profit_pct=payload.take_profit_pct,
                 provider=payload.provider,
                 backend=payload.backend,
+                adjustment_mode=payload.adjustment_mode,
                 instrument_type=payload.instrument_type,
                 instrument_key=payload.instrument_key,
                 async_job=is_async,
             )
+        except UnadjustedCorporateActionError as exc:
+            return JSONResponse(status_code=422, content={"detail": str(exc), **exc.to_dict()})
         except Exception as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -994,6 +1007,8 @@ def create_app() -> FastAPI:
     def api_analytics_risk_update(payload: RiskLimitsUpdateRequest) -> dict:
         try:
             return hub_service.update_risk_limits(payload.model_dump(exclude_none=True))
+        except RiskLimitsValidationError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
         except Exception as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -1098,11 +1113,28 @@ def create_app() -> FastAPI:
                 charges_profile=str(payload.get("charges_profile", "zerodha")),
                 segment=(str(payload["segment"]).strip() if payload.get("segment") not in (None, "") else None),
                 charges_overrides=payload.get("charges_overrides") if isinstance(payload.get("charges_overrides"), dict) else None,
-                slippage_bps=0.0 if payload.get("slippage_bps") in (None, "") else float(payload.get("slippage_bps")),
+                slippage_bps=None if payload.get("slippage_bps") in (None, "") else float(payload.get("slippage_bps")),
+                spread_bps=None if payload.get("spread_bps") in (None, "") else float(payload.get("spread_bps")),
+                max_volume_participation_pct=(
+                    None
+                    if payload.get("max_volume_participation_pct") in (None, "")
+                    else float(payload.get("max_volume_participation_pct"))
+                ),
+                execution_profile=str(payload.get("execution_profile") or "realistic_nse"),
                 provider=payload.get("provider"),
-                backend=str(payload.get("backend", "auto")),
+                backend=str(payload.get("backend", "builtin")),
+                adjustment_mode=(
+                    str(payload["adjustment_mode"]).strip()
+                    if payload.get("adjustment_mode") not in (None, "")
+                    else None
+                ),
+                risk_limits=payload.get("risk_limits") if isinstance(payload.get("risk_limits"), dict) else None,
+                apply_live_risk_limits=bool(payload.get("apply_live_risk_limits", False)),
+                futures_margin_pct=float(payload.get("futures_margin_pct", 15.0) or 15.0),
                 async_job=is_async,
             )
+        except UnadjustedCorporateActionError as exc:
+            return JSONResponse(status_code=422, content={"detail": str(exc), **exc.to_dict()})
         except Exception as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -1155,7 +1187,35 @@ def create_app() -> FastAPI:
                 exchange=str(payload.get("exchange", "NSE")),
                 timeframe=str(payload.get("timeframe", "1day")),
                 provider=payload.get("provider"),
-                backend=str(payload.get("backend", "auto")),
+                backend=str(payload.get("backend", "builtin")),
+            )
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.get("/api/streak/options/chain")
+    def api_streak_options_chain(
+        underlying: str = Query(default="NIFTY"),
+        expiry: Optional[str] = Query(default=None),
+        broker_id: Optional[str] = Query(default=None),
+    ) -> dict:
+        try:
+            return hub_service.get_options_chain(
+                underlying=underlying,
+                expiry=expiry,
+                broker_id=broker_id,
+            )
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/streak/options/margin")
+    def api_streak_options_margin(payload: Dict[str, Any]) -> dict:
+        try:
+            return hub_service.calculate_options_margin(
+                legs=payload.get("legs") if isinstance(payload.get("legs"), list) else [],
+                underlying=str(payload.get("underlying", "NIFTY")),
+                expiry=payload.get("expiry"),
+                product=str(payload.get("product", "NRML")),
+                broker_id=payload.get("broker_id"),
             )
         except Exception as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -1163,13 +1223,29 @@ def create_app() -> FastAPI:
     @app.post("/api/streak/options/template")
     def api_streak_options_template(payload: Dict[str, Any]) -> dict:
         try:
+            raw_step = payload.get("step")
+            raw_lot = payload.get("lot_size")
             return hub_service.build_options_template(
                 template_id=str(payload.get("template_id", "iron_condor")),
                 spot=float(payload.get("spot", 24000.0) or 24000.0),
-                step=float(payload.get("step", 100.0) or 100.0),
-                lot_size=int(payload.get("lot_size", 75) or 75),
+                step=(float(raw_step) if raw_step not in (None, "", 0) else None),
+                lot_size=(int(raw_lot) if raw_lot not in (None, "", 0) else None),
                 dte_days=float(payload.get("dte_days", 7.0) or 7.0),
                 iv_pct=float(payload.get("iv_pct", 15.0) or 15.0),
+                underlying=str(payload.get("underlying", "NIFTY")),
+                expiry=payload.get("expiry"),
+                use_live_chain=bool(payload.get("use_live_chain", False)),
+                live_chain=payload.get("live_chain") if isinstance(payload.get("live_chain"), list) else None,
+                dividend_yield_pct=(
+                    float(payload["dividend_yield_pct"])
+                    if payload.get("dividend_yield_pct") not in (None, "")
+                    else None
+                ),
+                forward_price=(
+                    float(payload["forward_price"])
+                    if payload.get("forward_price") not in (None, "")
+                    else None
+                ),
                 charges_profile=str(payload.get("charges_profile", "zerodha")),
             )
         except Exception as exc:
@@ -1178,11 +1254,25 @@ def create_app() -> FastAPI:
     @app.post("/api/streak/options/analyze")
     def api_streak_options_analyze(payload: Dict[str, Any]) -> dict:
         try:
+            raw_rf = payload.get("risk_free_rate")
             return hub_service.analyze_options(
                 spot=float(payload.get("spot", 24000.0) or 24000.0),
                 legs=payload.get("legs") if isinstance(payload.get("legs"), list) else [],
                 dte_days=float(payload.get("dte_days", 7.0) or 7.0),
-                risk_free_rate=float(payload.get("risk_free_rate", 0.068) or 0.068),
+                underlying=str(payload.get("underlying", "NIFTY")),
+                expiry=payload.get("expiry"),
+                risk_free_rate=(float(raw_rf) if raw_rf not in (None, "") else None),
+                dividend_yield_pct=(
+                    float(payload["dividend_yield_pct"])
+                    if payload.get("dividend_yield_pct") not in (None, "")
+                    else None
+                ),
+                forward_price=(
+                    float(payload["forward_price"])
+                    if payload.get("forward_price") not in (None, "")
+                    else None
+                ),
+                use_broker_margin=bool(payload.get("use_broker_margin", True)),
                 charges_profile=str(payload.get("charges_profile", "zerodha")),
                 charges_overrides=payload.get("charges_overrides") if isinstance(payload.get("charges_overrides"), dict) else None,
             )
@@ -1203,7 +1293,13 @@ def create_app() -> FastAPI:
     @app.post("/api/streak/deployments/{deployment_id}/action")
     def api_streak_deployments_action(deployment_id: str, payload: Dict[str, Any]) -> dict:
         try:
-            return hub_service.control_deployment(deployment_id, str(payload.get("action", "")))
+            return hub_service.control_deployment(
+                deployment_id,
+                str(payload.get("action", "")),
+                pause_mode=payload.get("pause_mode"),
+                flatten_on_pause=bool(payload.get("flatten_on_pause", False)),
+                transfer_to_broker_stops=bool(payload.get("transfer_to_broker_stops", False)),
+            )
         except Exception as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -1276,6 +1372,31 @@ def create_app() -> FastAPI:
         except Exception as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
+    @app.post("/api/streak/deployments/reconcile-stops")
+    def api_streak_deployments_reconcile_stops(payload: Optional[Dict[str, Any]] = None) -> dict:
+        try:
+            body = payload if isinstance(payload, dict) else {}
+            return hub_service.reconcile_protective_stops(
+                deployment_id=body.get("deployment_id"),
+                auto_place_missing_stops=bool(body.get("auto_place_missing_stops", True)),
+                auto_square_off_unprotected=bool(body.get("auto_square_off_unprotected", False)),
+            )
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.get("/api/streak/deployments/drift-report")
+    def api_streak_deployments_drift_report(
+        deployment_id: Optional[str] = Query(default=None),
+        date_ist: Optional[str] = Query(default=None),
+    ) -> dict:
+        try:
+            return hub_service.get_paper_drift_report(
+                deployment_id=deployment_id,
+                date_ist=date_ist,
+            )
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
     @app.get("/api/streak/oms/orders")
     def api_streak_oms_orders(
         deployment_id: Optional[str] = Query(default=None),
@@ -1294,6 +1415,20 @@ def create_app() -> FastAPI:
     def api_streak_oms_resolve(payload: Dict[str, Any]) -> dict:
         try:
             return hub_service.resolve_manual_oms_order(payload)
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/streak/oms/cancel")
+    def api_streak_oms_cancel(payload: Dict[str, Any]) -> dict:
+        try:
+            return hub_service.cancel_oms_order(payload)
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/streak/oms/cancel-all")
+    def api_streak_oms_cancel_all(payload: Optional[Dict[str, Any]] = None) -> dict:
+        try:
+            return hub_service.cancel_all_oms_orders(payload)
         except Exception as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -1343,6 +1478,51 @@ def create_app() -> FastAPI:
                 to_date=to_date,
                 provider=provider,
                 adjustment_mode=adjustment_mode,
+            )
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.get("/api/data/corporate-actions")
+    def api_data_corporate_actions(
+        symbol: Optional[str] = Query(default=None),
+        exchange: str = Query(default="NSE"),
+    ) -> dict:
+        try:
+            return hub_service.get_corporate_actions(symbol=symbol, exchange=exchange)
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/data/corporate-actions")
+    def api_data_corporate_actions_record(payload: Dict[str, Any]) -> dict:
+        try:
+            return hub_service.record_corporate_action(
+                symbol=str(payload.get("symbol") or ""),
+                exchange=str(payload.get("exchange") or "NSE"),
+                ex_date=str(payload.get("ex_date") or ""),
+                action_type=str(payload.get("action_type") or ""),
+                ratio=(None if payload.get("ratio") in (None, "") else float(payload["ratio"])),
+                adjustment_factor=(
+                    None
+                    if payload.get("adjustment_factor") in (None, "")
+                    else float(payload["adjustment_factor"])
+                ),
+                dividend_amount=float(payload.get("dividend_amount") or 0.0),
+                purpose=str(payload.get("purpose") or ""),
+                source=str(payload.get("source") or "manual"),
+            )
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/data/corporate-actions/sync")
+    def api_data_corporate_actions_sync(payload: Optional[Dict[str, Any]] = None) -> dict:
+        body = payload or {}
+        try:
+            syms = body.get("symbols") if isinstance(body.get("symbols"), list) else None
+            return hub_service.sync_corporate_actions(
+                symbol=(str(body["symbol"]).strip() if body.get("symbol") not in (None, "") else None),
+                symbols=syms,
+                exchange=str(body.get("exchange") or "NSE"),
+                force=True if body.get("force") is None else bool(body.get("force")),
             )
         except Exception as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc

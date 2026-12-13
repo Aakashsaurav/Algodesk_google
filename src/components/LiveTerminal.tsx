@@ -190,8 +190,14 @@ function fmtInt(val: number | null | undefined): string {
 
 function fmtShortTime(ts: string | null | undefined): string {
   if (!ts) return '—';
-  const match = ts.match(/T(\d{2}:\d{2}:\d{2})/);
-  return match ? match[1] : ts.slice(0, 19);
+  const match = ts.match(/^(\d{4}-\d{2}-\d{2})T(\d{2}:\d{2}:\d{2})/);
+  if (match) {
+    if (match[2] === '00:00:00') {
+      return `${match[1]} EOD`;
+    }
+    return match[2];
+  }
+  return ts.slice(0, 19);
 }
 
 function assetKey(symbol: string, exchange = 'NSE'): string {

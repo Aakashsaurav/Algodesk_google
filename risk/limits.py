@@ -18,6 +18,11 @@ from broker.registry import BrokerRegistry
 from config import IST_TZ, config
 from core.audit import AuditTrail, audit_trail
 from core.preflight import KillSwitchController, _atomic_write_json, kill_switch_controller
+from risk.schema import (
+    PERSISTED_RISK_FIELDS,
+    compute_effective_max_order_value,
+    validate_risk_limits_update,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -42,14 +47,17 @@ class RiskLimitManager:
 
     def _defaults(self) -> Dict[str, Any]:
         cap = float(config.TOTAL_CAPITAL or 500000.0)
+        pct = 15.0
         return {
             "total_capital_inr": round(cap, 2),
-            "max_capital_per_trade_pct": 15.0,
+            "max_capital_per_trade_pct": pct,
             "max_daily_loss_inr": round(max(5000.0, cap * 0.03), 2),
             "max_open_positions": 5,
             "max_gross_exposure_inr": round(cap * 0.80, 2),
             "min_margin_buffer_pct": 10.0,
             "auto_engage_kill_switch": True,
+            "flatten_on_kill_switch": False,
+            "effective_max_order_value_inr": compute_effective_max_order_value(cap, pct),
             "updated_at_ist": None,
         }
 
@@ -64,75 +72,47 @@ class RiskLimitManager:
                 if not isinstance(raw, dict):
                     return defaults
                 merged = dict(defaults)
-                for k in (
-                    "total_capital_inr",
-                    "max_capital_per_trade_pct",
-                    "max_daily_loss_inr",
-                    "max_open_positions",
-                    "max_gross_exposure_inr",
-                    "min_margin_buffer_pct",
-                    "auto_engage_kill_switch",
-                    "updated_at_ist",
-                ):
+                for k in PERSISTED_RISK_FIELDS:
                     if k in raw and raw[k] is not None:
                         merged[k] = raw[k]
+                merged["effective_max_order_value_inr"] = compute_effective_max_order_value(
+                    float(merged["total_capital_inr"]),
+                    float(merged["max_capital_per_trade_pct"]),
+                )
                 return merged
             except (OSError, json.JSONDecodeError):
                 return defaults
 
     def save_limits(self, updates: Dict[str, Any], actor: str = "operator") -> Dict[str, Any]:
+        cleaned = validate_risk_limits_update(updates)
         with self._lock:
             cur = self.load_limits()
-            next_cfg = dict(cur)
-            if "total_capital_inr" in updates and updates["total_capital_inr"] is not None:
-                val = float(updates["total_capital_inr"])
-                if val <= 0:
-                    raise ValueError("total_capital_inr must be > 0.")
-                next_cfg["total_capital_inr"] = round(val, 2)
-            if "max_capital_per_trade_pct" in updates and updates["max_capital_per_trade_pct"] is not None:
-                val = float(updates["max_capital_per_trade_pct"])
-                if not (0.1 <= val <= 100.0):
-                    raise ValueError("max_capital_per_trade_pct must be between 0.1 and 100.")
-                next_cfg["max_capital_per_trade_pct"] = round(val, 2)
-            if "max_daily_loss_inr" in updates and updates["max_daily_loss_inr"] is not None:
-                val = float(updates["max_daily_loss_inr"])
-                if val <= 0:
-                    raise ValueError("max_daily_loss_inr must be > 0.")
-                next_cfg["max_daily_loss_inr"] = round(val, 2)
-            if "max_open_positions" in updates and updates["max_open_positions"] is not None:
-                val_i = int(updates["max_open_positions"])
-                if val_i < 1:
-                    raise ValueError("max_open_positions must be >= 1.")
-                next_cfg["max_open_positions"] = val_i
-            if "max_gross_exposure_inr" in updates and updates["max_gross_exposure_inr"] is not None:
-                val = float(updates["max_gross_exposure_inr"])
-                if val <= 0:
-                    raise ValueError("max_gross_exposure_inr must be > 0.")
-                next_cfg["max_gross_exposure_inr"] = round(val, 2)
-            if "min_margin_buffer_pct" in updates and updates["min_margin_buffer_pct"] is not None:
-                val = float(updates["min_margin_buffer_pct"])
-                if not (0.0 <= val <= 95.0):
-                    raise ValueError("min_margin_buffer_pct must be between 0 and 95.")
-                next_cfg["min_margin_buffer_pct"] = round(val, 2)
-            if "auto_engage_kill_switch" in updates and updates["auto_engage_kill_switch"] is not None:
-                next_cfg["auto_engage_kill_switch"] = bool(updates["auto_engage_kill_switch"])
-
+            next_cfg = {k: cur[k] for k in PERSISTED_RISK_FIELDS}
+            next_cfg.update(cleaned)
             next_cfg["updated_at_ist"] = datetime.now(tz=IST_TZ).isoformat(timespec="seconds")
             _atomic_write_json(self.limits_file, next_cfg)
+            effective_cfg = dict(next_cfg)
+            effective_cfg["effective_max_order_value_inr"] = compute_effective_max_order_value(
+                float(next_cfg["total_capital_inr"]),
+                float(next_cfg["max_capital_per_trade_pct"]),
+            )
 
         self._audit.log(
             event_type="RISK_LIMITS_UPDATED",
             actor=actor,
             payload={
-                "max_capital_per_trade_pct": next_cfg["max_capital_per_trade_pct"],
-                "max_daily_loss_inr": next_cfg["max_daily_loss_inr"],
-                "max_open_positions": next_cfg["max_open_positions"],
-                "max_gross_exposure_inr": next_cfg["max_gross_exposure_inr"],
-                "min_margin_buffer_pct": next_cfg["min_margin_buffer_pct"],
-                "auto_engage_kill_switch": next_cfg["auto_engage_kill_switch"],
+                "total_capital_inr": effective_cfg["total_capital_inr"],
+                "max_capital_per_trade_pct": effective_cfg["max_capital_per_trade_pct"],
+                "effective_max_order_value_inr": effective_cfg["effective_max_order_value_inr"],
+                "max_daily_loss_inr": effective_cfg["max_daily_loss_inr"],
+                "max_open_positions": effective_cfg["max_open_positions"],
+                "max_gross_exposure_inr": effective_cfg["max_gross_exposure_inr"],
+                "min_margin_buffer_pct": effective_cfg["min_margin_buffer_pct"],
+                "auto_engage_kill_switch": effective_cfg["auto_engage_kill_switch"],
+                "flatten_on_kill_switch": effective_cfg["flatten_on_kill_switch"],
             },
         )
-        return next_cfg
+        return effective_cfg
 
     def check_entry(
         self,
@@ -506,14 +486,17 @@ class RiskLimitManager:
             )
 
         kill_auto_triggered = False
+        kill_switch_event: Optional[Dict[str, Any]] = None
         has_daily_loss_breach = any(b["rule"] == "max_daily_loss_inr" for b in breaches)
         if has_daily_loss_breach and bool(limits.get("auto_engage_kill_switch", True)):
             if not self._kill_switch.is_engaged():
-                self._kill_switch.engage(
+                kill_switch_event = self._kill_switch.engage(
                     reason=f"Auto-halt: daily loss ₹{daily_loss:,.2f} breached cap ₹{limits['max_daily_loss_inr']:,.2f}",
                     actor="risk_guard",
                     trading_broker=broker_id,
                     broker_adapter=broker_adapter,
+                    cancel_open_orders=True,
+                    flatten_positions=bool(limits.get("flatten_on_kill_switch", False)),
                 )
                 kill_auto_triggered = True
             self._audit.log(
@@ -524,6 +507,9 @@ class RiskLimitManager:
                     "daily_loss_inr": round(daily_loss, 2),
                     "limit_inr": limits["max_daily_loss_inr"],
                     "auto_kill_switch": True,
+                    "flatten_on_kill_switch": bool(limits.get("flatten_on_kill_switch", False)),
+                    "orders_cancelled": int((kill_switch_event or {}).get("orders_cancelled") or 0),
+                    "positions_flattened": int((kill_switch_event or {}).get("positions_flattened") or 0),
                 },
             )
             eff_notifier = notifier or telegram_notifier

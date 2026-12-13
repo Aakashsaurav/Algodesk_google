@@ -168,24 +168,30 @@ def verify_golden_indicators() -> Dict[str, Any]:
         }
     )
 
-    # 5. Wilder ATR(3) exact True Range & RMA check
+    # 5. Wilder ATR(3) exact TA-Lib convention (TR from index 1; first valid ATR at index period=3)
     atr_bars = [
-        {"high": 110.0, "low": 100.0, "close": 105.0},  # TR=10
-        {"high": 115.0, "low": 103.0, "close": 112.0},  # TR=max(12,10,2)=12
-        {"high": 120.0, "low": 110.0, "close": 118.0},  # TR=max(10,8,2)=10 -> ATR[2]=32/3=10.666667
-        {"high": 125.0, "low": 114.0, "close": 122.0},  # TR=max(11,7,4)=11 -> ATR[3]=(10.666667*2+11)/3=10.777778
+        {"high": 110.0, "low": 100.0, "close": 105.0},  # index 0: baseline prior close only (no TR)
+        {"high": 115.0, "low": 103.0, "close": 112.0},  # index 1: TR[1]=max(12,10,2)=12
+        {"high": 120.0, "low": 110.0, "close": 118.0},  # index 2: TR[2]=max(10,8,2)=10
+        {"high": 125.0, "low": 114.0, "close": 122.0},  # index 3: TR[3]=max(11,7,4)=11 -> ATR[3]=(12+10+11)/3=11.0
+        {"high": 128.0, "low": 116.0, "close": 124.0},  # index 4: TR[4]=max(12,6,6)=12 -> ATR[4]=(11*2+12)/3=11.333333
     ]
     atr_s, _ = compute_atr_series(atr_bars, period=3)
-    exp_atr3 = (32.0 / 3.0 * 2.0 + 11.0) / 3.0
-    atr_err = abs((atr_s[3] or 0.0) - exp_atr3)
+    exp_atr3 = 11.0
+    exp_atr4 = (11.0 * 2.0 + 12.0) / 3.0
+    atr_warmup_ok = atr_s[0] is None and atr_s[1] is None and atr_s[2] is None and atr_s[3] is not None
+    atr_err = max(
+        abs((atr_s[3] or 0.0) - exp_atr3),
+        abs((atr_s[4] or 0.0) - exp_atr4),
+    )
     checks.append(
         {
-            "indicator": "Wilder ATR(3)",
-            "expected": round(exp_atr3, 6),
-            "actual": round(atr_s[3] or 0.0, 6),
+            "indicator": "Wilder ATR(3) (TA-Lib Convention)",
+            "expected": {"atr[3]": round(exp_atr3, 6), "atr[4]": round(exp_atr4, 6), "warmup_none": True},
+            "actual": {"atr[3]": round(atr_s[3] or 0.0, 6), "atr[4]": round(atr_s[4] or 0.0, 6), "warmup_none": atr_warmup_ok},
             "max_abs_error": round(atr_err, 8),
             "tolerance": 1e-6,
-            "passed": atr_err <= 1e-6,
+            "passed": atr_warmup_ok and atr_err <= 1e-6,
         }
     )
 

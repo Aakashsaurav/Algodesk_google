@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState } from 'react';
 import { apiFetch } from '../../utils/authClient';
-import { Plus, Trash2, RefreshCw } from 'lucide-react';
+import { Plus, Trash2, RefreshCw, Download, AlertTriangle } from 'lucide-react';
 import type { ChargeBreakdown } from './types';
 
 interface OptionLeg {
@@ -11,11 +11,32 @@ interface OptionLeg {
   lot_size: number;
   premium: number;
   iv_pct: number;
+  tradingsymbol?: string;
+  instrument_key?: string;
+  exchange?: string;
+  pricing_source?: string;
+}
+
+interface OptionsChainRow {
+  strike: number;
+  option_type: 'CE' | 'PE';
+  ltp?: number;
+  bid?: number;
+  ask?: number;
+  iv_pct?: number;
+  oi?: number;
+  tradingsymbol?: string;
+  instrument_key?: string;
 }
 
 interface OptionsAnalysis {
   ok: boolean;
+  underlying?: string;
+  expiry?: string | null;
   spot: number;
+  forward_price?: number;
+  dividend_yield_pct?: number;
+  risk_free_rate_pct?: number;
   dte_days: number;
   net_premium: number;
   net_premium_label: string;
@@ -34,6 +55,14 @@ interface OptionsAnalysis {
   breakevens_net?: number[];
   breakevens_gross?: number[];
   estimated_margin_inr: number;
+  margin_source?: string;
+  margin_warning?: string | null;
+  span_margin_inr?: number | null;
+  exposure_margin_inr?: number | null;
+  pricing_source?: string;
+  pricing_warning?: string | null;
+  lot_size_source?: string;
+  warnings?: string[];
   charges: ChargeBreakdown;
   net_greeks: { delta: number; gamma: number; theta: number; vega: number };
   legs: Array<OptionLeg & { qty: number; bs_price: number; delta: number; gamma: number; theta: number; vega: number }>;
@@ -44,8 +73,17 @@ interface Props {
   templates:
     | Array<{ id: string; name: string; outlook?: string; description?: string }>
     | Record<string, { id: string; name: string; outlook?: string; description?: string }>;
-  initialTemplate?: { id: string; spot?: number; step?: number; lotSize?: number } | null;
+  initialTemplate?: { id: string; spot?: number; step?: number; lotSize?: number; underlying?: string } | null;
 }
+
+const UNDERLYING_DEFAULTS: Record<string, { spot: number; step: number; lotSize: number }> = {
+  NIFTY: { spot: 24200, step: 100, lotSize: 65 },
+  BANKNIFTY: { spot: 51500, step: 100, lotSize: 30 },
+  FINNIFTY: { spot: 23800, step: 100, lotSize: 60 },
+  MIDCPNIFTY: { spot: 12200, step: 50, lotSize: 120 },
+  SENSEX: { spot: 79500, step: 100, lotSize: 20 },
+  BANKEX: { spot: 58500, step: 100, lotSize: 30 },
+};
 
 const fmtInr = (v: number | null | undefined) =>
   `₹${Number(v ?? 0).toLocaleString('en-IN', { maximumFractionDigits: 2 })}`;
@@ -56,39 +94,82 @@ export function OptionsStudio({ templates, initialTemplate }: Props) {
     : templates && typeof templates === 'object'
       ? Object.values(templates)
       : [];
-  const [spot, setSpot] = useState(initialTemplate?.spot ?? 24200);
-  const [step, setStep] = useState(initialTemplate?.step ?? 100);
-  const [lotSize, setLotSize] = useState(initialTemplate?.lotSize ?? 75);
+  const initUnderlying = (initialTemplate?.underlying || 'NIFTY').toUpperCase();
+  const initDefaults = UNDERLYING_DEFAULTS[initUnderlying] || UNDERLYING_DEFAULTS.NIFTY;
+  const [underlying, setUnderlying] = useState(initUnderlying);
+  const [expiry, setExpiry] = useState('');
+  const [availableExpiries, setAvailableExpiries] = useState<string[]>([]);
+  const [spot, setSpot] = useState(initialTemplate?.spot ?? initDefaults.spot);
+  const [step, setStep] = useState(initialTemplate?.step ?? initDefaults.step);
+  const [lotSize, setLotSize] = useState(initialTemplate?.lotSize ?? initDefaults.lotSize);
+  const [lotSizeSource, setLotSizeSource] = useState<string>('sebi_2026_fallback');
   const [dteDays, setDteDays] = useState(7);
   const [ivPct, setIvPct] = useState(15);
   const [chargesProfile, setChargesProfile] = useState<'zerodha' | 'upstox' | 'zero'>('zerodha');
   const [activeTemplate, setActiveTemplate] = useState(initialTemplate?.id ?? 'iron_condor');
   const [legs, setLegs] = useState<OptionLeg[]>([]);
+  const [liveChain, setLiveChain] = useState<OptionsChainRow[]>([]);
+  const [chainStatus, setChainStatus] = useState<{ source: string; broker?: string; warning?: string | null } | null>(null);
   const [analysis, setAnalysis] = useState<OptionsAnalysis | null>(null);
   const [loading, setLoading] = useState(false);
+  const [chainLoading, setChainLoading] = useState(false);
   const [error, setError] = useState('');
 
   const loadTemplate = useCallback(
-    async (tplId: string, customSpot = spot, customStep = step, customLot = lotSize, customDte = dteDays, customIv = ivPct, prof = chargesProfile) => {
+    async (
+      tplId: string,
+      opts?: {
+        underlying?: string;
+        expiry?: string;
+        spot?: number;
+        step?: number;
+        lotSize?: number;
+        dteDays?: number;
+        ivPct?: number;
+        chargesProfile?: 'zerodha' | 'upstox' | 'zero';
+        liveChainRows?: OptionsChainRow[];
+      }
+    ) => {
       setLoading(true);
       setError('');
       try {
+        const effUnderlying = opts?.underlying ?? underlying;
+        const effExpiry = opts?.expiry ?? expiry;
+        const effSpot = opts?.spot ?? spot;
+        const effStep = opts?.step ?? step;
+        const effLot = opts?.lotSize;
+        const effDte = opts?.dteDays ?? dteDays;
+        const effIv = opts?.ivPct ?? ivPct;
+        const effProf = opts?.chargesProfile ?? chargesProfile;
+        const effChain = opts?.liveChainRows ?? liveChain;
+
         const res = await apiFetch('/api/streak/options/template', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
             template_id: tplId,
-            spot: customSpot,
-            step: customStep,
-            lot_size: customLot,
-            dte_days: customDte,
-            iv_pct: customIv,
-            charges_profile: prof,
+            underlying: effUnderlying,
+            expiry: effExpiry || undefined,
+            spot: effSpot,
+            step: effStep,
+            lot_size: effLot,
+            dte_days: effDte,
+            iv_pct: effIv,
+            charges_profile: effProf,
+            use_live_chain: effChain.length > 0,
+            live_chain: effChain.length > 0 ? effChain : undefined,
+            use_broker_margin: true,
           }),
         });
         const body = await res.json();
         if (!res.ok) throw new Error(body.detail || 'Could not build options template.');
         setActiveTemplate(tplId);
+        if (typeof body.lot_size === 'number' && body.lot_size > 0) {
+          setLotSize(body.lot_size);
+        }
+        if (typeof body.lot_size_source === 'string') {
+          setLotSizeSource(body.lot_size_source);
+        }
         setLegs(body.legs || []);
         setAnalysis(body.analysis || null);
       } catch (err) {
@@ -97,7 +178,49 @@ export function OptionsStudio({ templates, initialTemplate }: Props) {
         setLoading(false);
       }
     },
-    [spot, step, lotSize, dteDays, ivPct, chargesProfile]
+    [underlying, expiry, spot, step, dteDays, ivPct, chargesProfile, liveChain]
+  );
+
+  const loadLiveChain = useCallback(
+    async (targetUnderlying = underlying, targetExpiry = expiry) => {
+      setChainLoading(true);
+      setError('');
+      try {
+        const qs = new URLSearchParams({ underlying: targetUnderlying });
+        if (targetExpiry) qs.set('expiry', targetExpiry);
+        const res = await apiFetch(`/api/streak/options/chain?${qs.toString()}`);
+        const body = await res.json();
+        if (!res.ok) throw new Error(body.detail || 'Could not fetch option chain.');
+        const nextExpiries: string[] = Array.isArray(body.expiries) ? body.expiries : [];
+        setAvailableExpiries(nextExpiries);
+        const nextExpiry = body.expiry || targetExpiry || nextExpiries[0] || '';
+        setExpiry(nextExpiry);
+        const nextLot = typeof body.lot_size === 'number' && body.lot_size > 0 ? body.lot_size : lotSize;
+        setLotSize(nextLot);
+        if (typeof body.lot_size_source === 'string') setLotSizeSource(body.lot_size_source);
+        const nextSpot = typeof body.spot === 'number' && body.spot > 0 ? body.spot : spot;
+        if (typeof body.spot === 'number' && body.spot > 0) setSpot(body.spot);
+        const rows: OptionsChainRow[] = Array.isArray(body.chain) ? body.chain : [];
+        setLiveChain(rows);
+        setChainStatus({
+          source: body.pricing_source || (rows.length > 0 ? 'live_chain' : 'theoretical_bsm_fallback'),
+          broker: body.broker_id,
+          warning: body.warning || null,
+        });
+        await loadTemplate(activeTemplate, {
+          underlying: targetUnderlying,
+          expiry: nextExpiry,
+          spot: nextSpot,
+          lotSize: nextLot,
+          liveChainRows: rows,
+        });
+      } catch (err) {
+        setError(err instanceof Error ? err.message : 'Live option chain fetch failed.');
+      } finally {
+        setChainLoading(false);
+      }
+    },
+    [underlying, expiry, lotSize, spot, activeTemplate, loadTemplate]
   );
 
   const analyzeLegs = useCallback(
@@ -110,10 +233,13 @@ export function OptionsStudio({ templates, initialTemplate }: Props) {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
+            underlying,
+            expiry: expiry || undefined,
             spot,
             legs: nextLegs,
             dte_days: dteDays,
             charges_profile: chargesProfile,
+            use_broker_margin: true,
           }),
         });
         const body = await res.json();
@@ -125,20 +251,51 @@ export function OptionsStudio({ templates, initialTemplate }: Props) {
         setLoading(false);
       }
     },
-    [spot, dteDays, chargesProfile]
+    [underlying, expiry, spot, dteDays, chargesProfile]
   );
+
+  const handleUnderlyingChange = (nextU: string) => {
+    const upper = nextU.toUpperCase();
+    const defs = UNDERLYING_DEFAULTS[upper] || UNDERLYING_DEFAULTS.NIFTY;
+    setUnderlying(upper);
+    setExpiry('');
+    setAvailableExpiries([]);
+    setLiveChain([]);
+    setChainStatus(null);
+    setSpot(defs.spot);
+    setStep(defs.step);
+    setLotSize(defs.lotSize);
+    void loadTemplate(activeTemplate, {
+      underlying: upper,
+      expiry: '',
+      spot: defs.spot,
+      step: defs.step,
+      liveChainRows: [],
+    });
+  };
 
   useEffect(() => {
     const tid = initialTemplate?.id ?? 'iron_condor';
-    const sp = initialTemplate?.spot ?? 24200;
-    const st = initialTemplate?.step ?? 100;
-    const ls = initialTemplate?.lotSize ?? 75;
+    const u = (initialTemplate?.underlying || 'NIFTY').toUpperCase();
+    const defs = UNDERLYING_DEFAULTS[u] || UNDERLYING_DEFAULTS.NIFTY;
+    const sp = initialTemplate?.spot ?? defs.spot;
+    const st = initialTemplate?.step ?? defs.step;
+    const ls = initialTemplate?.lotSize;
+    setUnderlying(u);
     setSpot(sp);
     setStep(st);
-    setLotSize(ls);
-    void loadTemplate(tid, sp, st, ls, 7, 15, 'zerodha');
+    if (ls) setLotSize(ls);
+    void loadTemplate(tid, {
+      underlying: u,
+      spot: sp,
+      step: st,
+      lotSize: ls,
+      dteDays: 7,
+      ivPct: 15,
+      chargesProfile: 'zerodha',
+    });
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [initialTemplate?.id, initialTemplate?.spot]);
+  }, [initialTemplate?.id, initialTemplate?.spot, initialTemplate?.underlying]);
 
   const updateLeg = (idx: number, patch: Partial<OptionLeg>) => {
     const next = legs.map((l, i) => (i === idx ? { ...l, ...patch } : l));
@@ -225,25 +382,83 @@ export function OptionsStudio({ templates, initialTemplate }: Props) {
     );
   };
 
+  const pricingSource = analysis?.pricing_source || chainStatus?.source || 'theoretical_bsm_fallback';
+  const marginSource = analysis?.margin_source || 'estimated_heuristic';
+  const effLotSource = analysis?.lot_size_source || lotSizeSource;
+  const isLivePricing = pricingSource === 'live_chain';
+  const isBrokerMargin = marginSource === 'broker_span_api';
+
   return (
     <div className="space-y-6">
       <div className="flex flex-wrap items-end justify-between gap-4">
         <div>
           <h1 className="text-xl font-bold tracking-tight text-slate-100">Options Strategy Builder &amp; Payoff Charts</h1>
           <p className="text-sm text-slate-400">
-            Zero-dependency Black-Scholes Greeks, Expiry &amp; T+0 payoff simulation, breakevens, margin estimate, and April 2026 NSE Options charges.
+            Live broker option chain quotes &amp; SPAN+Exposure margin when connected, with forward-adjusted Black-Scholes fallback (Rf {analysis?.risk_free_rate_pct ?? 6.5}%) and dynamic instrument-master lot sizes.
           </p>
         </div>
-        <button
-          type="button"
-          onClick={() => void analyzeLegs(legs)}
-          disabled={loading || legs.length === 0}
-          className="inline-flex h-9 items-center gap-2 rounded-lg bg-sky-400 px-4 text-xs font-semibold text-sky-950 hover:bg-sky-300 disabled:opacity-50"
-        >
-          <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} />
-          Recalculate Payoff
-        </button>
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            onClick={() => void loadLiveChain(underlying, expiry)}
+            disabled={chainLoading || loading}
+            className="inline-flex h-9 items-center gap-2 rounded-lg border border-emerald-700/70 bg-emerald-950/30 px-3.5 text-xs font-semibold text-emerald-300 hover:border-emerald-400 disabled:opacity-50"
+          >
+            <Download className={`h-3.5 w-3.5 ${chainLoading ? 'animate-pulse' : ''}`} />
+            {chainLoading ? 'Fetching Live Chain...' : 'Load Live Option Chain'}
+          </button>
+          <button
+            type="button"
+            onClick={() => void analyzeLegs(legs)}
+            disabled={loading || legs.length === 0}
+            className="inline-flex h-9 items-center gap-2 rounded-lg bg-sky-400 px-4 text-xs font-semibold text-sky-950 hover:bg-sky-300 disabled:opacity-50"
+          >
+            <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} />
+            Recalculate Payoff
+          </button>
+        </div>
       </div>
+
+      {/* Explicit Pricing / Margin / Lot-Size Source Status Bar (N-07) */}
+      <div className="flex flex-wrap items-center gap-2 rounded-xl border border-slate-800 bg-[#0b1120] px-4 py-2.5 font-mono text-[11px]">
+        <span
+          className={`rounded border px-2 py-0.5 font-semibold ${
+            isLivePricing
+              ? 'border-emerald-700/70 bg-emerald-950/40 text-emerald-300'
+              : 'border-amber-700/70 bg-amber-950/40 text-amber-300'
+          }`}
+        >
+          Pricing: {isLivePricing ? `LIVE CHAIN (${chainStatus?.broker || 'BROKER'})` : 'THEORETICAL BSM FALLBACK'}
+        </span>
+        <span
+          className={`rounded border px-2 py-0.5 font-semibold ${
+            isBrokerMargin
+              ? 'border-emerald-700/70 bg-emerald-950/40 text-emerald-300'
+              : 'border-amber-700/70 bg-amber-950/40 text-amber-300'
+          }`}
+        >
+          Margin: {isBrokerMargin ? 'BROKER SPAN + EXPOSURE' : 'ESTIMATED HEURISTIC (NOT FOR LIVE SIZING)'}
+        </span>
+        <span className="rounded border border-slate-700 bg-[#111827] px-2 py-0.5 text-slate-300">
+          Lot Size: {lotSize} ({effLotSource === 'instrument_master' ? 'Instrument Master' : 'SEBI 2026 Fallback'})
+        </span>
+        {analysis?.forward_price && (
+          <span className="text-slate-400">
+            Fwd {analysis.forward_price.toFixed(1)} · Div {analysis.dividend_yield_pct ?? 1.2}% · Rf {analysis.risk_free_rate_pct ?? 6.5}%
+          </span>
+        )}
+      </div>
+
+      {(analysis?.pricing_warning || analysis?.margin_warning || chainStatus?.warning) && (
+        <div className="flex items-start gap-2.5 rounded-lg border border-amber-800/70 bg-amber-950/30 px-4 py-2.5 text-xs text-amber-200">
+          <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-400" />
+          <div className="space-y-0.5">
+            {chainStatus?.warning && <p>{chainStatus.warning}</p>}
+            {analysis?.pricing_warning && <p>{analysis.pricing_warning}</p>}
+            {analysis?.margin_warning && <p>{analysis.margin_warning}</p>}
+          </div>
+        </div>
+      )}
 
       {/* Templates Strip */}
       <div className="rounded-xl border border-slate-800 bg-[#111827] p-4 space-y-4">
@@ -265,7 +480,48 @@ export function OptionsStudio({ templates, initialTemplate }: Props) {
           ))}
         </div>
 
-        <div className="grid grid-cols-2 gap-3 sm:grid-cols-6">
+        <div className="grid grid-cols-2 gap-3 sm:grid-cols-4 lg:grid-cols-8">
+          <label className="space-y-1">
+            <span className="block text-[11px] font-medium text-slate-400">Underlying</span>
+            <select
+              value={underlying}
+              onChange={(e) => handleUnderlyingChange(e.target.value)}
+              className="h-9 w-full rounded-md border border-slate-700 bg-[#0b1120] px-2 font-mono text-xs text-slate-100"
+            >
+              {Object.keys(UNDERLYING_DEFAULTS).map((sym) => (
+                <option key={sym} value={sym}>
+                  {sym}
+                </option>
+              ))}
+            </select>
+          </label>
+          <label className="space-y-1">
+            <span className="block text-[11px] font-medium text-slate-400">Expiry</span>
+            {availableExpiries.length > 0 ? (
+              <select
+                value={expiry}
+                onChange={(e) => {
+                  setExpiry(e.target.value);
+                  void loadLiveChain(underlying, e.target.value);
+                }}
+                className="h-9 w-full rounded-md border border-slate-700 bg-[#0b1120] px-2 font-mono text-xs text-slate-100"
+              >
+                {availableExpiries.map((ex) => (
+                  <option key={ex} value={ex}>
+                    {ex}
+                  </option>
+                ))}
+              </select>
+            ) : (
+              <input
+                type="text"
+                placeholder="YYYY-MM-DD"
+                value={expiry}
+                onChange={(e) => setExpiry(e.target.value)}
+                className="h-9 w-full rounded-md border border-slate-700 bg-[#0b1120] px-2.5 font-mono text-xs text-slate-100"
+              />
+            )}
+          </label>
           <label className="space-y-1">
             <span className="block text-[11px] font-medium text-slate-400">Underlying Spot</span>
             <input type="number" value={spot} onChange={(e) => setSpot(Number(e.target.value))} className="h-9 w-full rounded-md border border-slate-700 bg-[#0b1120] px-2.5 font-mono text-xs text-slate-100 tabular-nums" />
@@ -342,8 +598,15 @@ export function OptionsStudio({ templates, initialTemplate }: Props) {
             )}
           </div>
           <div className="rounded-xl border border-slate-800 bg-[#111827] p-4">
-            <p className="text-[11px] uppercase tracking-wider text-slate-500">Est. Margin</p>
+            <p className="text-[11px] uppercase tracking-wider text-slate-500">
+              {isBrokerMargin ? 'SPAN + Exp Margin' : 'Est. Margin (Heuristic)'}
+            </p>
             <p className="mt-1 font-mono text-lg font-semibold text-slate-100 tabular-nums">{fmtInr(analysis.estimated_margin_inr)}</p>
+            {isBrokerMargin && analysis.span_margin_inr != null && (
+              <p className="mt-0.5 font-mono text-[10px] text-emerald-400 tabular-nums">
+                SPAN {fmtInr(analysis.span_margin_inr)} · Exp {fmtInr(analysis.exposure_margin_inr ?? 0)}
+              </p>
+            )}
           </div>
           <div className="rounded-xl border border-slate-800 bg-[#111827] p-4">
             <p className="text-[11px] uppercase tracking-wider text-slate-500">2026 Charges</p>

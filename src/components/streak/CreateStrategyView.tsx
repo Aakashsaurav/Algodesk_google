@@ -8,9 +8,11 @@ import {
   Play,
   Plus,
   Save,
+  SlidersHorizontal,
   Trash2,
   X,
 } from 'lucide-react';
+import { BacktestOptimizerPanel } from './BacktestOptimizerPanel';
 import { BacktestResultsView } from './BacktestResultsView';
 import { CandlestickChartPanel } from './CandlestickChartPanel';
 import type { QuickOrderTarget } from './QuickOrderModal';
@@ -142,6 +144,7 @@ export function CreateStrategyView({
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
   const [backtestResult, setBacktestResult] = useState<BacktestFullResult | null>(null);
+  const [optimizerOpen, setOptimizerOpen] = useState(false);
   const [myStrategiesOpen, setMyStrategiesOpen] = useState(false);
   const [executeModalOpen, setExecuteModalOpen] = useState(false);
   const [savedRuleIdForRun, setSavedRuleIdForRun] = useState<string | undefined>(undefined);
@@ -457,10 +460,231 @@ export function CreateStrategyView({
     }
   };
 
+  const patchGroupByPath = (
+    group: VisualConditionGroup,
+    segments: string[],
+    val: number | string
+  ): VisualConditionGroup => {
+    const cloned: VisualConditionGroup = JSON.parse(JSON.stringify(group));
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    let cur: any = cloned.conditions;
+    for (let i = 0; i < segments.length - 1; i++) {
+      const seg = segments[i];
+      if (Array.isArray(cur) && /^\d+$/.test(seg)) {
+        cur = cur[Number(seg)];
+      } else if (cur && typeof cur === 'object' && seg in cur) {
+        cur = cur[seg];
+      } else {
+        return cloned;
+      }
+    }
+    const leaf = segments[segments.length - 1];
+    if (cur && typeof cur === 'object' && leaf) {
+      cur[leaf] = val;
+    }
+    return cloned;
+  };
+
+  const handleApplyOptimizedCandidate = async (
+    candidate: Record<string, number | string>,
+    opts?: {
+      runBacktest?: boolean;
+      overrideSymbols?: string[];
+      overrideFrom?: string;
+      overrideTo?: string;
+      overrideBtMode?: 'portfolio' | 'individual';
+    }
+  ) => {
+    const nextPyParams = { ...pythonParams };
+    let nextEntry = entryGroup;
+    let nextExit = exitGroup;
+    let nextSl = stopLoss;
+    let nextTp = takeProfit;
+    let nextTsl = trailingSl;
+    let nextTrailTrig = trailTriggerPct;
+    let nextTrailStep = trailStepPct;
+    let nextMaxPos = maxOpenPositions;
+
+    for (const [k, v] of Object.entries(candidate)) {
+      if (k.startsWith('param:')) {
+        nextPyParams[k.slice(6)] = v;
+      } else if (k.startsWith('rule:entry.')) {
+        nextEntry = patchGroupByPath(nextEntry, k.slice('rule:entry.'.length).split('.'), v);
+      } else if (k.startsWith('rule:exit.')) {
+        nextExit = patchGroupByPath(nextExit, k.slice('rule:exit.'.length).split('.'), v);
+      } else if (k === 'risk:stop_loss_pct') {
+        nextSl = Number(v);
+      } else if (k === 'risk:take_profit_pct') {
+        nextTp = Number(v);
+      } else if (k === 'risk:trailing_sl_pct') {
+        nextTsl = Number(v);
+      } else if (k === 'risk:trail_trigger_pct') {
+        nextTrailTrig = Number(v);
+      } else if (k === 'risk:trail_step_pct') {
+        nextTrailStep = Number(v);
+      } else if (k === 'risk:max_open_positions') {
+        nextMaxPos = Math.max(1, Math.round(Number(v)));
+      }
+    }
+
+    const nextBtMode = opts?.overrideBtMode ?? btMode;
+    const nextSymbols = opts?.overrideSymbols?.length ? opts.overrideSymbols : symbols;
+    const nextFrom = opts?.overrideFrom || fromDate;
+    const nextTo = opts?.overrideTo || toDate;
+
+    setPythonParams(nextPyParams);
+    setEntryGroup(nextEntry);
+    setExitGroup(nextExit);
+    setStopLoss(nextSl);
+    setTakeProfit(nextTp);
+    setTrailingSl(nextTsl);
+    setTrailTriggerPct(nextTrailTrig);
+    setTrailStepPct(nextTrailStep);
+    setMaxOpenPositions(nextMaxPos);
+    setBtMode(nextBtMode);
+    if (opts?.overrideSymbols?.length) {
+      setSymbols(nextSymbols);
+      setBasketOrUniverse('');
+      setActiveChartSymbol(nextSymbols[0]);
+    }
+    if (opts?.overrideFrom) setFromDate(nextFrom);
+    if (opts?.overrideTo) setToDate(nextTo);
+
+    setOptimizerOpen(false);
+    setNotice('Applied optimized parameters to strategy.');
+
+    if (!opts?.runBacktest) return;
+
+    setRunning(true);
+    setError('');
+    try {
+      const useUniverse =
+        !opts?.overrideSymbols?.length && basketOrUniverse.startsWith('universe:')
+          ? basketOrUniverse.slice(9)
+          : undefined;
+      const effRuleId = savedRuleIdForRun || ruleId;
+      const effSegment =
+        holdingType === 'MIS'
+          ? 'equity_intraday'
+          : segment === 'equity_intraday'
+            ? 'equity_delivery'
+            : segment;
+      const patchedRuleDef: VisualRuleDef = {
+        ...buildRuleDef(),
+        entry: nextEntry,
+        exit: useExitConditions ? nextExit : undefined,
+        stop_loss_pct: nextSl,
+        take_profit_pct: nextTp,
+        trailing_sl_pct: nextTsl,
+        trail_trigger_pct: nextTrailTrig,
+        trail_step_pct: nextTrailStep,
+        segment: effSegment,
+      };
+      const payload: Record<string, unknown> = {
+        mode: nextBtMode,
+        allocation_mode: allocationMode,
+        capital_per_trade: allocationMode === 'fixed_capital' ? capitalPerTrade : undefined,
+        max_open_positions: nextMaxPos,
+        strategy_mode: mode === 'python' ? 'python' : 'visual',
+        strategy: mode === 'python' ? selectedPythonId : effRuleId ? `visual:${effRuleId}` : 'visual:inline',
+        rule_def: mode !== 'python' ? patchedRuleDef : undefined,
+        params: mode === 'python' ? nextPyParams : undefined,
+        symbols: useUniverse ? undefined : nextSymbols,
+        universe: useUniverse,
+        exchange: 'NSE',
+        timeframe,
+        from_date: nextFrom,
+        to_date: nextTo,
+        start_time: to24HourTime(startHour, startMinute, startAmPm),
+        end_time: to24HourTime(endHour, endMinute, endAmPm),
+        holding_type: holdingType,
+        strategy_cycle: strategyCycle ? Number(strategyCycle) : undefined,
+        side,
+        short_intraday_only: shortIntradayOnly,
+        initial_capital: initialCapital,
+        stop_loss_pct: nextSl,
+        take_profit_pct: nextTp,
+        trailing_sl_pct: nextTrailTrig > 0 ? 0 : nextTsl,
+        trail_trigger_pct: nextTrailTrig,
+        trail_step_pct: nextTrailStep,
+        intraday_square_off_time: intradaySquareOffTime.trim() || undefined,
+        charges_profile: chargesProfile,
+        segment: effSegment,
+      };
+      const res = await apiFetch('/api/streak/backtest', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      });
+      const body = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(body.detail || 'Backtest failed.');
+      setBacktestResult(body as BacktestFullResult);
+      onRefreshMeta();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Backtest execution failed.');
+    } finally {
+      setRunning(false);
+    }
+  };
+
   const mySavedStrategies = useMemo(
     () => (meta.visual_rules || []).filter((r) => r.kind === 'strategy'),
     [meta.visual_rules]
   );
+
+  // Switch cleanly to full Backtest Optimizer workspace when opened
+  if (optimizerOpen) {
+    const useUniverse = basketOrUniverse.startsWith('universe:') ? basketOrUniverse.slice(9) : undefined;
+    const effSegment =
+      holdingType === 'MIS'
+        ? 'equity_intraday'
+        : segment === 'equity_intraday'
+          ? 'equity_delivery'
+          : segment;
+    return (
+      <BacktestOptimizerPanel
+        meta={meta}
+        baseConfig={{
+          strategyMode: mode === 'python' ? 'python' : 'visual',
+          strategyId: mode === 'python' ? selectedPythonId : (ruleId || 'visual_inline'),
+          strategyName:
+            name && name !== 'Untitled Strategy'
+              ? name
+              : mode === 'python'
+                ? ((meta.strategy_specs || []).find((s) => s.id === selectedPythonId)?.name || selectedPythonId)
+                : 'Visual Strategy',
+          pythonParams: mode === 'python' ? pythonParams : undefined,
+          ruleDef: mode !== 'python' ? { ...buildRuleDef(), segment: effSegment } : undefined,
+          btMode,
+          allocationMode,
+          capitalPerTrade,
+          maxOpenPositions,
+          initialCapital,
+          symbols,
+          universe: useUniverse,
+          timeframe,
+          fromDate,
+          toDate,
+          startTime: to24HourTime(startHour, startMinute, startAmPm),
+          endTime: to24HourTime(endHour, endMinute, endAmPm),
+          holdingType,
+          strategyCycle: strategyCycle ? Number(strategyCycle) : undefined,
+          side,
+          shortIntradayOnly,
+          stopLossPct: stopLoss,
+          takeProfitPct: takeProfit,
+          trailingSlPct: trailingSl,
+          trailTriggerPct,
+          trailStepPct,
+          intradaySquareOffTime: intradaySquareOffTime.trim() || undefined,
+          chargesProfile,
+          segment: effSegment,
+        }}
+        onBack={() => setOptimizerOpen(false)}
+        onApplyParams={(cand, opts) => void handleApplyOptimizedCandidate(cand, opts)}
+      />
+    );
+  }
 
   // Switch cleanly to full Backtest Results page when a backtest completes
   if (backtestResult) {
@@ -470,6 +694,10 @@ export function CreateStrategyView({
         meta={meta}
         onBack={() => setBacktestResult(null)}
         onViewStrategy={() => setBacktestResult(null)}
+        onOptimize={() => {
+          setBacktestResult(null);
+          setOptimizerOpen(true);
+        }}
         onCopyStrategy={() => {
           setRuleId(undefined);
           setName(`${name} (Copy)`);
@@ -1046,6 +1274,23 @@ export function CreateStrategyView({
             )}
             <button
               type="button"
+              onClick={() => {
+                setError('');
+                const useUniverse = basketOrUniverse.startsWith('universe:') ? basketOrUniverse.slice(9) : undefined;
+                if (!useUniverse && symbols.length === 0) {
+                  setError('Add at least one instrument before opening the optimizer.');
+                  return;
+                }
+                setOptimizerOpen(true);
+              }}
+              disabled={running || saving}
+              className="inline-flex min-h-[38px] items-center gap-1.5 rounded-lg border border-sky-700/70 bg-sky-950/30 px-4 text-xs font-semibold text-sky-300 hover:border-sky-400 disabled:opacity-50"
+            >
+              <SlidersHorizontal className="h-3.5 w-3.5" />
+              <span>Optimize</span>
+            </button>
+            <button
+              type="button"
               onClick={() => void handleOpenExecuteModal()}
               disabled={running || saving}
               className="inline-flex min-h-[38px] items-center gap-1.5 rounded-lg bg-sky-500 px-5 text-xs font-semibold text-slate-950 hover:bg-sky-400 disabled:opacity-50"
@@ -1474,6 +1719,18 @@ export function CreateStrategyView({
                   className="min-h-[38px] rounded-lg border border-slate-700 bg-[#0b1120] px-5 text-xs font-semibold text-sky-300 hover:border-sky-400 disabled:opacity-50"
                 >
                   Back
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setExecuteModalOpen(false);
+                    setOptimizerOpen(true);
+                  }}
+                  disabled={running}
+                  className="inline-flex min-h-[38px] items-center gap-1.5 rounded-lg border border-sky-700/70 bg-sky-950/30 px-4 text-xs font-semibold text-sky-300 hover:border-sky-400 disabled:opacity-50"
+                >
+                  <SlidersHorizontal className="h-3.5 w-3.5" />
+                  <span>Optimize...</span>
                 </button>
                 <button
                   type="button"

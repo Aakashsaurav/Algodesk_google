@@ -45,7 +45,14 @@ from core.historical import (
     resample_ohlcv_rows,
     resolve_base_timeframe,
 )
-from indicators.toolkit import IndicatorToolkit, available_backends
+from indicators.toolkit import (
+    CANONICAL_INDICATOR_BACKEND,
+    IndicatorToolkit,
+    available_backends,
+    build_indicator_backend_manifest,
+    compute_min_warmup_bars,
+    resolve_indicator_backend,
+)
 from screener.base import BaseScreen, ColumnSpec
 from screener.engine import (
     _infer_columns_from_metrics,
@@ -326,7 +333,7 @@ class LiveScreenerEngine:
         self._timeframe: str = "1day"
         self._base_timeframe: str = "1day"
         self._provider: str = "upstox"
-        self._backend: str = "auto"
+        self._backend: str = CANONICAL_INDICATOR_BACKEND
         self._required_bars: int = 0
         self._lookback_days: int = 0
         self._poll_interval_sec: float = 2.0
@@ -674,13 +681,14 @@ class LiveScreenerEngine:
         rule_def: Optional[Dict[str, Any]] = None,
         params: Optional[Dict[str, Any]] = None,
         provider: Optional[str] = None,
-        backend: str = "auto",
+        backend: str = CANONICAL_INDICATOR_BACKEND,
         poll_interval_sec: float = 2.0,
         closed_bars_only: bool = True,
         hist_fetcher: Optional[Callable[..., List[Dict[str, Any]]]] = None,
         live_fetcher: Optional[Callable[[List[str]], Dict[str, Dict[str, Any]]]] = None,
     ) -> Dict[str, Any]:
         """Start (or restart) the Live Screener: historical warmup once -> continuous WS inspection."""
+        resolved_backend, _, _ = resolve_indicator_backend(backend, strict_opt_in=True)
         # Stop any prior session cleanly before re-initializing
         self.stop(silent=True)
 
@@ -710,7 +718,12 @@ class LiveScreenerEngine:
         eff_exch = (exchange or "NSE").strip().upper()
         eff_provider = (provider or config.ACTIVE_DATA_CONNECTION or "yfinance").strip().lower()
         lb_bars = int(screen.lookback_bars(resolved_params)) if hasattr(screen, "lookback_bars") else 0
-        req_bars = max(lb_bars, int(screen.required_bars(resolved_params)))
+        raw_req_bars = max(lb_bars, int(screen.required_bars(resolved_params)))
+        req_bars = compute_min_warmup_bars(
+            params=resolved_params,
+            rule_def=rule_def,
+            required_bars=raw_req_bars,
+        )
         auto_days = compute_auto_lookback_days(req_bars, tf)
 
         uni_bundle = self._universes.resolve(
@@ -744,7 +757,7 @@ class LiveScreenerEngine:
             self._timeframe = tf
             self._base_timeframe = base_tf
             self._provider = eff_provider
-            self._backend = backend or "auto"
+            self._backend = resolved_backend
             self._required_bars = req_bars
             self._lookback_days = auto_days
             self._poll_interval_sec = interval
@@ -1106,6 +1119,12 @@ class LiveScreenerEngine:
                 "base_timeframe": self._base_timeframe,
                 "provider": self._provider,
                 "backend": self._backend,
+                "indicator_backend": self._backend,
+                "indicator_library_versions": build_indicator_backend_manifest(
+                    self._backend,
+                    warmup_bars_enforced=self._required_bars,
+                )["library_versions"],
+                "warmup_bars_enforced": self._required_bars,
                 "required_bars": self._required_bars,
                 "lookback_days": self._lookback_days,
                 "poll_interval_sec": self._poll_interval_sec,

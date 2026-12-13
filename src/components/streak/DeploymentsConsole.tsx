@@ -80,6 +80,24 @@ export function DeploymentsConsole({ onGoToStrategies, onGoToRisk }: Props) {
   const [modeFilter, setModeFilter] = useState<'all' | 'paper' | 'live'>('all');
   const [busyId, setBusyId] = useState<string | null>(null);
   const [reconciling, setReconciling] = useState(false);
+  const [verifyingStops, setVerifyingStops] = useState(false);
+  const [driftLoading, setDriftLoading] = useState(false);
+  const [driftReport, setDriftReport] = useState<{
+    date_ist?: string;
+    fills_compared?: number;
+    mean_abs_drift_bps?: number;
+    max_abs_drift_bps?: number;
+    avg_paper_slippage_bps?: number;
+    avg_backtest_slippage_bps?: number;
+    within_parity_band?: boolean;
+    rows?: Array<{
+      symbol: string;
+      side: string;
+      paper_slippage_bps: number;
+      backtest_slippage_bps: number;
+      drift_bps: number;
+    }>;
+  } | null>(null);
   const [expandedLogId, setExpandedLogId] = useState<string | null>(null);
   const [feedback, setFeedback] = useState<{ ok: boolean; text: string } | null>(null);
   const wsRef = useRef<WebSocket | null>(null);
@@ -146,6 +164,46 @@ export function DeploymentsConsole({ onGoToStrategies, onGoToRisk }: Props) {
       setFeedback({ ok: false, text: err instanceof Error ? err.message : 'Reconciliation failed.' });
     } finally {
       setReconciling(false);
+    }
+  };
+
+  const handleVerifyProtectiveStops = async () => {
+    setVerifyingStops(true);
+    setFeedback(null);
+    try {
+      const res = await apiFetch('/api/streak/deployments/reconcile-stops', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ auto_place_missing_stops: true, auto_square_off_unprotected: false }),
+      });
+      const body = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(body.detail || 'Protective stop verification failed.');
+      const checked = Number(body.checked_positions ?? 0);
+      const unprot = Array.isArray(body.unprotected_positions) ? body.unprotected_positions.length : 0;
+      const repaired = Array.isArray(body.stops_placed) ? body.stops_placed.length : 0;
+      setFeedback({
+        ok: Boolean(body.ok),
+        text: `Broker SL audit: checked ${checked} live position(s), ${unprot} unprotected found, ${repaired} broker stop(s) placed.`,
+      });
+      await fetchDeployments();
+    } catch (err) {
+      setFeedback({ ok: false, text: err instanceof Error ? err.message : 'Stop verification failed.' });
+    } finally {
+      setVerifyingStops(false);
+    }
+  };
+
+  const handleLoadDriftReport = async () => {
+    setDriftLoading(true);
+    try {
+      const res = await apiFetch('/api/streak/deployments/drift-report');
+      const body = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(body.detail || 'Failed to load paper drift report.');
+      setDriftReport(body);
+    } catch (err) {
+      setFeedback({ ok: false, text: err instanceof Error ? err.message : 'Failed to load drift report.' });
+    } finally {
+      setDriftLoading(false);
     }
   };
 
@@ -541,6 +599,23 @@ export function DeploymentsConsole({ onGoToStrategies, onGoToRisk }: Props) {
           </button>
           <button
             type="button"
+            disabled={verifyingStops}
+            onClick={() => void handleVerifyProtectiveStops()}
+            className="inline-flex min-h-[36px] items-center gap-1.5 rounded-lg border border-amber-700/70 bg-amber-950/30 px-3 text-xs font-semibold text-amber-300 hover:border-amber-400 disabled:opacity-50"
+          >
+            <ShieldAlert className={`h-3.5 w-3.5 ${verifyingStops ? 'animate-pulse' : ''}`} />
+            <span>{verifyingStops ? 'Verifying Stops...' : 'Verify Broker Stops'}</span>
+          </button>
+          <button
+            type="button"
+            disabled={driftLoading}
+            onClick={() => void handleLoadDriftReport()}
+            className="inline-flex min-h-[36px] items-center gap-1.5 rounded-lg border border-sky-700/70 bg-sky-950/30 px-3 text-xs font-semibold text-sky-300 hover:border-sky-400 disabled:opacity-50"
+          >
+            <span>{driftLoading ? 'Loading Drift...' : 'Paper Drift Report'}</span>
+          </button>
+          <button
+            type="button"
             onClick={() => void fetchDeployments()}
             className="inline-flex min-h-[36px] items-center gap-1.5 rounded-lg border border-slate-700 bg-[#111827] px-3 text-xs font-semibold text-slate-200 hover:border-sky-400"
           >
@@ -623,6 +698,41 @@ export function DeploymentsConsole({ onGoToStrategies, onGoToRisk }: Props) {
           </p>
         </div>
       </div>
+
+      {driftReport && (
+        <div className="rounded-xl border border-sky-800/60 bg-[#111827] p-4 text-xs">
+          <div className="flex items-center justify-between gap-2">
+            <div className="font-semibold text-sky-300">
+              Daily Paper vs Backtest Fill Drift Report ({driftReport.date_ist || 'Today IST'})
+            </div>
+            <button
+              type="button"
+              onClick={() => setDriftReport(null)}
+              className="text-[11px] text-slate-400 hover:text-slate-200"
+            >
+              Dismiss
+            </button>
+          </div>
+          <div className="mt-2 flex flex-wrap gap-6 font-mono text-[11px] text-slate-300 tabular-nums">
+            <span>Paper fills compared: <strong>{driftReport.fills_compared ?? 0}</strong></span>
+            <span>Avg paper slip: <strong>{(driftReport.avg_paper_slippage_bps ?? 0).toFixed(2)} bps</strong></span>
+            <span>Avg backtest model: <strong>{(driftReport.avg_backtest_slippage_bps ?? 0).toFixed(2)} bps</strong></span>
+            <span>Mean |drift|: <strong>{(driftReport.mean_abs_drift_bps ?? 0).toFixed(2)} bps</strong></span>
+            <span className={driftReport.within_parity_band !== false ? 'text-emerald-300' : 'text-amber-300'}>
+              {driftReport.within_parity_band !== false ? 'Within Parity Band (≤5 bps)' : 'Drift Exceeds Parity Band'}
+            </span>
+          </div>
+          {Array.isArray(driftReport.rows) && driftReport.rows.length > 0 && (
+            <div className="mt-2 flex flex-wrap gap-2 font-mono text-[11px]">
+              {driftReport.rows.slice(0, 12).map((row, idx) => (
+                <span key={`${row.symbol}-${idx}`} className="rounded border border-slate-700 bg-[#0b1120] px-2 py-0.5 text-slate-300">
+                  {row.symbol} {row.side}: paper {row.paper_slippage_bps.toFixed(1)} bps vs bt {row.backtest_slippage_bps.toFixed(1)} bps (Δ {row.drift_bps.toFixed(1)} bps)
+                </span>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
 
       {/* Pending 1-Click Actionable Alerts Queue */}
       {pendingAlerts.length > 0 && (
@@ -1122,6 +1232,19 @@ export function DeploymentsConsole({ onGoToStrategies, onGoToRisk }: Props) {
                                             · Active SL ₹{p.active_stop.toFixed(2)} ({stopTag})
                                           </span>
                                         )}
+                                        {d.exec_mode === 'live_auto' && (
+                                          <span
+                                            className={
+                                              p.broker_stop_order_id && p.broker_stop_status !== 'FAILED'
+                                                ? ' ml-1.5 rounded border border-emerald-700/60 bg-emerald-950/30 px-1.5 py-0.5 text-[10px] text-emerald-300'
+                                                : ' ml-1.5 rounded border border-red-700/60 bg-red-950/30 px-1.5 py-0.5 text-[10px] text-red-300'
+                                            }
+                                          >
+                                            {p.broker_stop_order_id && p.broker_stop_status !== 'FAILED'
+                                              ? `Broker SL ${p.broker_stop_trigger_price ? `₹${Number(p.broker_stop_trigger_price).toFixed(2)}` : p.broker_stop_order_id}`
+                                              : 'UNPROTECTED (No Broker SL)'}
+                                          </span>
+                                        )}
                                       </div>
                                     );
                                   })}
@@ -1239,12 +1362,14 @@ export function DeploymentsConsole({ onGoToStrategies, onGoToRisk }: Props) {
                             className={
                               d.status === 'RUNNING'
                                 ? 'font-semibold text-emerald-400'
-                                : d.status === 'PAUSED'
-                                  ? 'font-semibold text-amber-400'
-                                  : 'text-slate-400'
+                                : d.status === 'PAUSED_PROTECTING'
+                                  ? 'font-semibold text-amber-300'
+                                  : d.status === 'PAUSED'
+                                    ? 'font-semibold text-amber-400'
+                                    : 'text-slate-400'
                             }
                           >
-                            {d.status}
+                            {d.status === 'PAUSED_PROTECTING' ? 'PAUSED (SL/TP ACTIVE)' : d.status}
                           </div>
                           <div className="text-[10px] text-slate-500">
                             {d.exec_mode === 'live_alert'
@@ -1265,12 +1390,12 @@ export function DeploymentsConsole({ onGoToStrategies, onGoToRisk }: Props) {
                                 type="button"
                                 disabled={busyId === d.id}
                                 onClick={() => void handleControl(d.id, 'pause')}
-                                title="Pause"
+                                title="Pause new entries (keeps SL/TP active for open positions)"
                                 className="rounded border border-slate-700 p-1.5 text-slate-300 hover:border-amber-400"
                               >
                                 <Pause className="h-3.5 w-3.5" />
                               </button>
-                            ) : d.status === 'PAUSED' ? (
+                            ) : d.status === 'PAUSED' || d.status === 'PAUSED_PROTECTING' ? (
                               <button
                                 type="button"
                                 disabled={busyId === d.id}

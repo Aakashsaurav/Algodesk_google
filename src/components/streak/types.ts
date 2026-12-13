@@ -330,6 +330,10 @@ export interface DeploySpec {
   product?: string;
   evaluation_mode?: 'completed_bar' | 'intrabar';
   charges_overrides?: Record<string, unknown>;
+  indicator_backend?: string;
+  backtest_indicator_backend?: string;
+  indicator_library_versions?: Record<string, string>;
+  warmup_bars_enforced?: number;
 }
 
 export interface BacktestRunSummary {
@@ -411,6 +415,22 @@ export interface BackendMonthlyReturn {
   trades: number;
 }
 
+export interface DataAdjustmentSummary {
+  mode: string;
+  mode_label?: string;
+  status: string;
+  status_label?: string;
+  as_of_date?: string | null;
+  corporate_actions_as_of?: string | null;
+  corporate_actions_source?: string | null;
+  actions_applied_count?: number;
+  recorded_actions_count?: number;
+  dataset_hash?: string;
+  symbols_checked?: number;
+  unadjusted_discontinuities_count?: number;
+  summary?: string;
+}
+
 export interface BacktestFullResult extends BacktestRunSummary {
   ok: boolean;
   side?: 'LONG' | 'SHORT' | 'BOTH';
@@ -427,6 +447,15 @@ export interface BacktestFullResult extends BacktestRunSummary {
   indicator_columns?: string[];
   has_ohlcv_export?: boolean;
   adjustment_mode?: string;
+  data_adjustment?: DataAdjustmentSummary;
+  dataset_hash?: string;
+  as_of_date?: string;
+  indicator_backend?: string;
+  indicator_backend_requested?: string;
+  indicator_backend_explicit_opt_in?: boolean;
+  indicator_library_versions?: Record<string, string>;
+  max_recursive_period?: number;
+  warmup_bars_enforced?: number;
   cost_model?: {
     profile: string;
     segment: string;
@@ -442,20 +471,51 @@ export interface BacktestFullResult extends BacktestRunSummary {
   sample_warning?: string | null;
   reproducibility_manifest?: Record<string, unknown>;
   warnings?: string[];
-  sharpe_ratio: number;
-  daily_sharpe_ratio?: number;
-  bar_sharpe_ratio?: number;
-  sharpe_daily?: number;
-  sharpe_bar?: number;
+  sharpe_ratio: number | null;
+  daily_sharpe_ratio?: number | null;
+  bar_sharpe_ratio?: number | null;
+  sharpe_daily?: number | null;
+  sharpe_bar?: number | null;
+  sharpe_suppressed?: boolean;
+  sharpe_warning?: string | null;
+  risk_free_rate_pct?: number;
+  futures_margin_pct?: number;
+  risk_gate?: {
+    enabled?: boolean;
+    kill_switch_triggered?: boolean;
+    daily_loss_halt_days?: string[];
+    rejected_counts?: Record<string, number>;
+    total_rejected?: number;
+    effective_limits?: Record<string, unknown>;
+  };
+  execution_profile?: string;
+  liquidity_tier?: string;
+  statutory_and_brokerage_charges?: number;
+  slippage_cost?: number;
+  net_pnl_before_slippage?: number;
+  pnl_breakdown?: {
+    gross_pnl: number;
+    statutory_and_brokerage_charges: number;
+    net_pnl_before_slippage: number;
+    slippage_cost: number;
+    total_charges: number;
+    net_pnl_after_slippage: number;
+  };
   execution_assumptions?: {
+    execution_profile?: string;
+    liquidity_tier?: string;
     entry_fill?: string;
     stop_fill?: string;
+    stop_slippage_applied?: boolean;
     same_bar_exit?: boolean;
     entry_bar_stop_checked?: boolean;
     no_same_bar_strategy_exit?: boolean;
     sharpe_method?: string;
-    spread_bps?: number;
-    max_volume_participation_pct?: number;
+    risk_free_rate_pct?: number;
+    slippage_bps?: number | null;
+    spread_bps?: number | null;
+    max_volume_participation_pct?: number | null;
+    tick_alignment?: string;
   };
   profit_factor: number;
   winning_trades?: number;
@@ -466,6 +526,7 @@ export interface BacktestFullResult extends BacktestRunSummary {
   stats_net?: BackendTradeStats;
   stats_gross?: BackendTradeStats;
   monthly_returns?: BackendMonthlyReturn[];
+  monthly_returns_gross?: BackendMonthlyReturn[];
   charges_breakdown: ChargeBreakdown;
   equity_curve: Array<{ date: string; equity: number; drawdown_pct: number; open_positions?: number }>;
   per_symbol: Array<{
@@ -489,6 +550,7 @@ export interface BacktestFullResult extends BacktestRunSummary {
     stats_net?: BackendTradeStats;
     stats_gross?: BackendTradeStats;
     monthly_returns?: BackendMonthlyReturn[];
+    monthly_returns_gross?: BackendMonthlyReturn[];
   }>;
   trades: BacktestTradeRow[];
   errors?: Array<{ symbol: string; error: string }>;
@@ -529,6 +591,8 @@ export interface OmsOrderRecord {
   reason?: string;
   rejection_reason?: string;
   error_class?: string;
+  tenant_id?: string;
+  slice_order_ids?: string[];
   created_at_ist: string;
   updated_at_ist: string;
 }
@@ -558,6 +622,8 @@ export interface DeploymentRecord {
   evaluation_mode?: 'completed_bar' | 'intrabar';
   product?: string;
   status: string;
+  protection_mode?: string;
+  entries_blocked?: boolean;
   strategy_id: string;
   strategy_name: string;
   strategy_mode: 'visual' | 'python';
@@ -598,6 +664,11 @@ export interface DeploymentRecord {
     active_stop?: number | null;
     trail_steps?: number;
     trail_armed?: boolean;
+    broker_stop_client_order_id?: string | null;
+    broker_stop_order_id?: string | null;
+    broker_stop_trigger_price?: number | null;
+    broker_stop_status?: string | null;
+    broker_stop_updated_at_ist?: string | null;
   }>;
   orders_count?: number;
   orders?: OmsOrderRecord[];
@@ -757,3 +828,242 @@ export type PlatformNavId =
   | 'risk'
   | 'terminal'
   | 'connections';
+
+export interface OptimizableParamSpec {
+  key: string;
+  label: string;
+  group: 'strategy' | 'visual_rule' | 'risk';
+  type: 'int' | 'float' | 'str';
+  default: number | string;
+  min?: number;
+  max?: number;
+  step?: number;
+  min_bound?: number | null;
+  max_bound?: number | null;
+  options?: string[];
+}
+
+export interface OptimizerScoreMetrics {
+  score: number;
+  net_pnl: number;
+  gross_pnl: number;
+  total_charges: number;
+  total_return_pct: number;
+  max_drawdown_pct: number;
+  sharpe_ratio: number;
+  profit_factor: number;
+  calmar: number;
+  win_rate_pct: number;
+  total_trades: number;
+  initial_capital: number;
+  final_equity: number;
+  feasible: boolean;
+  constraint_reason?: string;
+}
+
+export interface MonteCarloTradeInput {
+  pnl: number;
+  entry_price?: number;
+  exit_price?: number;
+  qty?: number;
+}
+
+export interface MonteCarloQuantiles {
+  p5: number;
+  p25: number;
+  p50: number;
+  p75: number;
+  p95: number;
+  p99?: number;
+  mean: number;
+}
+
+export interface MonteCarloFanPoint {
+  step: number;
+  trade_idx: number;
+  actual: number;
+  p5: number;
+  p25: number;
+  p50: number;
+  p75: number;
+  p95: number;
+}
+
+export interface MonteCarloHistBin {
+  bin_from: number;
+  bin_to: number;
+  label: string;
+  count: number;
+  pct: number;
+}
+
+export interface MonteCarloResult {
+  ok: boolean;
+  insufficient_trades: boolean;
+  config: {
+    simulations: number;
+    mode: 'shuffle' | 'resample';
+    skip_trade_pct: number;
+    extra_slippage_bps: number;
+    seed: number;
+    trade_count: number;
+    avg_trades_per_sim?: number;
+    initial_capital: number;
+  };
+  baseline: {
+    final_equity: number;
+    net_pnl: number;
+    return_pct: number;
+    max_drawdown_pct: number;
+    total_trades: number;
+  };
+  final_equity: MonteCarloQuantiles;
+  return_pct: MonteCarloQuantiles;
+  max_drawdown_pct: MonteCarloQuantiles;
+  probabilities: {
+    profit_pct: number;
+    beat_baseline_pct: number;
+    dd_over_10_pct: number;
+    dd_over_20_pct: number;
+    ruin_pct: number;
+  };
+  fan_curve: MonteCarloFanPoint[];
+  dd_histogram: MonteCarloHistBin[];
+  verdict: string;
+}
+
+export interface BayesianHistoryPoint {
+  trial: number;
+  score: number;
+  best_score: number;
+  phase: 'explore' | 'tpe';
+  feasible: boolean;
+}
+
+export interface OptimizerTrialRow {
+  rank?: number;
+  trial_id: number;
+  params: Record<string, number | string>;
+  is_metrics: OptimizerScoreMetrics;
+  oos_metrics?: OptimizerScoreMetrics | null;
+  oos_efficiency_pct?: number | null;
+  stability_score?: number | null;
+  stability_label?: string;
+  wf_wins?: number;
+  mc_trades?: MonteCarloTradeInput[];
+  mc_source?: string;
+  mc_initial_capital?: number;
+}
+
+export interface OptimizerAxis {
+  key: string;
+  label: string;
+  type: string;
+  values: Array<number | string>;
+}
+
+export interface OptimizerHeatmapPayload {
+  x_key: string;
+  x_label: string;
+  x_values: Array<number | string>;
+  y_key: string;
+  y_label: string;
+  y_values: Array<number | string>;
+  fixed_params: Record<string, number | string>;
+  cells: Array<{
+    trial_id: number;
+    x: number | string;
+    y: number | string;
+    score: number;
+    total_return_pct: number;
+    profit_factor: number;
+    max_drawdown_pct: number;
+    total_trades: number;
+    feasible: boolean;
+  }>;
+}
+
+export interface WalkForwardFoldRow {
+  fold: number;
+  is_from: string;
+  is_to: string;
+  is_days: number;
+  oos_from: string;
+  oos_to: string;
+  oos_days: number;
+  best_params: Record<string, number | string>;
+  is_metrics: OptimizerScoreMetrics;
+  oos_metrics: OptimizerScoreMetrics;
+  fold_wfe_pct: number;
+}
+
+export interface WalkForwardSummary {
+  folds: WalkForwardFoldRow[];
+  wf_mode: 'rolling' | 'anchored';
+  overall_wfe_pct: number;
+  stitched_initial_capital: number;
+  stitched_final_equity: number;
+  stitched_net_pnl: number;
+  stitched_return_pct: number;
+  stitched_max_drawdown_pct: number;
+  stitched_profit_factor: number;
+  stitched_win_rate_pct: number;
+  stitched_total_trades: number;
+  stitched_total_charges: number;
+  stitched_equity_curve: Array<{
+    date: string;
+    equity: number;
+    drawdown_pct: number;
+    fold?: number;
+  }>;
+  verdict: string;
+}
+
+export interface OptimizerResult {
+  ok: boolean;
+  optimization_id: string;
+  mode: 'portfolio' | 'individual';
+  strategy: string;
+  strategy_label: string;
+  strategy_mode: 'python' | 'visual';
+  timeframe: string;
+  from_date: string;
+  to_date: string;
+  validation_mode: 'date_split' | 'symbol_split' | 'combined_split' | 'walk_forward';
+  wf_mode?: 'rolling' | 'anchored';
+  split_summary?: {
+    is_from: string;
+    is_to: string;
+    is_days: number;
+    is_symbols: string[];
+    is_symbol_source: string;
+    oos_from: string;
+    oos_to: string;
+    oos_days: number;
+    oos_symbols: string[];
+    oos_symbol_source: string;
+  };
+  search_method: string;
+  objective: string;
+  min_trades: number;
+  max_drawdown_cap?: number | null;
+  total_grid_size: number;
+  evaluated_trials: number;
+  oos_validated_count?: number;
+  is_symbols: string[];
+  oos_symbols: string[];
+  axes: OptimizerAxis[];
+  recommended_params: Record<string, number | string>;
+  walk_forward?: WalkForwardSummary;
+  monte_carlo?: MonteCarloResult;
+  mc_trades?: MonteCarloTradeInput[];
+  mc_initial_capital?: number;
+  mc_source?: string;
+  bayesian_history?: BayesianHistoryPoint[];
+  trials: OptimizerTrialRow[];
+  heatmap?: OptimizerHeatmapPayload | null;
+  load_errors?: Array<{ symbol: string; error: string }>;
+  elapsed_ms: number;
+  generated_at_ist: string;
+}
+

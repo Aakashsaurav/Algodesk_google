@@ -22,6 +22,7 @@ Core Guarantees:
 from __future__ import annotations
 
 import csv
+import hashlib
 import io
 import json
 import logging
@@ -450,6 +451,42 @@ def _split_chunk(start_d: date, end_d: date, max_days: int) -> List[Tuple[date, 
 
 
 VALID_ADJUSTMENT_MODES = ("raw", "split_adjusted", "total_return")
+VALID_CORPORATE_ACTION_TYPES = ("split", "bonus", "dividend", "rights", "demerger", "other")
+UNADJUSTED_ACTION_RETURN_THRESHOLD = 0.20  # 20% single-bar move guard (N-03 / C-04)
+
+
+class UnadjustedCorporateActionError(ValueError):
+    """
+    Raised when an equity backtest or screener runs in an adjusted mode
+    (`split_adjusted` or `total_return`) and detects a single-bar price
+    discontinuity (>20% |return| or inverse volume×price discontinuity)
+    without a recorded corporate action covering that ex-date.
+    """
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        symbol: str = "",
+        exchange: str = "NSE",
+        adjustment_mode: str = "split_adjusted",
+        discontinuities: Optional[List[Dict[str, Any]]] = None,
+    ) -> None:
+        super().__init__(message)
+        self.symbol = symbol
+        self.exchange = exchange
+        self.adjustment_mode = adjustment_mode
+        self.discontinuities = list(discontinuities or [])
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "ok": False,
+            "error_code": "UNADJUSTED_CORPORATE_ACTION",
+            "symbol": self.symbol,
+            "exchange": self.exchange,
+            "adjustment_mode": self.adjustment_mode,
+            "discontinuities": list(self.discontinuities),
+        }
 
 
 def _normalize_adjustment_mode(raw: Optional[str]) -> str:
@@ -461,6 +498,43 @@ def _normalize_adjustment_mode(raw: Optional[str]) -> str:
     return "raw"
 
 
+def default_adjustment_mode(
+    symbol: str,
+    exchange: str = "NSE",
+    timeframe: str = "1day",
+    instrument_type: Optional[str] = None,
+) -> str:
+    """
+    Return the canonical default price adjustment mode:
+      - `split_adjusted` for NSE/BSE cash equities (all timeframes) so splits and
+        bonuses never masquerade as crashes in equity backtests or screens.
+      - `raw` for F&O derivatives, indices, and non-cash contracts.
+    """
+    clean_sym = _normalize_symbol(symbol)
+    clean_exch = (exchange or "NSE").strip().upper()
+    index_symbols = {
+        "NIFTY",
+        "NIFTY50",
+        "NIFTY 50",
+        "NIFTYBANK",
+        "BANKNIFTY",
+        "NIFTY BANK",
+        "FINNIFTY",
+        "MIDCPNIFTY",
+        "INDIAVIX",
+        "SENSEX",
+    }
+    is_cash_equity = (
+        bool(clean_sym)
+        and clean_exch in {"NSE", "BSE"}
+        and not _is_fno_contract(clean_sym, clean_exch, instrument_type)
+        and clean_sym not in _YAHOO_SYMBOL_OVERRIDES
+        and clean_sym not in index_symbols
+        and not clean_sym.startswith("^")
+    )
+    return "split_adjusted" if is_cash_equity else "raw"
+
+
 def apply_corporate_actions(
     rows: List[Dict[str, Any]],
     actions: List[Dict[str, Any]],
@@ -470,11 +544,14 @@ def apply_corporate_actions(
     Apply backward-looking corporate action adjustments to chronological OHLCV bars.
 
     Conventions:
-    - Split action (`action_type in {"split", "bonus"}`):
-      `ratio` is new_shares / old_shares (e.g., 2.0 for a 2-for-1 split or 1:1 bonus).
+    - Split / Bonus / Rights action (`action_type in {"split", "bonus", "rights"}`):
+      `ratio` is new_shares / old_shares (e.g., 2.0 for a 2-for-1 split or 1:1 bonus;
+      inverse of NSE `adjustmentFactor=0.5`).
       For every bar strictly BEFORE `ex_date`:
         OHLC prices are divided by `ratio`,
-        volume is multiplied by `ratio` (inverse of price factor, preserving rupee turnover).
+        volume is multiplied by `ratio` (preserving rupee turnover).
+    - Demerger action (`action_type == "demerger"`):
+      When `ratio != 1.0`, pre-ex OHLC prices are divided by `ratio` (volume unchanged).
     - Dividend action (`action_type == "dividend"`), applied ONLY in `total_return` mode:
       For every bar strictly BEFORE `ex_date`:
         OHLC prices are scaled by `max(0.01, (prev_close - dividend_amount) / prev_close)`.
@@ -495,10 +572,11 @@ def apply_corporate_actions(
         if not ex_date:
             continue
         act_type = str(act.get("action_type") or "").strip().lower()
-        if act_type in {"split", "bonus"}:
+        if act_type in {"split", "bonus", "rights", "demerger"}:
             ratio = float(act.get("ratio") or 1.0)
             if ratio <= 0 or abs(ratio - 1.0) < 1e-9:
                 continue
+            scale_vol = act_type in {"split", "bonus", "rights"}
             for r in ordered:
                 td = str(r.get("trade_date") or r.get("ts_ist") or r.get("date") or "")[:10]
                 if td and td < ex_date:
@@ -506,7 +584,8 @@ def apply_corporate_actions(
                     r["high"] = round(float(r["high"]) / ratio, 4)
                     r["low"] = round(float(r["low"]) / ratio, 4)
                     r["close"] = round(float(r["close"]) / ratio, 4)
-                    r["volume"] = int(round(float(r.get("volume", 0) or 0) * ratio))
+                    if scale_vol:
+                        r["volume"] = int(round(float(r.get("volume", 0) or 0) * ratio))
         elif act_type == "dividend" and mode == "total_return":
             div_amt = float(act.get("dividend_amount") or act.get("cash_amount") or 0.0)
             if div_amt <= 0:
@@ -530,6 +609,346 @@ def apply_corporate_actions(
     return ordered
 
 
+def detect_unadjusted_corporate_actions(
+    rows: List[Dict[str, Any]],
+    actions: Optional[List[Dict[str, Any]]] = None,
+    *,
+    adjustment_mode: str = "split_adjusted",
+    symbol: str = "",
+    exchange: str = "NSE",
+    timeframe: str = "1day",
+    return_threshold: float = UNADJUSTED_ACTION_RETURN_THRESHOLD,
+) -> Dict[str, Any]:
+    """
+    Runtime corporate-action discontinuity guard (N-03 / C-04).
+
+    Inspects chronological OHLCV bars for:
+      1. Single-bar close-to-close |return| > 20% (catches 2:1, 5:1, 10:1 splits,
+         1:1 / 1:2 / 1:4 bonuses, rights issues, and unadjusted demergers).
+      2. Inverse volume × price discontinuity: close jumps/drops >= 15% while
+         volume shifts inversely so rupee turnover stays near continuous
+         (0.55 <= turnover_ratio <= 1.85), classic signature of an unadjusted split.
+
+    A discontinuity is considered *unrecorded* if no structural corporate action
+    (`split`, `bonus`, `rights`, `demerger`) with an applied ratio (`!= 1.0`) is
+    recorded within ±1 calendar day of the bar date.
+    """
+    ordered = sorted(
+        rows or [],
+        key=lambda r: str(r.get("ts_ist") or r.get("trade_date") or r.get("date") or ""),
+    )
+    recorded_dates: Set[date] = set()
+    for act in actions or []:
+        act_type = str(act.get("action_type") or "").strip().lower()
+        ex_raw = str(act.get("ex_date") or "")[:10]
+        if not ex_raw:
+            continue
+        ratio = float(act.get("ratio") or 1.0)
+        if act_type in {"split", "bonus", "rights", "demerger"} and abs(ratio - 1.0) > 1e-6:
+            try:
+                recorded_dates.add(date.fromisoformat(ex_raw))
+            except ValueError:
+                pass
+
+    def _has_recorded_action(bar_date_iso: str) -> bool:
+        if not recorded_dates or not bar_date_iso:
+            return False
+        try:
+            bd = date.fromisoformat(bar_date_iso[:10])
+        except ValueError:
+            return False
+        return any(abs((bd - rd).days) <= 1 for rd in recorded_dates)
+
+    discontinuities: List[Dict[str, Any]] = []
+    prev_bar: Optional[Dict[str, Any]] = None
+    for bar in ordered:
+        c = float(bar.get("close", 0.0) or 0.0)
+        v = float(bar.get("volume", 0.0) or 0.0)
+        td = str(bar.get("trade_date") or bar.get("ts_ist") or bar.get("date") or "")[:10]
+        if prev_bar is not None:
+            pc = float(prev_bar.get("close", 0.0) or 0.0)
+            pv = float(prev_bar.get("volume", 0.0) or 0.0)
+            ptd = str(prev_bar.get("trade_date") or prev_bar.get("ts_ist") or prev_bar.get("date") or "")[:10]
+            if pc > 0 and c > 0:
+                ret = (c - pc) / pc
+                abs_ret = abs(ret)
+                price_ratio = c / pc
+                vol_price_disc = False
+                vol_ratio = (v / pv) if (pv > 0 and v > 0) else 0.0
+                if pv > 0 and v > 0 and (price_ratio <= 0.85 or price_ratio >= 1.18):
+                    turnover_ratio = price_ratio * vol_ratio
+                    inverse_vol = (price_ratio < 1.0 and vol_ratio >= 1.18) or (price_ratio > 1.0 and vol_ratio <= 0.85)
+                    if inverse_vol and (0.55 <= turnover_ratio <= 1.85):
+                        vol_price_disc = True
+
+                if abs_ret > return_threshold or vol_price_disc:
+                    if not _has_recorded_action(td):
+                        reason = (
+                            f"single-bar move {ret * 100.0:+.2f}% exceeds ±{return_threshold * 100.0:.0f}% guard"
+                            if abs_ret > return_threshold
+                            else f"volume×price discontinuity (price {price_ratio:.2f}x, volume {vol_ratio:.2f}x)"
+                        )
+                        discontinuities.append(
+                            {
+                                "symbol": symbol,
+                                "exchange": exchange,
+                                "prev_date": ptd,
+                                "date": td,
+                                "ts_ist": str(bar.get("ts_ist") or td),
+                                "prev_close": round(pc, 4),
+                                "close": round(c, 4),
+                                "return_pct": round(ret * 100.0, 2),
+                                "price_ratio": round(price_ratio, 4),
+                                "volume_ratio": round(vol_ratio, 4) if vol_ratio > 0 else None,
+                                "volume_price_discontinuity": vol_price_disc,
+                                "reason": reason,
+                            }
+                        )
+        if c > 0:
+            prev_bar = bar
+
+    return {
+        "has_unadjusted_discontinuity": len(discontinuities) > 0,
+        "discontinuities": discontinuities,
+        "threshold_pct": round(return_threshold * 100.0, 2),
+        "checked_bars": len(ordered),
+        "adjustment_mode": _normalize_adjustment_mode(adjustment_mode),
+        "timeframe": timeframe,
+    }
+
+
+def enforce_corporate_action_guard(
+    rows: List[Dict[str, Any]],
+    actions: Optional[List[Dict[str, Any]]],
+    *,
+    adjustment_mode: str,
+    symbol: str,
+    exchange: str = "NSE",
+    timeframe: str = "1day",
+    instrument_type: Optional[str] = None,
+    return_threshold: float = UNADJUSTED_ACTION_RETURN_THRESHOLD,
+) -> Dict[str, Any]:
+    """
+    Evaluate `detect_unadjusted_corporate_actions` and FAIL (raise
+    `UnadjustedCorporateActionError`) whenever an equity runs in `split_adjusted`
+    or `total_return` mode and an unrecorded corporate-action jump is found.
+    """
+    mode = _normalize_adjustment_mode(adjustment_mode)
+    is_equity = not _is_fno_contract(symbol, exchange, instrument_type) and not (symbol or "").startswith("^")
+    report = detect_unadjusted_corporate_actions(
+        rows,
+        actions,
+        adjustment_mode=mode,
+        symbol=symbol,
+        exchange=exchange,
+        timeframe=timeframe,
+        return_threshold=return_threshold,
+    )
+    if is_equity and mode in {"split_adjusted", "total_return"} and report["has_unadjusted_discontinuity"]:
+        first = report["discontinuities"][0]
+        extra = f" (+{len(report['discontinuities']) - 1} more)" if len(report["discontinuities"]) > 1 else ""
+        raise UnadjustedCorporateActionError(
+            f"Unadjusted corporate action detected for {symbol} ({exchange}) in {mode} mode on {first['date']}: "
+            f"{first['prev_close']:.2f} → {first['close']:.2f} ({first['return_pct']:+.2f}%; {first['reason']}){extra} "
+            "with no recorded corporate action covering this date. "
+            "Sync NSE corporate actions (/api/data/corporate-actions/sync) or record the split/bonus/demerger action, "
+            "or explicitly run with adjustment_mode='raw'.",
+            symbol=symbol,
+            exchange=exchange,
+            adjustment_mode=mode,
+            discontinuities=report["discontinuities"],
+        )
+    return report
+
+
+def compute_dataset_adjustment_hash(
+    rows: List[Dict[str, Any]],
+    actions: Optional[List[Dict[str, Any]]] = None,
+    *,
+    symbol: str,
+    exchange: str = "NSE",
+    timeframe: str = "1day",
+    provider: str = "unknown",
+    adjustment_mode: str = "split_adjusted",
+) -> str:
+    """
+    Compute a deterministic SHA-256 dataset hash binding the exact OHLCV bar
+    series AND the applied corporate-action adjustment factors for reproducible
+    backtest and screener runs.
+    """
+    mode = _normalize_adjustment_mode(adjustment_mode)
+    h = hashlib.sha256()
+    header = {
+        "symbol": _normalize_symbol(symbol),
+        "exchange": (exchange or "NSE").strip().upper(),
+        "timeframe": timeframe,
+        "provider": (provider or "unknown").strip().lower(),
+        "adjustment_mode": mode,
+        "bar_count": len(rows or []),
+    }
+    h.update(json.dumps(header, sort_keys=True, separators=(",", ":")).encode("utf-8"))
+    for r in rows or []:
+        line = (
+            f"|{r.get('ts_ist') or r.get('trade_date') or ''}"
+            f",{float(r.get('open', 0.0)):.4f}"
+            f",{float(r.get('high', 0.0)):.4f}"
+            f",{float(r.get('low', 0.0)):.4f}"
+            f",{float(r.get('close', 0.0)):.4f}"
+            f",{int(float(r.get('volume', 0) or 0))}"
+        )
+        h.update(line.encode("utf-8"))
+    canonical_actions = sorted(
+        [
+            {
+                "ex_date": str(a.get("ex_date") or "")[:10],
+                "action_type": str(a.get("action_type") or "").strip().lower(),
+                "ratio": round(float(a.get("ratio") or 1.0), 6),
+                "adjustment_factor": round(
+                    float(
+                        a.get("adjustment_factor")
+                        if a.get("adjustment_factor") not in (None, "")
+                        else (1.0 / float(a.get("ratio") or 1.0) if float(a.get("ratio") or 1.0) > 0 else 1.0)
+                    ),
+                    6,
+                ),
+                "dividend_amount": round(float(a.get("dividend_amount") or 0.0), 4),
+                "source": str(a.get("source") or ""),
+            }
+            for a in (actions or [])
+            if a.get("ex_date")
+        ],
+        key=lambda x: (x["ex_date"], x["action_type"]),
+    )
+    h.update(b"|CA:")
+    h.update(json.dumps(canonical_actions, sort_keys=True, separators=(",", ":")).encode("utf-8"))
+    return h.hexdigest()
+
+
+def build_data_adjustment_summary(
+    rows: List[Dict[str, Any]],
+    actions: Optional[List[Dict[str, Any]]] = None,
+    *,
+    symbol: str,
+    exchange: str = "NSE",
+    timeframe: str = "1day",
+    provider: str = "unknown",
+    adjustment_mode: str = "split_adjusted",
+    sync_meta: Optional[Dict[str, Any]] = None,
+    discontinuity_report: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """Build standardized data-adjustment status, as-of date, applied actions, and dataset hash."""
+    mode = _normalize_adjustment_mode(adjustment_mode)
+    from_d = str(rows[0].get("trade_date") or str(rows[0].get("ts_ist", ""))[:10])[:10] if rows else ""
+    to_d = str(rows[-1].get("trade_date") or str(rows[-1].get("ts_ist", ""))[:10])[:10] if rows else ""
+
+    actions_list = list(actions or [])
+    in_range: List[Dict[str, Any]] = []
+    applied: List[Dict[str, Any]] = []
+    for a in actions_list:
+        ex_d = str(a.get("ex_date") or "")[:10]
+        act_type = str(a.get("action_type") or "").strip().lower()
+        ratio = float(a.get("ratio") or 1.0)
+        adj_f = float(
+            a.get("adjustment_factor")
+            if a.get("adjustment_factor") not in (None, "")
+            else (round(1.0 / ratio, 6) if ratio > 0 else 1.0)
+        )
+        div_amt = float(a.get("dividend_amount") or 0.0)
+        item = {
+            "ex_date": ex_d,
+            "action_type": act_type,
+            "ratio": round(ratio, 6),
+            "adjustment_factor": round(adj_f, 6),
+            "dividend_amount": round(div_amt, 4),
+            "purpose": str(a.get("purpose") or ""),
+            "source": str(a.get("source") or "manual"),
+        }
+        if ex_d and from_d and to_d and (from_d <= ex_d <= to_d):
+            in_range.append(item)
+        if mode != "raw" and ex_d and from_d and ex_d > from_d:
+            if act_type in {"split", "bonus", "rights", "demerger"} and abs(ratio - 1.0) > 1e-9:
+                applied.append(item)
+            elif act_type == "dividend" and mode == "total_return" and div_amt > 0:
+                applied.append(item)
+
+    disc = discontinuity_report or detect_unadjusted_corporate_actions(
+        rows,
+        actions_list,
+        adjustment_mode=mode,
+        symbol=symbol,
+        exchange=exchange,
+        timeframe=timeframe,
+    )
+    has_disc = bool(disc.get("has_unadjusted_discontinuity", False))
+    dataset_hash = compute_dataset_adjustment_hash(
+        rows,
+        applied if mode != "raw" else [],
+        symbol=symbol,
+        exchange=exchange,
+        timeframe=timeframe,
+        provider=provider,
+        adjustment_mode=mode,
+    )
+
+    sync_as_of = str((sync_meta or {}).get("as_of_date") or "")
+    latest_action_update = max((str(a.get("updated_at") or "")[:10] for a in actions_list), default="")
+    ca_as_of = sync_as_of or latest_action_update or to_d or datetime.now(tz=IST_TZ).date().isoformat()
+    sources = sorted({str(a.get("source") or "") for a in actions_list if a.get("source")})
+    if sync_meta and sync_meta.get("source") and sync_meta["source"] not in sources:
+        sources.insert(0, str(sync_meta["source"]))
+    ca_source = ", ".join(sources) if sources else "none"
+
+    disc_list = list(disc.get("discontinuities") or [])
+    if mode == "raw":
+        status = "RAW_DISCONTINUITY_DETECTED" if has_disc else "RAW_UNADJUSTED"
+        mode_lbl = "Raw (unadjusted)"
+        status_label = (
+            "Raw (Unadjusted — Split/Bonus Jump Detected)"
+            if has_disc
+            else "Raw (Unadjusted)"
+        )
+        note = (
+            f"Raw (unadjusted) prices as of {to_d or ca_as_of}; "
+            f"{len(disc_list)} potential unadjusted split/bonus jump(s) (>20%) detected."
+            if has_disc
+            else f"Raw (unadjusted) prices as of {to_d or ca_as_of} (no corporate-action adjustments applied)."
+        )
+    else:
+        status = "ADJUSTED_VERIFIED" if applied else "ADJUSTED_NO_ACTIONS_IN_RANGE"
+        mode_lbl = "Total-return (splits + dividends)" if mode == "total_return" else "Split/bonus adjusted"
+        status_label = (
+            f"{mode_lbl} (Verified)"
+            if applied
+            else f"{mode_lbl} (Verified — 0 CA in range)"
+        )
+        note = (
+            f"{mode_lbl} as of {ca_as_of} ({len(applied)} corporate action(s) applied; source: {ca_source})."
+            if applied
+            else f"{mode_lbl} as of {ca_as_of} (0 split/bonus actions in window; 20% discontinuity guard passed)."
+        )
+
+    return {
+        "mode": mode,
+        "mode_label": mode_lbl,
+        "adjustment_mode": mode,
+        "status": status,
+        "status_label": status_label,
+        "as_of_date": to_d or ca_as_of,
+        "corporate_actions_as_of": ca_as_of,
+        "corporate_actions_as_of_date": ca_as_of,
+        "corporate_actions_source": ca_source,
+        "actions_in_range_count": len(in_range),
+        "actions_applied_count": len(applied),
+        "actions_applied": applied,
+        "dataset_hash": dataset_hash,
+        "guard_threshold_pct": float(disc.get("threshold_pct", 20.0)),
+        "guard_passed": not has_disc,
+        "unadjusted_discontinuities_count": len(disc_list),
+        "discontinuities": disc_list,
+        "note": note,
+    }
+
+
 def compute_data_quality_score(
     rows: List[Dict[str, Any]],
     timeframe: str = "1day",
@@ -540,7 +959,7 @@ def compute_data_quality_score(
     """
     Compute deterministic OHLCV dataset quality diagnostics and a 0-100 score.
     Detects invalid OHLC ordering, non-positive prices, duplicate timestamps,
-    zero-volume anomalies, extreme single-bar jumps (potential unadjusted splits),
+    zero-volume anomalies, extreme single-bar jumps (>20% potential unadjusted splits),
     and missing trading weekdays.
     """
     total = len(rows)
@@ -586,7 +1005,7 @@ def compute_data_quality_score(
             zero_vol += 1
         if prev_close is not None and prev_close > 0 and c > 0:
             pct_chg = abs(c - prev_close) / prev_close
-            if pct_chg >= 0.40:
+            if pct_chg > UNADJUSTED_ACTION_RETURN_THRESHOLD:
                 extreme_jumps += 1
         if c > 0:
             prev_close = c
@@ -609,7 +1028,7 @@ def compute_data_quality_score(
         warnings.append(f"{dup_ts} duplicate timestamp(s) detected.")
     if extreme_jumps > 0:
         warnings.append(
-            f"{extreme_jumps} bar(s) have >=40% single-bar moves (verify stock split / bonus adjustment)."
+            f"{extreme_jumps} bar(s) have >20% single-bar moves (verify stock split / bonus / demerger adjustment)."
         )
     if miss_cnt > 0:
         warnings.append(f"{miss_cnt} missing trading weekday(s) inside dataset span.")
@@ -848,14 +1267,114 @@ class HistoricalDataManager:
                 ex_date TEXT NOT NULL,
                 action_type TEXT NOT NULL,
                 ratio REAL NOT NULL DEFAULT 1.0,
+                adjustment_factor REAL NOT NULL DEFAULT 1.0,
                 dividend_amount REAL NOT NULL DEFAULT 0.0,
+                purpose TEXT NOT NULL DEFAULT '',
                 source TEXT NOT NULL DEFAULT 'manual',
                 updated_at TEXT NOT NULL,
                 PRIMARY KEY (symbol, exchange, ex_date, action_type)
             );
             """
         )
+        # Backwards-compatible migration for existing SQLite databases
+        ca_cols = {
+            str(r["name"])
+            for r in conn.execute("PRAGMA table_info(corporate_actions)").fetchall()
+        }
+        if "adjustment_factor" not in ca_cols:
+            conn.execute("ALTER TABLE corporate_actions ADD COLUMN adjustment_factor REAL NOT NULL DEFAULT 1.0;")
+        if "purpose" not in ca_cols:
+            conn.execute("ALTER TABLE corporate_actions ADD COLUMN purpose TEXT NOT NULL DEFAULT '';")
+
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS corporate_action_sync_log (
+                symbol TEXT NOT NULL,
+                exchange TEXT NOT NULL,
+                as_of_date TEXT NOT NULL,
+                last_synced_at TEXT NOT NULL,
+                source TEXT NOT NULL DEFAULT 'nse_mcp',
+                actions_count INTEGER NOT NULL DEFAULT 0,
+                status TEXT NOT NULL DEFAULT 'ok',
+                error TEXT NOT NULL DEFAULT '',
+                PRIMARY KEY (symbol, exchange)
+            );
+            """
+        )
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS candles_adjusted (
+                symbol TEXT NOT NULL,
+                exchange TEXT NOT NULL,
+                timeframe TEXT NOT NULL,
+                provider TEXT NOT NULL,
+                adjustment_mode TEXT NOT NULL,
+                ts_ist TEXT NOT NULL,
+                trade_date TEXT NOT NULL,
+                open REAL NOT NULL,
+                high REAL NOT NULL,
+                low REAL NOT NULL,
+                close REAL NOT NULL,
+                volume INTEGER NOT NULL DEFAULT 0,
+                oi INTEGER NOT NULL DEFAULT 0,
+                source TEXT NOT NULL,
+                PRIMARY KEY (symbol, exchange, timeframe, provider, adjustment_mode, ts_ist)
+            );
+            """
+        )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_candles_adj_lookup "
+            "ON candles_adjusted (symbol, exchange, timeframe, provider, adjustment_mode, trade_date);"
+        )
         conn.commit()
+
+    def _invalidate_adjusted_cache(self, symbol: str, exchange: str = "NSE") -> None:
+        """
+        Invalidate cached `split_adjusted` and `total_return` OHLCV series for
+        `(symbol, exchange)` whenever corporate actions are added or updated so
+        subsequent reads immediately reflect the new adjustment factors.
+        """
+        clean_sym = _normalize_symbol(symbol)
+        clean_exch = (exchange or "NSE").strip().upper()
+        with self._lock:
+            with self._connect() as conn:
+                conn.execute(
+                    "DELETE FROM candles_adjusted WHERE symbol = ? AND exchange = ?",
+                    (clean_sym, clean_exch),
+                )
+                conn.execute(
+                    "DELETE FROM asset_data_history WHERE symbol = ? AND exchange = ? AND adjustment_mode IN ('split_adjusted', 'total_return')",
+                    (clean_sym, clean_exch),
+                )
+                conn.commit()
+
+            # Remove adjusted Parquet files if present (leaving raw Parquet untouched)
+            if self.parquet_dir.exists():
+                safe_exch = self._safe_token(clean_exch, "NSE")
+                safe_sym = self._safe_token(clean_sym, "SYM")
+                for prov_dir in self.parquet_dir.iterdir():
+                    if not prov_dir.is_dir():
+                        continue
+                    for adj in ("split_adjusted", "total_return"):
+                        exch_dir = prov_dir / adj / safe_exch
+                        if not exch_dir.exists():
+                            continue
+                        for tf_dir in exch_dir.iterdir():
+                            if not tf_dir.is_dir():
+                                continue
+                            single_f = tf_dir / f"{safe_sym}.parquet"
+                            if single_f.exists():
+                                try:
+                                    single_f.unlink()
+                                except OSError:
+                                    pass
+                            sym_dir = tf_dir / safe_sym
+                            if sym_dir.is_dir():
+                                for pf in sym_dir.glob("*.parquet"):
+                                    try:
+                                        pf.unlink()
+                                    except OSError:
+                                        pass
 
     def record_corporate_action(
         self,
@@ -865,33 +1384,67 @@ class HistoricalDataManager:
         ex_date: str,
         action_type: str,
         ratio: float = 1.0,
+        adjustment_factor: Optional[float] = None,
         dividend_amount: float = 0.0,
+        purpose: str = "",
         source: str = "manual",
+        invalidate_cache: bool = True,
     ) -> Dict[str, Any]:
         clean_sym = _normalize_symbol(symbol)
         clean_exch = (exchange or "NSE").strip().upper()
         ex_iso = _parse_iso_date(ex_date).isoformat()
         act_type = (action_type or "split").strip().lower()
-        if act_type not in {"split", "bonus", "dividend"}:
-            raise ValueError(f"Unsupported corporate action type '{action_type}'. Use split, bonus, or dividend.")
+        if act_type not in VALID_CORPORATE_ACTION_TYPES:
+            raise ValueError(
+                f"Unsupported corporate action type '{action_type}'. "
+                f"Use one of: {', '.join(VALID_CORPORATE_ACTION_TYPES)}."
+            )
+        eff_ratio = float(ratio or 1.0)
+        if eff_ratio <= 0:
+            raise ValueError(f"Corporate action ratio must be > 0 (got {ratio}).")
+        if adjustment_factor is not None and float(adjustment_factor) > 0:
+            eff_adj_factor = round(float(adjustment_factor), 6)
+            if abs(eff_ratio - 1.0) < 1e-9 and abs(eff_adj_factor - 1.0) > 1e-9:
+                eff_ratio = round(1.0 / eff_adj_factor, 6)
+        else:
+            eff_adj_factor = round(1.0 / eff_ratio, 6)
+
+        eff_div = max(0.0, float(dividend_amount or 0.0))
+        eff_purpose = str(purpose or "").strip()
         now_ist = datetime.now(tz=IST_TZ).isoformat(timespec="seconds")
         with self._connect() as conn:
             conn.execute(
                 """
                 INSERT OR REPLACE INTO corporate_actions
-                (symbol, exchange, ex_date, action_type, ratio, dividend_amount, source, updated_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                (symbol, exchange, ex_date, action_type, ratio, adjustment_factor, dividend_amount, purpose, source, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
-                (clean_sym, clean_exch, ex_iso, act_type, float(ratio), float(dividend_amount), source, now_ist),
+                (
+                    clean_sym,
+                    clean_exch,
+                    ex_iso,
+                    act_type,
+                    eff_ratio,
+                    eff_adj_factor,
+                    eff_div,
+                    eff_purpose,
+                    source,
+                    now_ist,
+                ),
             )
             conn.commit()
+        if invalidate_cache:
+            self._invalidate_adjusted_cache(clean_sym, clean_exch)
         return {
+            "ok": True,
             "symbol": clean_sym,
             "exchange": clean_exch,
             "ex_date": ex_iso,
             "action_type": act_type,
-            "ratio": float(ratio),
-            "dividend_amount": float(dividend_amount),
+            "ratio": eff_ratio,
+            "adjustment_factor": eff_adj_factor,
+            "dividend_amount": eff_div,
+            "purpose": eff_purpose,
             "source": source,
             "updated_at": now_ist,
         }
@@ -902,14 +1455,61 @@ class HistoricalDataManager:
         with self._connect() as conn:
             rows = conn.execute(
                 """
-                SELECT symbol, exchange, ex_date, action_type, ratio, dividend_amount, source, updated_at
+                SELECT symbol, exchange, ex_date, action_type, ratio, adjustment_factor,
+                       dividend_amount, purpose, source, updated_at
                 FROM corporate_actions
                 WHERE symbol = ? AND exchange = ?
-                ORDER BY ex_date ASC
+                ORDER BY ex_date ASC, action_type ASC
                 """,
                 (clean_sym, clean_exch),
             ).fetchall()
         return [dict(r) for r in rows]
+
+    def get_corporate_action_sync_status(self, symbol: str, exchange: str = "NSE") -> Optional[Dict[str, Any]]:
+        clean_sym = _normalize_symbol(symbol)
+        clean_exch = (exchange or "NSE").strip().upper()
+        with self._connect() as conn:
+            row = conn.execute(
+                """
+                SELECT symbol, exchange, as_of_date, last_synced_at, source, actions_count, status, error
+                FROM corporate_action_sync_log
+                WHERE symbol = ? AND exchange = ?
+                """,
+                (clean_sym, clean_exch),
+            ).fetchone()
+        return dict(row) if row is not None else None
+
+    def _record_corporate_action_sync(
+        self,
+        *,
+        symbol: str,
+        exchange: str,
+        as_of_date: str,
+        source: str,
+        actions_count: int,
+        status: str = "ok",
+        error: str = "",
+    ) -> None:
+        now_ist = datetime.now(tz=IST_TZ).isoformat(timespec="seconds")
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT OR REPLACE INTO corporate_action_sync_log
+                (symbol, exchange, as_of_date, last_synced_at, source, actions_count, status, error)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    _normalize_symbol(symbol),
+                    (exchange or "NSE").strip().upper(),
+                    str(as_of_date)[:10],
+                    now_ist,
+                    source,
+                    int(actions_count),
+                    status,
+                    str(error or "")[:300],
+                ),
+            )
+            conn.commit()
 
     def _row_to_history_dict(self, row: sqlite3.Row) -> Dict[str, Any]:
         try:
@@ -1223,17 +1823,14 @@ class HistoricalDataManager:
                 instrument_type=instrument_type,
                 instrument_key=instrument_key,
             )
-            if adj_mode != "raw" and base_tf_chk == "1day":
-                actions = self.list_corporate_actions(symbol, exchange)
-                chk_key = (_normalize_symbol(symbol), (exchange or "NSE").strip().upper())
-                today_d = datetime.now(tz=IST_TZ).date()
-                if (
-                    not actions
-                    and not _is_fno_contract(symbol, exchange, instrument_type)
-                    and self._corp_actions_checked.get(chk_key) != today_d
-                ):
-                    self._corp_actions_checked[chk_key] = today_d
-                    actions = self.sync_corporate_actions(symbol, exchange, from_date=chunk_start, to_date=chunk_end)
+            if adj_mode != "raw":
+                actions = self._ensure_corporate_actions_synced(
+                    symbol,
+                    exchange,
+                    instrument_type=instrument_type,
+                    from_date=chunk_start,
+                    to_date=chunk_end,
+                )
                 if actions:
                     rows = apply_corporate_actions(rows, actions, adj_mode)
             return rows
@@ -1247,17 +1844,14 @@ class HistoricalDataManager:
                 instrument_type=instrument_type,
                 instrument_key=instrument_key,
             )
-            if adj_mode != "raw" and base_tf_chk == "1day":
-                actions = self.list_corporate_actions(symbol, exchange)
-                chk_key = (_normalize_symbol(symbol), (exchange or "NSE").strip().upper())
-                today_d = datetime.now(tz=IST_TZ).date()
-                if (
-                    not actions
-                    and not _is_fno_contract(symbol, exchange, instrument_type)
-                    and self._corp_actions_checked.get(chk_key) != today_d
-                ):
-                    self._corp_actions_checked[chk_key] = today_d
-                    actions = self.sync_corporate_actions(symbol, exchange, from_date=chunk_start, to_date=chunk_end)
+            if adj_mode != "raw":
+                actions = self._ensure_corporate_actions_synced(
+                    symbol,
+                    exchange,
+                    instrument_type=instrument_type,
+                    from_date=chunk_start,
+                    to_date=chunk_end,
+                )
                 if actions:
                     rows = apply_corporate_actions(rows, actions, adj_mode)
             return rows
@@ -1273,6 +1867,162 @@ class HistoricalDataManager:
             )
         raise ValueError(f"Unsupported historical data provider '{provider}'.")
 
+    def _ensure_corporate_actions_synced(
+        self,
+        symbol: str,
+        exchange: str = "NSE",
+        *,
+        instrument_type: Optional[str] = None,
+        from_date: Optional[date] = None,
+        to_date: Optional[date] = None,
+    ) -> List[Dict[str, Any]]:
+        """Ensure corporate actions for an equity have been synced from NSE today."""
+        clean = _normalize_symbol(symbol)
+        clean_exch = (exchange or "NSE").strip().upper()
+        actions = self.list_corporate_actions(clean, clean_exch)
+        if not clean or _is_fno_contract(clean, clean_exch, instrument_type) or clean in _YAHOO_SYMBOL_OVERRIDES or clean.startswith("^"):
+            return actions
+        chk_key = (clean, clean_exch)
+        today_d = datetime.now(tz=IST_TZ).date()
+        if self._corp_actions_checked.get(chk_key) == today_d:
+            return actions
+        sync_log = self.get_corporate_action_sync_status(clean, clean_exch)
+        if sync_log and sync_log.get("as_of_date") == today_d.isoformat() and sync_log.get("status") == "ok":
+            self._corp_actions_checked[chk_key] = today_d
+            return actions
+        self._corp_actions_checked[chk_key] = today_d
+        return self.sync_corporate_actions(clean, clean_exch, from_date=from_date, to_date=to_date)
+
+    def sync_corporate_actions_detailed(
+        self,
+        symbol: str,
+        exchange: str = "NSE",
+        *,
+        from_date: Optional[date] = None,
+        to_date: Optional[date] = None,
+        force: bool = False,
+        preferred_source: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """
+        Ingest NSE corporate actions (splits, bonuses, dividends, rights, demergers)
+        from official NSE India Bhavcopy MCP (`https://mcp.nseindia.in/bhavcopy/cm/mcp`)
+        with fallback to NSE web API and Yahoo Finance, persisting them into SQLite
+        `corporate_actions` and `corporate_action_sync_log`.
+        """
+        from core.corporate_actions import fetch_corporate_actions_with_fallback
+
+        clean = _normalize_symbol(symbol)
+        clean_exch = (exchange or "NSE").strip().upper()
+        today_iso = datetime.now(tz=IST_TZ).date().isoformat()
+        if not clean or _is_fno_contract(clean, clean_exch, None) or clean in _YAHOO_SYMBOL_OVERRIDES or clean.startswith("^"):
+            existing = self.list_corporate_actions(clean, clean_exch)
+            return {
+                "ok": True,
+                "symbol": clean,
+                "exchange": clean_exch,
+                "source": "skipped_non_equity",
+                "as_of_date": today_iso,
+                "actions_count": len(existing),
+                "actions": existing,
+                "error": None,
+            }
+
+        if not force:
+            prev_log = self.get_corporate_action_sync_status(clean, clean_exch)
+            if prev_log and prev_log.get("as_of_date") == today_iso and prev_log.get("status") == "ok":
+                existing = self.list_corporate_actions(clean, clean_exch)
+                return {
+                    "ok": True,
+                    "symbol": clean,
+                    "exchange": clean_exch,
+                    "source": prev_log.get("source") or "nse_mcp",
+                    "as_of_date": today_iso,
+                    "actions_count": len(existing),
+                    "actions": existing,
+                    "cached": True,
+                    "error": None,
+                }
+
+        before_actions = self.list_corporate_actions(clean, clean_exch)
+        before_sig = [
+            (a["ex_date"], a["action_type"], round(float(a["ratio"]), 6), round(float(a["dividend_amount"]), 4))
+            for a in before_actions
+        ]
+
+        res = fetch_corporate_actions_with_fallback(
+            clean,
+            exchange=clean_exch,
+            from_date=from_date,
+            to_date=to_date,
+            preferred_source=preferred_source,
+        )
+        if not res.get("ok"):
+            self._record_corporate_action_sync(
+                symbol=clean,
+                exchange=clean_exch,
+                as_of_date=today_iso,
+                source=str(res.get("source") or "none"),
+                actions_count=len(before_actions),
+                status="error",
+                error=str(res.get("error") or "Corporate actions sync failed."),
+            )
+            return {
+                "ok": False,
+                "symbol": clean,
+                "exchange": clean_exch,
+                "source": res.get("source") or "none",
+                "as_of_date": today_iso,
+                "actions_count": len(before_actions),
+                "actions": before_actions,
+                "error": res.get("error"),
+            }
+
+        for item in res.get("actions") or []:
+            try:
+                self.record_corporate_action(
+                    symbol=clean,
+                    exchange=clean_exch,
+                    ex_date=item["ex_date"],
+                    action_type=item["action_type"],
+                    ratio=float(item.get("ratio", 1.0)),
+                    adjustment_factor=float(item.get("adjustment_factor", 1.0)),
+                    dividend_amount=float(item.get("dividend_amount", 0.0)),
+                    purpose=str(item.get("purpose", "")),
+                    source=str(item.get("source", res.get("source") or "nse_mcp")),
+                    invalidate_cache=False,
+                )
+            except Exception as exc:
+                logger.debug("Skipping corporate action record for %s: %s", clean, exc)
+
+        after_actions = self.list_corporate_actions(clean, clean_exch)
+        after_sig = [
+            (a["ex_date"], a["action_type"], round(float(a["ratio"]), 6), round(float(a["dividend_amount"]), 4))
+            for a in after_actions
+        ]
+        if after_sig != before_sig:
+            self._invalidate_adjusted_cache(clean, clean_exch)
+
+        self._record_corporate_action_sync(
+            symbol=clean,
+            exchange=clean_exch,
+            as_of_date=str(res.get("as_of_date") or today_iso),
+            source=str(res.get("source") or "nse_mcp"),
+            actions_count=len(after_actions),
+            status="ok",
+            error=str(res.get("warning") or ""),
+        )
+        return {
+            "ok": True,
+            "symbol": clean,
+            "exchange": clean_exch,
+            "source": res.get("source") or "nse_mcp",
+            "as_of_date": str(res.get("as_of_date") or today_iso),
+            "actions_count": len(after_actions),
+            "actions": after_actions,
+            "warning": res.get("warning"),
+            "error": None,
+        }
+
     def sync_corporate_actions(
         self,
         symbol: str,
@@ -1282,73 +2032,17 @@ class HistoricalDataManager:
         to_date: Optional[date] = None,
     ) -> List[Dict[str, Any]]:
         """
-        Automatically ingest split & dividend corporate actions from Yahoo Finance
-        events feed for Indian cash equities and persist them into SQLite
+        Automatically ingest split, bonus, dividend, rights & demerger corporate
+        actions from NSE India (with fallbacks) and persist them into SQLite
         `corporate_actions`. Safe no-op on F&O contracts or offline/network errors.
         """
-        clean = _normalize_symbol(symbol)
-        clean_exch = (exchange or "NSE").strip().upper()
-        if not clean or _is_fno_contract(clean, clean_exch, None) or clean in _YAHOO_SYMBOL_OVERRIDES or clean.startswith("^"):
-            return self.list_corporate_actions(clean, clean_exch)
-        ticker = clean if "." in clean else f"{clean}{'.BO' if clean_exch == 'BSE' else '.NS'}"
-        end_d = to_date or datetime.now(tz=IST_TZ).date()
-        start_d = from_date or (end_d - timedelta(days=3650))
-        p1_dt = datetime.combine(start_d, time(0, 0), tzinfo=IST_TZ)
-        p2_dt = datetime.combine(end_d + timedelta(days=1), time(0, 0), tzinfo=IST_TZ)
-        params = urllib.parse.urlencode(
-            {
-                "period1": str(int(p1_dt.timestamp())),
-                "period2": str(int(p2_dt.timestamp())),
-                "interval": "1d",
-                "events": "div,splits",
-            }
+        res = self.sync_corporate_actions_detailed(
+            symbol,
+            exchange,
+            from_date=from_date,
+            to_date=to_date,
         )
-        url = f"https://query1.finance.yahoo.com/v8/finance/chart/{urllib.parse.quote(ticker)}?{params}"
-        req = urllib.request.Request(
-            url,
-            headers={"User-Agent": "Mozilla/5.0 AlgoDesk/3.0", "Accept": "application/json"},
-            method="GET",
-        )
-        try:
-            with urllib.request.urlopen(req, timeout=8) as resp:
-                payload = json.loads(resp.read().decode("utf-8"))
-            res_list = (payload.get("chart") or {}).get("result") or []
-            if res_list:
-                events_block = res_list[0].get("events") or {}
-                for ev in (events_block.get("splits") or {}).values():
-                    if not isinstance(ev, dict):
-                        continue
-                    ev_ts = ev.get("date")
-                    num = float(ev.get("numerator") or 0.0)
-                    den = float(ev.get("denominator") or 0.0)
-                    if ev_ts and num > 0 and den > 0:
-                        ev_date = datetime.fromtimestamp(int(ev_ts), tz=timezone.utc).astimezone(IST_TZ).date().isoformat()
-                        self.record_corporate_action(
-                            symbol=clean,
-                            exchange=clean_exch,
-                            ex_date=ev_date,
-                            action_type="split",
-                            ratio=num / den,
-                            source="yfinance",
-                        )
-                for ev in (events_block.get("dividends") or {}).values():
-                    if not isinstance(ev, dict):
-                        continue
-                    ev_ts = ev.get("date")
-                    amt = float(ev.get("amount") or 0.0)
-                    if ev_ts and amt > 0:
-                        ev_date = datetime.fromtimestamp(int(ev_ts), tz=timezone.utc).astimezone(IST_TZ).date().isoformat()
-                        self.record_corporate_action(
-                            symbol=clean,
-                            exchange=clean_exch,
-                            ex_date=ev_date,
-                            action_type="dividend",
-                            dividend_amount=amt,
-                            source="yfinance",
-                        )
-        except Exception:
-            pass
-        return self.list_corporate_actions(clean, clean_exch)
+        return list(res.get("actions") or [])
 
     def _fetch_upstox_chunk(
         self,
@@ -1894,14 +2588,7 @@ class HistoricalDataManager:
         if adjustment_mode is not None:
             adj_mode = _normalize_adjustment_mode(adjustment_mode)
         else:
-            is_cash_equity = (
-                base_tf == "1day"
-                and clean_exch in {"NSE", "BSE"}
-                and not _is_fno_contract(clean_sym, clean_exch, instrument_type)
-                and clean_sym not in _YAHOO_SYMBOL_OVERRIDES
-                and not clean_sym.startswith("^")
-            )
-            adj_mode = "split_adjusted" if is_cash_equity else "raw"
+            adj_mode = default_adjustment_mode(clean_sym, clean_exch, base_tf, instrument_type=instrument_type)
 
         today_ist = datetime.now(tz=IST_TZ).date()
         end_d = _parse_iso_date(to_date, default=today_ist)
@@ -2045,7 +2732,14 @@ class HistoricalDataManager:
             }
 
         # ── Step 2: Compute exact uncovered trading-day gaps ─────────────────
-        covered = self._get_covered_dates(clean_sym, clean_exch, base_tf, start_d, end_d)
+        if adj_mode == "raw":
+            covered = self._get_covered_dates(clean_sym, clean_exch, base_tf, start_d, end_d)
+        elif history_entry is not None:
+            # Only treat dates as covered for adjusted modes when an asset_data_history
+            # row exists for this exact (provider, adjustment_mode) and was not invalidated!
+            covered = self._get_covered_dates(clean_sym, clean_exch, base_tf, start_d, end_d)
+        else:
+            covered = set()
         if ws_live_covered:
             # Today's 1-minute bars are maintained live by the Nifty 500 WebSocket hub;
             # never trigger REST fetches for today when fetching older historical gaps!
@@ -2081,26 +2775,67 @@ class HistoricalDataManager:
 
             for g_start, g_end in missing_gaps:
                 for c_start, c_end in _split_chunk(g_start, g_end, max_chunk):
-                    api_calls_made += 1
-                    fetched_ranges.append({"from": c_start.isoformat(), "to": c_end.isoformat()})
                     if fetcher is not None:
+                        api_calls_made += 1
+                        fetched_ranges.append({"from": c_start.isoformat(), "to": c_end.isoformat()})
                         chunk_rows = fetcher(clean_sym, clean_exch, base_tf, c_start, c_end)
                         if adj_mode != "raw":
                             actions = self.list_corporate_actions(clean_sym, clean_exch)
                             if actions:
                                 chunk_rows = apply_corporate_actions(chunk_rows, actions, adj_mode)
                     else:
-                        chunk_rows = self._fetch_chunk_from_provider(
-                            eff_provider,
-                            clean_sym,
-                            clean_exch,
-                            base_tf,
-                            c_start,
-                            c_end,
-                            instrument_type=instrument_type,
-                            instrument_key=instrument_key,
-                            adjustment_mode=adj_mode,
-                        )
+                        # If caller wants split_adjusted/total_return and local raw bars already
+                        # cover this chunk (e.g. after recording/syncing a new corporate action
+                        # invalidated adjusted cache), re-adjust locally with 0 extra API calls.
+                        derived_from_raw = False
+                        chunk_rows = []
+                        if adj_mode != "raw":
+                            raw_hist_entry = self.get_asset_history(
+                                clean_sym,
+                                clean_exch,
+                                base_tf,
+                                provider=eff_provider,
+                                adjustment_mode="raw",
+                            )
+                            if self._check_history_catalog_covers_range(
+                                raw_hist_entry,
+                                c_start,
+                                c_end,
+                                clean_exch,
+                            ):
+                                raw_rows, _ = self._read_raw_base_rows(
+                                    clean_sym=clean_sym,
+                                    clean_exch=clean_exch,
+                                    base_tf=base_tf,
+                                    from_iso=c_start.isoformat(),
+                                    to_iso=c_end.isoformat(),
+                                    provider=eff_provider,
+                                    adjustment_mode="raw",
+                                )
+                                if raw_rows:
+                                    self._ensure_corporate_actions_synced(clean_sym, clean_exch)
+                                    actions = self.list_corporate_actions(clean_sym, clean_exch)
+                                    chunk_rows = (
+                                        apply_corporate_actions(raw_rows, actions, adj_mode)
+                                        if actions
+                                        else list(raw_rows)
+                                    )
+                                    derived_from_raw = True
+
+                        if not derived_from_raw:
+                            api_calls_made += 1
+                            fetched_ranges.append({"from": c_start.isoformat(), "to": c_end.isoformat()})
+                            chunk_rows = self._fetch_chunk_from_provider(
+                                eff_provider,
+                                clean_sym,
+                                clean_exch,
+                                base_tf,
+                                c_start,
+                                c_end,
+                                instrument_type=instrument_type,
+                                instrument_key=instrument_key,
+                                adjustment_mode=adj_mode,
+                            )
 
                     for item in chunk_rows:
                         dates_with_data.add(item["trade_date"])
@@ -2218,37 +2953,73 @@ class HistoricalDataManager:
                                 )
                         rows_inserted = len(all_candles)
                     else:
-                        conn.executemany(
-                            """
-                            INSERT OR REPLACE INTO candles
-                            (symbol, exchange, timeframe, ts_ist, trade_date,
-                             open, high, low, close, volume, oi, source)
-                            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                            """,
-                            [
-                                (
-                                    clean_sym,
-                                    clean_exch,
-                                    base_tf,
-                                    c["ts_ist"],
-                                    c["trade_date"],
-                                    float(c["open"]),
-                                    float(c["high"]),
-                                    float(c["low"]),
-                                    float(c["close"]),
-                                    int(c.get("volume", 0)),
-                                    int(c.get("oi", 0)),
-                                    eff_provider,
-                                )
-                                for c in all_candles
-                            ],
-                        )
-                        rows_inserted = len(all_candles)
-                        agg_cat = conn.execute(
-                            "SELECT COUNT(*) AS cnt, MIN(trade_date) AS s_d, MAX(trade_date) AS e_d "
-                            "FROM candles WHERE symbol = ? AND exchange = ? AND timeframe = ?",
-                            (clean_sym, clean_exch, base_tf),
-                        ).fetchone()
+                        if adj_mode == "raw":
+                            conn.executemany(
+                                """
+                                INSERT OR REPLACE INTO candles
+                                (symbol, exchange, timeframe, ts_ist, trade_date,
+                                 open, high, low, close, volume, oi, source)
+                                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                                """,
+                                [
+                                    (
+                                        clean_sym,
+                                        clean_exch,
+                                        base_tf,
+                                        c["ts_ist"],
+                                        c["trade_date"],
+                                        float(c["open"]),
+                                        float(c["high"]),
+                                        float(c["low"]),
+                                        float(c["close"]),
+                                        int(c.get("volume", 0)),
+                                        int(c.get("oi", 0)),
+                                        eff_provider,
+                                    )
+                                    for c in all_candles
+                                ],
+                            )
+                            rows_inserted = len(all_candles)
+                            agg_cat = conn.execute(
+                                "SELECT COUNT(*) AS cnt, MIN(trade_date) AS s_d, MAX(trade_date) AS e_d "
+                                "FROM candles WHERE symbol = ? AND exchange = ? AND timeframe = ?",
+                                (clean_sym, clean_exch, base_tf),
+                            ).fetchone()
+                        else:
+                            conn.executemany(
+                                """
+                                INSERT OR REPLACE INTO candles_adjusted
+                                (symbol, exchange, timeframe, provider, adjustment_mode,
+                                 ts_ist, trade_date, open, high, low, close, volume, oi, source)
+                                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                                """,
+                                [
+                                    (
+                                        clean_sym,
+                                        clean_exch,
+                                        base_tf,
+                                        eff_provider,
+                                        adj_mode,
+                                        c["ts_ist"],
+                                        c["trade_date"],
+                                        float(c["open"]),
+                                        float(c["high"]),
+                                        float(c["low"]),
+                                        float(c["close"]),
+                                        int(c.get("volume", 0)),
+                                        int(c.get("oi", 0)),
+                                        eff_provider,
+                                    )
+                                    for c in all_candles
+                                ],
+                            )
+                            rows_inserted = len(all_candles)
+                            agg_cat = conn.execute(
+                                "SELECT COUNT(*) AS cnt, MIN(trade_date) AS s_d, MAX(trade_date) AS e_d "
+                                "FROM candles_adjusted "
+                                "WHERE symbol = ? AND exchange = ? AND timeframe = ? AND provider = ? AND adjustment_mode = ?",
+                                (clean_sym, clean_exch, base_tf, eff_provider, adj_mode),
+                            ).fetchone()
                         if agg_cat and int(agg_cat["cnt"] or 0) > 0:
                             parquet_meta = (int(agg_cat["cnt"]), str(agg_cat["s_d"]), str(agg_cat["e_d"]))
 
@@ -2646,6 +3417,46 @@ class HistoricalDataManager:
                 rows_leg.sort(key=lambda r: str(r.get("ts_ist") or ""))
                 return rows_leg, "parquet"
 
+        # SQLite fallback: respect adjustment_mode isolation between raw (`candles`)
+        # and adjusted (`candles_adjusted`) so switching modes never returns stale raw bars.
+        eff_prov_sql = (provider or "").strip().lower()
+        eff_adj_sql = _normalize_adjustment_mode(adjustment_mode) if adjustment_mode else ""
+        if not eff_adj_sql:
+            hist_sql = self.get_asset_history(clean_sym, clean_exch, base_tf, provider=eff_prov_sql or None)
+            if hist_sql:
+                eff_adj_sql = str(hist_sql.get("adjustment_mode") or "raw")
+                eff_prov_sql = eff_prov_sql or str(hist_sql.get("provider") or "")
+            else:
+                eff_adj_sql = "raw"
+
+        if eff_adj_sql != "raw":
+            adj_clauses = ["symbol = ?", "exchange = ?", "timeframe = ?", "adjustment_mode = ?"]
+            adj_params: List[Any] = [clean_sym, clean_exch, base_tf, eff_adj_sql]
+            if eff_prov_sql:
+                adj_clauses.append("provider = ?")
+                adj_params.append(eff_prov_sql)
+            if from_iso:
+                adj_clauses.append("trade_date >= ?")
+                adj_params.append(from_iso)
+            if to_iso:
+                adj_clauses.append("trade_date <= ?")
+                adj_params.append(to_iso)
+            adj_where = " AND ".join(adj_clauses)
+            with self._connect() as conn:
+                adj_rows = [
+                    dict(r)
+                    for r in conn.execute(
+                        f"SELECT ts_ist, trade_date, open, high, low, close, volume, oi, source "
+                        f"FROM candles_adjusted WHERE {adj_where} ORDER BY ts_ist ASC",
+                        adj_params,
+                    ).fetchall()
+                ]
+            if adj_rows:
+                return adj_rows, "sqlite"
+            # If caller explicitly asked for an adjusted mode and no adjusted rows exist, do not leak raw rows
+            if adjustment_mode is not None:
+                return [], "sqlite"
+
         clauses = ["symbol = ?", "exchange = ?", "timeframe = ?"]
         params: List[Any] = [clean_sym, clean_exch, base_tf]
         if from_iso:
@@ -2910,6 +3721,9 @@ class HistoricalDataManager:
         clean_exch = (exchange or "NSE").strip().upper()
         tf = normalize_timeframe(timeframe)
         base_tf = resolve_base_timeframe(tf)
+        eff_mode = _normalize_adjustment_mode(
+            adjustment_mode or default_adjustment_mode(clean_sym, clean_exch, timeframe=tf)
+        )
         recs = self.get_records(
             symbol=clean_sym,
             exchange=clean_exch,
@@ -2918,33 +3732,57 @@ class HistoricalDataManager:
             to_date=to_date,
             view="full",
             provider=provider,
-            adjustment_mode=adjustment_mode,
+            adjustment_mode=eff_mode,
         )
         hist = self.get_asset_history(
             clean_sym,
             clean_exch,
             base_tf,
             provider=provider,
-            adjustment_mode=adjustment_mode,
+            adjustment_mode=eff_mode,
         )
+        rows = recs.get("rows") or []
         missing_dates = list(hist.get("missing_dates") or []) if hist else []
         quality = compute_data_quality_score(
-            recs.get("rows") or [],
+            rows,
             timeframe=tf,
             exchange=clean_exch,
             missing_dates=missing_dates,
         )
         actions = self.list_corporate_actions(clean_sym, clean_exch)
+        sync_status = self.get_corporate_action_sync_status(clean_sym, clean_exch)
+        eff_prov = (hist or {}).get("provider") or provider or "unknown"
+        disc_report = detect_unadjusted_corporate_actions(
+            rows,
+            actions,
+            adjustment_mode=eff_mode,
+            symbol=clean_sym,
+            exchange=clean_exch,
+            timeframe=tf,
+        )
+        data_adj = build_data_adjustment_summary(
+            rows,
+            actions,
+            symbol=clean_sym,
+            exchange=clean_exch,
+            timeframe=tf,
+            provider=eff_prov,
+            adjustment_mode=eff_mode,
+            sync_meta=sync_status,
+            discontinuity_report=disc_report,
+        )
         return {
             "ok": True,
             "symbol": clean_sym,
             "exchange": clean_exch,
             "timeframe": tf,
-            "provider": (hist or {}).get("provider") or provider or "unknown",
-            "adjustment_mode": (hist or {}).get("adjustment_mode") or _normalize_adjustment_mode(adjustment_mode),
+            "provider": eff_prov,
+            "adjustment_mode": eff_mode,
             "storage_backend": recs.get("storage_backend", "sqlite"),
             "corporate_actions_count": len(actions),
             "corporate_actions": actions,
+            "corporate_actions_sync": sync_status,
+            "data_adjustment": data_adj,
             **quality,
         }
 
@@ -3018,11 +3856,19 @@ historical_data_manager = HistoricalDataManager()
 __all__ = [
     "DefaultParquetIO",
     "HistoricalDataManager",
+    "UNADJUSTED_ACTION_RETURN_THRESHOLD",
+    "UnadjustedCorporateActionError",
     "VALID_ADJUSTMENT_MODES",
+    "VALID_CORPORATE_ACTION_TYPES",
     "VALID_TIMEFRAMES",
     "apply_corporate_actions",
+    "build_data_adjustment_summary",
     "compute_data_quality_score",
+    "compute_dataset_adjustment_hash",
     "compute_missing_date_ranges",
+    "default_adjustment_mode",
+    "detect_unadjusted_corporate_actions",
+    "enforce_corporate_action_guard",
     "historical_data_manager",
     "normalize_timeframe",
     "resample_ohlcv_rows",

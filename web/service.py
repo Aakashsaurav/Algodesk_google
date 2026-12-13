@@ -28,6 +28,7 @@ from typing import Any, Dict, List, Optional
 from urllib.parse import urlparse
 
 from backtest.engine import backtest_engine
+from backtest.optimizer import backtest_optimizer, extract_tunable_params, run_monte_carlo_stress_test
 from backtest.portfolio import VALID_ALLOCATION_MODES, VALID_SIGNAL_RANKINGS, portfolio_backtest_engine
 from backtest.registry import strategy_registry
 from baskets.store import basket_store
@@ -39,6 +40,7 @@ from charges.calculator import charges_engine, list_charge_presets
 from config import IST_TZ, config
 from core.api_usage import api_usage_tracker, install_outbound_api_hooks
 from core.audit import audit_trail
+from core.corporate_actions import corporate_action_scheduler
 from core.feed_manager import feed_manager
 from core.historical import historical_data_manager
 from core.instruments import instrument_index
@@ -52,9 +54,11 @@ from indicators.toolkit import available_backends, backend_diagnostics, refresh_
 from notifications.telegram import telegram_notifier
 from options.payoff import (
     OPTIONS_TEMPLATES,
+    UNDERLYING_UPSTOX_INDEX_KEY,
     analyze_options_strategy,
     build_template_legs,
     list_options_templates,
+    resolve_option_lot_size,
 )
 from risk.limits import risk_limit_manager, risk_watchdog
 from rules.engine import (
@@ -840,14 +844,36 @@ class BrokerHubService:
             "audit_events": audit_trail.list_events(limit=20),
         }
 
-    def set_kill_switch(self, engaged: bool, reason: str = "") -> Dict[str, Any]:
+    def set_kill_switch(
+        self,
+        engaged: bool,
+        reason: str = "",
+        *,
+        cancel_open_orders: bool = True,
+        flatten_positions: Optional[bool] = None,
+    ) -> Dict[str, Any]:
         sel = self._store.load()
         t_broker = sel.get("trading_broker", "upstox")
         if engaged:
+            eff_flatten = (
+                bool(risk_limit_manager.load_limits().get("flatten_on_kill_switch", False))
+                if flatten_positions is None
+                else bool(flatten_positions)
+            )
+            broker_adapter = None
+            try:
+                broker_adapter = BrokerRegistry.get(t_broker)
+            except Exception:
+                pass
             event = kill_switch_controller.engage(
                 reason=reason.strip() or "Manual emergency stop triggered from dashboard",
                 actor="operator",
                 trading_broker=t_broker,
+                broker_adapter=broker_adapter,
+                cancel_open_orders=bool(cancel_open_orders),
+                flatten_positions=eff_flatten,
+                oms=oms_manager,
+                deployment_manager=deployment_manager,
             )
         else:
             event = kill_switch_controller.reset(
@@ -932,7 +958,7 @@ class BrokerHubService:
         rule_def: Optional[Dict[str, Any]] = None,
         params: Optional[Dict[str, Any]] = None,
         provider: Optional[str] = None,
-        backend: str = "auto",
+        backend: str = "builtin",
         poll_interval_sec: float = 2.0,
         closed_bars_only: bool = True,
     ) -> Dict[str, Any]:
@@ -1023,7 +1049,7 @@ class BrokerHubService:
         rule_def: Optional[Dict[str, Any]] = None,
         params: Optional[Dict[str, Any]] = None,
         provider: Optional[str] = None,
-        backend: str = "auto",
+        backend: str = "builtin",
         adjustment_mode: Optional[str] = None,
         max_stale_trading_days: int = 3,
         async_job: bool = False,
@@ -1216,12 +1242,18 @@ class BrokerHubService:
         from_date: Optional[str] = None,
         to_date: Optional[str] = None,
         initial_capital: float = 500000.0,
-        slippage_bps: float = 0.0,
+        slippage_bps: Optional[float] = None,
+        spread_bps: Optional[float] = None,
+        max_volume_participation_pct: Optional[float] = None,
+        execution_profile: str = "realistic_nse",
+        capital_per_trade: Optional[float] = None,
+        max_position_pct: Optional[float] = None,
         fee_bps: float = 0.0,
         stop_loss_pct: float = 5.0,
         take_profit_pct: float = 12.0,
         provider: Optional[str] = None,
-        backend: str = "auto",
+        backend: str = "builtin",
+        adjustment_mode: Optional[str] = None,
         instrument_type: Optional[str] = None,
         instrument_key: Optional[str] = None,
         async_job: bool = False,
@@ -1234,6 +1266,8 @@ class BrokerHubService:
             "strategy": strategy,
             "timeframe": timeframe,
             "provider": eff_provider,
+            "adjustment_mode": adjustment_mode,
+            "execution_profile": execution_profile,
         }
 
         def _task(progress_cb, cancel_ev):
@@ -1246,12 +1280,18 @@ class BrokerHubService:
                 from_date=from_date,
                 to_date=to_date,
                 initial_capital=initial_capital,
+                capital_per_trade=capital_per_trade,
+                max_position_pct=max_position_pct,
                 slippage_bps=slippage_bps,
+                spread_bps=spread_bps,
+                max_volume_participation_pct=max_volume_participation_pct,
+                execution_profile=execution_profile,
                 fee_bps=fee_bps,
                 stop_loss_pct=stop_loss_pct,
                 take_profit_pct=take_profit_pct,
                 provider=eff_provider,
                 backend=backend,
+                adjustment_mode=adjustment_mode,
                 instrument_type=instrument_type,
                 instrument_key=instrument_key,
                 progress_cb=progress_cb,
@@ -1334,6 +1374,11 @@ class BrokerHubService:
             scanner_alerts_manager._maybe_start_scheduler_if_active()
         except Exception as exc:
             logger.debug("Scanner alert scheduler startup note: %s", exc)
+
+        try:
+            corporate_action_scheduler.start()
+        except Exception as exc:
+            logger.debug("Corporate action scheduler startup note: %s", exc)
 
         # Defer heavy Nifty 500 instrument/backfill boot slightly so initial page requests
         # complete without CPU or SQLite I/O contention.
@@ -1483,6 +1528,10 @@ class BrokerHubService:
         except Exception:
             pass
         try:
+            corporate_action_scheduler.stop()
+        except Exception:
+            pass
+        try:
             from core.intraday_ws_hub import intraday_ws_hub
 
             intraday_ws_hub.stop()
@@ -1619,9 +1668,16 @@ class BrokerHubService:
         charges_profile: str = "zerodha",
         segment: Optional[str] = None,
         charges_overrides: Optional[Dict[str, Any]] = None,
-        slippage_bps: float = 0.0,
+        slippage_bps: Optional[float] = None,
+        spread_bps: Optional[float] = None,
+        max_volume_participation_pct: Optional[float] = None,
+        execution_profile: str = "realistic_nse",
         provider: Optional[str] = None,
-        backend: str = "auto",
+        backend: str = "builtin",
+        adjustment_mode: Optional[str] = None,
+        risk_limits: Optional[Dict[str, Any]] = None,
+        apply_live_risk_limits: bool = False,
+        futures_margin_pct: float = 15.0,
         async_job: bool = False,
     ) -> Dict[str, Any]:
         sel = self._store.load()
@@ -1633,6 +1689,8 @@ class BrokerHubService:
             "timeframe": timeframe,
             "provider": eff_provider,
             "charges_profile": charges_profile,
+            "execution_profile": execution_profile,
+            "adjustment_mode": adjustment_mode,
         }
 
         def _task(progress_cb, cancel_ev):
@@ -1670,8 +1728,15 @@ class BrokerHubService:
                 segment=segment,
                 charges_overrides=charges_overrides,
                 slippage_bps=slippage_bps,
+                spread_bps=spread_bps,
+                max_volume_participation_pct=max_volume_participation_pct,
+                execution_profile=execution_profile,
+                risk_limits=risk_limits,
+                apply_live_risk_limits=apply_live_risk_limits,
+                futures_margin_pct=futures_margin_pct,
                 provider=eff_provider,
                 backend=backend,
+                adjustment_mode=adjustment_mode,
                 progress_cb=progress_cb,
                 cancel_event=cancel_ev,
             )
@@ -1682,6 +1747,193 @@ class BrokerHubService:
 
         job = analytics_job_runner.run_sync("portfolio_backtest", meta, _task)
         return {"ok": True, "async": False, "job": job, **(job["result"] or {})}
+
+    def get_optimizable_params(
+        self,
+        *,
+        strategy_mode: str = "python",
+        strategy: str = "ema_crossover",
+        params: Optional[Dict[str, Any]] = None,
+        rule_def: Optional[Dict[str, Any]] = None,
+        risk_defaults: Optional[Dict[str, Any]] = None,
+        bt_mode: str = "portfolio",
+    ) -> Dict[str, Any]:
+        spec_dict: Optional[Dict[str, Any]] = None
+        if (strategy_mode or "python").lower() == "python":
+            try:
+                strat_obj = strategy_registry.create(strategy)
+                spec_dict = strat_obj.metadata()
+            except ValueError:
+                spec_dict = None
+        tunable = extract_tunable_params(
+            strategy_mode=(strategy_mode or "python").lower(),
+            strategy_spec=spec_dict,
+            current_params=params,
+            rule_def=rule_def,
+            risk_defaults=risk_defaults,
+            bt_mode=bt_mode,
+        )
+        return {"ok": True, "params": tunable}
+
+    def run_streak_backtest_optimize(
+        self,
+        *,
+        mode: str = "portfolio",
+        symbols: Optional[List[str]] = None,
+        basket_id: Optional[str] = None,
+        universe: Optional[str] = None,
+        oos_symbols: Optional[List[str]] = None,
+        oos_basket_id: Optional[str] = None,
+        oos_universe: Optional[str] = None,
+        exchange: str = "NSE",
+        strategy: str = "ema_crossover",
+        rule_def: Optional[Dict[str, Any]] = None,
+        params: Optional[Dict[str, Any]] = None,
+        timeframe: str = "1day",
+        from_date: Optional[str] = None,
+        to_date: Optional[str] = None,
+        start_time: Optional[str] = None,
+        end_time: Optional[str] = None,
+        holding_type: Optional[str] = None,
+        strategy_cycle: Optional[int] = None,
+        side: Optional[str] = None,
+        short_intraday_only: bool = True,
+        initial_capital: float = 500000.0,
+        allocation_mode: str = "shared_pool",
+        capital_per_trade: Optional[float] = None,
+        max_open_positions: int = 5,
+        risk_per_trade_pct: float = 1.5,
+        signal_ranking: str = "momentum",
+        stop_loss_pct: float = 3.0,
+        take_profit_pct: float = 7.0,
+        trailing_sl_pct: float = 0.0,
+        trail_trigger_pct: float = 0.0,
+        trail_step_pct: float = 0.0,
+        intraday_square_off_time: Optional[str] = None,
+        charges_profile: str = "zerodha",
+        segment: Optional[str] = None,
+        charges_overrides: Optional[Dict[str, Any]] = None,
+        slippage_bps: Optional[float] = None,
+        spread_bps: Optional[float] = None,
+        max_volume_participation_pct: Optional[float] = None,
+        execution_profile: str = "realistic_nse",
+        provider: Optional[str] = None,
+        backend: str = "builtin",
+        adjustment_mode: Optional[str] = None,
+        param_space: Optional[List[Dict[str, Any]]] = None,
+        search_method: str = "grid",
+        max_trials: int = 120,
+        seed: int = 42,
+        validation_mode: str = "date_split",
+        train_ratio: float = 0.70,
+        wf_folds: int = 4,
+        wf_mode: str = "rolling",
+        objective: str = "calmar",
+        min_trades: int = 5,
+        max_drawdown_cap: Optional[float] = None,
+        top_k_oos: int = 8,
+        async_job: bool = True,
+    ) -> Dict[str, Any]:
+        sel = self._store.load()
+        eff_provider = (provider or sel.get("data_connection") or "yfinance").strip().lower()
+        meta = {
+            "mode": mode,
+            "strategy": strategy,
+            "timeframe": timeframe,
+            "validation_mode": validation_mode,
+            "search_method": search_method,
+            "objective": objective,
+            "provider": eff_provider,
+            "execution_profile": execution_profile,
+        }
+
+        def _task(progress_cb, cancel_ev):
+            return backtest_optimizer.run(
+                mode=mode,
+                symbols=symbols,
+                basket_id=basket_id,
+                universe=universe,
+                oos_symbols=oos_symbols,
+                oos_basket_id=oos_basket_id,
+                oos_universe=oos_universe,
+                exchange=exchange,
+                strategy=strategy,
+                rule_def=rule_def,
+                params=params,
+                timeframe=timeframe,
+                from_date=from_date,
+                to_date=to_date,
+                start_time=start_time,
+                end_time=end_time,
+                holding_type=holding_type,
+                strategy_cycle=strategy_cycle,
+                side=side,
+                short_intraday_only=short_intraday_only,
+                initial_capital=initial_capital,
+                allocation_mode=allocation_mode,
+                capital_per_trade=capital_per_trade,
+                max_open_positions=max_open_positions,
+                risk_per_trade_pct=risk_per_trade_pct,
+                signal_ranking=signal_ranking,
+                stop_loss_pct=stop_loss_pct,
+                take_profit_pct=take_profit_pct,
+                trailing_sl_pct=trailing_sl_pct,
+                trail_trigger_pct=trail_trigger_pct,
+                trail_step_pct=trail_step_pct,
+                intraday_square_off_time=intraday_square_off_time,
+                charges_profile=charges_profile,
+                segment=segment,
+                charges_overrides=charges_overrides,
+                slippage_bps=slippage_bps,
+                spread_bps=spread_bps,
+                max_volume_participation_pct=max_volume_participation_pct,
+                execution_profile=execution_profile,
+                provider=eff_provider,
+                backend=backend,
+                adjustment_mode=adjustment_mode,
+                param_space=param_space or [],
+                search_method=search_method,
+                max_trials=max_trials,
+                seed=seed,
+                validation_mode=validation_mode,
+                train_ratio=train_ratio,
+                wf_folds=wf_folds,
+                wf_mode=wf_mode,
+                objective=objective,
+                min_trades=min_trades,
+                max_drawdown_cap=max_drawdown_cap,
+                top_k_oos=top_k_oos,
+                progress_cb=progress_cb,
+                cancel_event=cancel_ev,
+            )
+
+        if async_job:
+            job = analytics_job_runner.submit("backtest_optimize", meta, _task)
+            return {"ok": True, "async": True, "job": job}
+
+        job = analytics_job_runner.run_sync("backtest_optimize", meta, _task)
+        return {"ok": True, "async": False, "job": job, **(job["result"] or {})}
+
+    def run_monte_carlo_stress(
+        self,
+        *,
+        trades: List[Dict[str, Any]],
+        initial_capital: float = 500000.0,
+        simulations: int = 500,
+        mode: str = "shuffle",
+        skip_trade_pct: float = 5.0,
+        extra_slippage_bps: float = 2.0,
+        seed: int = 42,
+    ) -> Dict[str, Any]:
+        return run_monte_carlo_stress_test(
+            trades=trades,
+            initial_capital=initial_capital,
+            simulations=simulations,
+            mode=mode,
+            skip_trade_pct=skip_trade_pct,
+            extra_slippage_bps=extra_slippage_bps,
+            seed=seed,
+        )
 
     def list_backtest_runs(self, limit: int = 20) -> Dict[str, Any]:
         return {"ok": True, "runs": portfolio_backtest_engine.list_runs(limit=limit)}
@@ -1713,7 +1965,7 @@ class BrokerHubService:
         exchange: str = "NSE",
         timeframe: str = "1day",
         provider: Optional[str] = None,
-        backend: str = "auto",
+        backend: str = "builtin",
     ) -> Dict[str, Any]:
         sel = self._store.load()
         eff_provider = (provider or sel.get("data_connection") or "yfinance").strip().lower()
@@ -1725,32 +1977,265 @@ class BrokerHubService:
             backend=backend,
         )
 
+    def get_options_chain(
+        self,
+        *,
+        underlying: str = "NIFTY",
+        expiry: Optional[str] = None,
+        broker_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """
+        Fetch live option chain from active connected broker (Upstox `/v2/option/chain` or
+        Zerodha Kite NFO/BFO quotes + instrument master). Falls back cleanly to instrument-master
+        metadata + `theoretical_bsm_fallback` label when no live broker is authenticated.
+        """
+        u = (underlying or "NIFTY").strip().upper()
+        exch = "BFO" if u in {"SENSEX", "BANKEX"} else "NFO"
+        expiries = instrument_index.get_option_expiries(u, exchange=exch)
+        target_exp = str(expiry)[:10] if expiry else (expiries[0] if expiries else None)
+        lot_meta = resolve_option_lot_size(u, expiry=target_exp, exchange=exch)
+
+        sel = self._store.load()
+        preferred = (broker_id or sel.get("broker_connection") or sel.get("data_connection") or "").strip().lower()
+        candidates = [b for b in [preferred, "upstox", "zerodha"] if b in {"upstox", "zerodha"}]
+        seen: set[str] = set()
+        ordered_brokers = [b for b in candidates if not (b in seen or seen.add(b))]
+
+        for bid in ordered_brokers:
+            if not BrokerRegistry.has(bid):
+                continue
+            adapter = BrokerRegistry.get(bid)
+            if bid == "upstox" and hasattr(adapter, "get_option_chain") and target_exp:
+                ikey = UNDERLYING_UPSTOX_INDEX_KEY.get(u)
+                if ikey:
+                    rows = adapter.get_option_chain(ikey, target_exp)
+                    if rows:
+                        spot_val = next((r["underlying_spot"] for r in rows if float(r.get("underlying_spot") or 0) > 0), None)
+                        for r in rows:
+                            for opt_k in ("CE", "PE"):
+                                if isinstance(r.get(opt_k), dict):
+                                    r[opt_k]["lot_size"] = lot_meta["lot_size"]
+                        return {
+                            "ok": True,
+                            "underlying": u,
+                            "exchange": exch,
+                            "expiry": target_exp,
+                            "expiries": expiries or [target_exp],
+                            "spot": round(float(spot_val), 2) if spot_val else None,
+                            "lot_size": lot_meta["lot_size"],
+                            "lot_size_source": lot_meta["lot_size_source"],
+                            "strike_step": lot_meta["strike_step"],
+                            "pricing_source": "live_chain",
+                            "broker": "upstox",
+                            "chain": rows,
+                        }
+            elif bid == "zerodha" and hasattr(adapter, "fetch_option_quotes") and target_exp:
+                contracts = instrument_index.get_option_chain_contracts(u, expiry=target_exp, exchange=exch, broker_id="zerodha")
+                if contracts:
+                    syms = [c["trading_symbol"] for c in contracts if c.get("trading_symbol")]
+                    quotes = adapter.fetch_option_quotes(syms, exchange=exch)
+                    if quotes:
+                        by_strike: Dict[float, Dict[str, Any]] = {}
+                        for c in contracts:
+                            st = float(c.get("strike") or 0.0)
+                            opt_t = str(c.get("instrument_type") or "").upper()
+                            tsym = str(c.get("trading_symbol") or "").upper()
+                            q = quotes.get(tsym)
+                            if st <= 0 or opt_t not in {"CE", "PE"} or not q:
+                                continue
+                            entry = by_strike.setdefault(st, {"strike": st, "expiry": target_exp, "CE": None, "PE": None})
+                            entry[opt_t] = {
+                                "instrument_key": str(c.get("instrument_key") or ""),
+                                "trading_symbol": tsym,
+                                "lot_size": int(c.get("lot_size") or lot_meta["lot_size"]),
+                                "ltp": q["ltp"],
+                                "bid": q["bid"],
+                                "ask": q["ask"],
+                                "oi": q["oi"],
+                                "volume": q["volume"],
+                                "iv_pct": None,
+                            }
+                        rows = [by_strike[k] for k in sorted(by_strike.keys())]
+                        if rows:
+                            return {
+                                "ok": True,
+                                "underlying": u,
+                                "exchange": exch,
+                                "expiry": target_exp,
+                                "expiries": expiries or [target_exp],
+                                "spot": None,
+                                "lot_size": lot_meta["lot_size"],
+                                "lot_size_source": lot_meta["lot_size_source"],
+                                "strike_step": lot_meta["strike_step"],
+                                "pricing_source": "live_chain",
+                                "broker": "zerodha",
+                                "chain": rows,
+                            }
+
+        return {
+            "ok": True,
+            "underlying": u,
+            "exchange": exch,
+            "expiry": target_exp,
+            "expiries": expiries,
+            "spot": None,
+            "lot_size": lot_meta["lot_size"],
+            "lot_size_source": lot_meta["lot_size_source"],
+            "strike_step": lot_meta["strike_step"],
+            "pricing_source": "theoretical_bsm_fallback",
+            "broker": None,
+            "chain": [],
+            "message": "No authenticated broker option-chain feed available; using forward-adjusted BSM fallback.",
+        }
+
+    def calculate_options_margin(
+        self,
+        *,
+        legs: List[Dict[str, Any]],
+        underlying: str = "NIFTY",
+        expiry: Optional[str] = None,
+        product: str = "NRML",
+        broker_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Compute live SPAN + Exposure margin via connected broker API (Upstox / Zerodha)."""
+        u = (underlying or "NIFTY").strip().upper()
+        exch = "BFO" if u in {"SENSEX", "BANKEX"} else "NFO"
+        lot_meta = resolve_option_lot_size(u, expiry=expiry, exchange=exch)
+        sel = self._store.load()
+        preferred = (broker_id or sel.get("broker_connection") or "").strip().lower()
+        candidates = [b for b in [preferred, "upstox", "zerodha"] if b in {"upstox", "zerodha"}]
+        seen: set[str] = set()
+        ordered_brokers = [b for b in candidates if not (b in seen or seen.add(b))]
+
+        contracts = (
+            instrument_index.get_option_chain_contracts(u, expiry=expiry, exchange=exch)
+            if expiry
+            else []
+        )
+        by_key = {
+            (round(float(c.get("strike") or 0.0), 2), str(c.get("instrument_type") or "").upper(), str(c.get("broker_id") or "").lower()): c
+            for c in contracts
+        }
+
+        for bid in ordered_brokers:
+            if not BrokerRegistry.has(bid):
+                continue
+            adapter = BrokerRegistry.get(bid)
+            if not hasattr(adapter, "calculate_margin"):
+                continue
+            orders: List[Dict[str, Any]] = []
+            for lg in legs or []:
+                qty = max(1, int(lg.get("lots") or 1)) * max(1, int(lg.get("lot_size") or lot_meta["lot_size"]))
+                side = str(lg.get("side") or "BUY").strip().upper()
+                strike = round(float(lg.get("strike") or 0.0), 2)
+                opt_t = str(lg.get("option_type") or "CE").strip().upper()
+                c_match = by_key.get((strike, opt_t, bid))
+                if bid == "upstox":
+                    ikey = str(lg.get("instrument_key") or (c_match.get("instrument_key") if c_match else "") or "").strip()
+                    if ikey:
+                        orders.append(
+                            {
+                                "instrument_key": ikey,
+                                "quantity": qty,
+                                "transaction_type": side,
+                                "product": "I" if str(product).upper() == "MIS" else "D",
+                            }
+                        )
+                elif bid == "zerodha":
+                    tsym = str(lg.get("trading_symbol") or (c_match.get("trading_symbol") if c_match else "") or "").strip().upper()
+                    if tsym:
+                        orders.append(
+                            {
+                                "exchange": exch,
+                                "tradingsymbol": tsym,
+                                "transaction_type": side,
+                                "variety": "regular",
+                                "product": product or "NRML",
+                                "order_type": "MARKET",
+                                "quantity": qty,
+                                "price": float(lg.get("premium") or 0.0),
+                            }
+                        )
+            if len(orders) == len(legs) and orders:
+                res = adapter.calculate_margin(orders)
+                if isinstance(res, dict) and float(res.get("total_margin") or 0.0) > 0:
+                    return {"ok": True, "margin_source": "broker_span_api", **res}
+
+        return {
+            "ok": True,
+            "margin_source": "estimated_heuristic",
+            "broker": None,
+            "total_margin": None,
+            "span_margin": None,
+            "exposure_margin": None,
+            "warning": "No authenticated broker SPAN/Exposure margin API available for these legs; using heuristic estimate.",
+        }
+
     def build_options_template(
         self,
         *,
         template_id: str,
         spot: float,
-        step: float = 50.0,
-        lot_size: int = 75,
+        step: Optional[float] = None,
+        lot_size: Optional[int] = None,
         dte_days: float = 7.0,
         iv_pct: float = 16.0,
+        underlying: str = "NIFTY",
+        expiry: Optional[str] = None,
+        use_live_chain: bool = False,
+        live_chain: Optional[List[Dict[str, Any]]] = None,
+        dividend_yield_pct: Optional[float] = None,
+        forward_price: Optional[float] = None,
         charges_profile: str = "zerodha",
     ) -> Dict[str, Any]:
+        eff_chain = live_chain
+        eff_spot = float(spot)
+        chain_meta: Optional[Dict[str, Any]] = None
+        if use_live_chain and eff_chain is None:
+            chain_meta = self.get_options_chain(underlying=underlying, expiry=expiry)
+            if chain_meta.get("chain"):
+                eff_chain = chain_meta["chain"]
+                if chain_meta.get("spot"):
+                    eff_spot = float(chain_meta["spot"])
+            if not expiry and chain_meta.get("expiry"):
+                expiry = chain_meta["expiry"]
+
         legs = build_template_legs(
             template_id=template_id,
-            spot=spot,
+            spot=eff_spot,
             step=step,
             lot_size=lot_size,
             dte_days=dte_days,
             iv_pct=iv_pct,
+            underlying=underlying,
+            expiry=expiry,
+            live_chain=eff_chain,
+            dividend_yield_pct=dividend_yield_pct,
+            forward_price=forward_price,
         )
+        margin_res = self.calculate_options_margin(legs=legs, underlying=underlying, expiry=expiry)
+        broker_margin = margin_res if margin_res.get("margin_source") == "broker_span_api" else None
         analysis = analyze_options_strategy(
-            spot=spot,
+            spot=eff_spot,
             legs=legs,
             dte_days=dte_days,
+            underlying=underlying,
+            expiry=expiry,
+            dividend_yield_pct=dividend_yield_pct,
+            forward_price=forward_price,
+            broker_margin=broker_margin,
             charges_profile=charges_profile,
         )
-        return {"ok": True, "template_id": template_id, "legs": legs, "analysis": analysis}
+        return {
+            "ok": True,
+            "template_id": template_id,
+            "underlying": underlying.upper(),
+            "expiry": expiry,
+            "spot": eff_spot,
+            "legs": legs,
+            "analysis": analysis,
+            "chain_meta": chain_meta,
+        }
 
     def analyze_options(
         self,
@@ -1758,15 +2243,31 @@ class BrokerHubService:
         spot: float,
         legs: List[Dict[str, Any]],
         dte_days: float = 7.0,
-        risk_free_rate: float = 0.068,
+        underlying: str = "NIFTY",
+        expiry: Optional[str] = None,
+        risk_free_rate: Optional[float] = None,
+        dividend_yield_pct: Optional[float] = None,
+        forward_price: Optional[float] = None,
+        use_broker_margin: bool = True,
         charges_profile: str = "zerodha",
         charges_overrides: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
+        eff_rf = config.RISK_FREE_RATE if risk_free_rate is None else float(risk_free_rate)
+        broker_margin = None
+        if use_broker_margin:
+            margin_res = self.calculate_options_margin(legs=legs, underlying=underlying, expiry=expiry)
+            if margin_res.get("margin_source") == "broker_span_api":
+                broker_margin = margin_res
         return analyze_options_strategy(
             spot=spot,
             legs=legs,
             dte_days=dte_days,
-            risk_free_rate=risk_free_rate,
+            underlying=underlying,
+            expiry=expiry,
+            risk_free_rate=eff_rf,
+            dividend_yield_pct=dividend_yield_pct,
+            forward_price=forward_price,
+            broker_margin=broker_margin,
             charges_profile=charges_profile,
             charges_overrides=charges_overrides,
         )
@@ -1870,10 +2371,37 @@ class BrokerHubService:
             provider=eff_provider,
             poll_interval_sec=float(payload.get("poll_interval_sec") or 2.0),
             backtest_run_id=payload.get("backtest_run_id"),
+            indicator_backend=payload.get("indicator_backend") or payload.get("backend"),
+            backtest_indicator_backend=payload.get("backtest_indicator_backend"),
+            enforce_min_warmup=True if payload.get("enforce_min_warmup") is None else bool(payload.get("enforce_min_warmup")),
         )
 
     def reconcile_deployments(self, deployment_id: Optional[str] = None) -> Dict[str, Any]:
         return deployment_manager.reconcile_orders(deployment_id=deployment_id)
+
+    def reconcile_protective_stops(
+        self,
+        *,
+        deployment_id: Optional[str] = None,
+        auto_place_missing_stops: bool = True,
+        auto_square_off_unprotected: bool = False,
+    ) -> Dict[str, Any]:
+        return deployment_manager.reconcile_protective_stops_on_startup(
+            deployment_id=deployment_id,
+            auto_place_missing_stop=auto_place_missing_stops,
+            auto_squareoff_unprotected=auto_square_off_unprotected,
+        )
+
+    def get_paper_drift_report(
+        self,
+        *,
+        deployment_id: Optional[str] = None,
+        date_ist: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        return deployment_manager.generate_paper_drift_report(
+            deployment_id=deployment_id,
+            date_ist=date_ist,
+        )
 
     def list_oms_orders(
         self,
@@ -1910,6 +2438,32 @@ class BrokerHubService:
             actor="operator",
         )
         return {"ok": True, "order": rec}
+
+    def cancel_oms_order(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        cid = str(payload.get("client_order_id") or "").strip() or None
+        bid = str(payload.get("broker_order_id") or "").strip() or None
+        reason = str(payload.get("reason") or "operator_cancel").strip() or "operator_cancel"
+        if not cid and not bid:
+            raise ValueError("client_order_id or broker_order_id is required.")
+        return deployment_manager.cancel_order(
+            client_order_id=cid,
+            broker_order_id=bid,
+            reason=reason,
+            actor="operator",
+        )
+
+    def cancel_all_oms_orders(self, payload: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+        body = payload if isinstance(payload, dict) else {}
+        return deployment_manager.cancel_all_orders(
+            deployment_id=str(body.get("deployment_id") or "").strip() or None,
+            tenant_id=str(body.get("tenant_id") or "").strip() or None,
+            broker_id=str(body.get("broker_id") or body.get("broker") or "").strip() or None,
+            symbol=str(body.get("symbol") or "").strip() or None,
+            side=str(body.get("side") or "").strip() or None,
+            reason=str(body.get("reason") or "operator_cancel_all").strip() or "operator_cancel_all",
+            actor="operator",
+            include_untracked_broker_orders=bool(body.get("include_untracked_broker_orders", True)),
+        )
 
     # ── Market Depth (L5 / L30), Data Quality, Universe Snapshots, Backups ─
 
@@ -1964,6 +2518,99 @@ class BrokerHubService:
             adjustment_mode=adjustment_mode,
         )
 
+    def get_corporate_actions(
+        self,
+        *,
+        symbol: Optional[str] = None,
+        exchange: str = "NSE",
+    ) -> Dict[str, Any]:
+        clean_exch = (exchange or "NSE").strip().upper()
+        if symbol and symbol.strip():
+            clean_sym = symbol.strip().upper()
+            actions = historical_data_manager.list_corporate_actions(clean_sym, clean_exch)
+            sync_status = historical_data_manager.get_corporate_action_sync_status(clean_sym, clean_exch)
+            return {
+                "ok": True,
+                "symbol": clean_sym,
+                "exchange": clean_exch,
+                "actions": actions,
+                "count": len(actions),
+                "sync_status": sync_status,
+                "scheduler": corporate_action_scheduler.status(),
+            }
+        return {
+            "ok": True,
+            "exchange": clean_exch,
+            "cached_symbols": historical_data_manager.list_cached_symbols(exchange=clean_exch),
+            "scheduler": corporate_action_scheduler.status(),
+        }
+
+    def sync_corporate_actions(
+        self,
+        *,
+        symbol: Optional[str] = None,
+        symbols: Optional[List[str]] = None,
+        exchange: str = "NSE",
+        force: bool = True,
+    ) -> Dict[str, Any]:
+        clean_exch = (exchange or "NSE").strip().upper()
+        if symbol and symbol.strip() and not symbols:
+            res = historical_data_manager.sync_corporate_actions_detailed(
+                symbol.strip().upper(),
+                clean_exch,
+                force=bool(force),
+            )
+            return {
+                **res,
+                "actions": historical_data_manager.list_corporate_actions(symbol.strip().upper(), clean_exch),
+                "scheduler": corporate_action_scheduler.status(),
+            }
+        return {
+            **corporate_action_scheduler.sync_now(
+                hist_manager=historical_data_manager,
+                symbols=symbols,
+                exchange=clean_exch,
+                force=bool(force),
+            ),
+            "scheduler": corporate_action_scheduler.status(),
+        }
+
+    def record_corporate_action(
+        self,
+        *,
+        symbol: str,
+        exchange: str = "NSE",
+        ex_date: str,
+        action_type: str,
+        ratio: Optional[float] = None,
+        adjustment_factor: Optional[float] = None,
+        dividend_amount: float = 0.0,
+        purpose: str = "",
+        source: str = "manual",
+    ) -> Dict[str, Any]:
+        eff_ratio = float(ratio) if ratio is not None else 1.0
+        if ratio is None and adjustment_factor is not None:
+            af = float(adjustment_factor)
+            if af <= 0:
+                raise ValueError("adjustment_factor must be > 0.")
+            eff_ratio = round(1.0 / af, 6)
+        res = historical_data_manager.record_corporate_action(
+            symbol=symbol,
+            exchange=exchange,
+            ex_date=ex_date,
+            action_type=action_type,
+            ratio=eff_ratio,
+            adjustment_factor=adjustment_factor,
+            dividend_amount=float(dividend_amount or 0.0),
+            purpose=purpose or "",
+            source=source or "manual",
+            invalidate_cache=True,
+        )
+        return {
+            **res,
+            "actions": historical_data_manager.list_corporate_actions(symbol, exchange),
+        }
+
     def list_universe_snapshots(self, universe_id: Optional[str] = None) -> Dict[str, Any]:
         return {
             "ok": True,
@@ -2001,8 +2648,22 @@ class BrokerHubService:
 
         return backup_manager.restore_backup(snapshot_id=snapshot_id, targets=targets)
 
-    def control_deployment(self, deployment_id: str, action: str) -> Dict[str, Any]:
-        return deployment_manager.control(deployment_id, action)
+    def control_deployment(
+        self,
+        deployment_id: str,
+        action: str,
+        *,
+        pause_mode: Optional[str] = None,
+        flatten_on_pause: bool = False,
+        transfer_to_broker_stops: bool = False,
+    ) -> Dict[str, Any]:
+        return deployment_manager.control(
+            deployment_id,
+            action,
+            pause_mode=pause_mode,
+            flatten_on_pause=bool(flatten_on_pause),
+            transfer_to_broker_stops=bool(transfer_to_broker_stops),
+        )
 
     def resolve_deployment_alert(self, alert_id: str, action: str) -> Dict[str, Any]:
         return deployment_manager.resolve_alert(alert_id, action)

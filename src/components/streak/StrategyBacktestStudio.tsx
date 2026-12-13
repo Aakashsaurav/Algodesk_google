@@ -79,12 +79,32 @@ export function StrategyBacktestStudio({ meta, initialPreset, onRefreshMeta, onD
   const [tpPct, setTpPct] = useState(7.0);
   const [tslPct, setTslPct] = useState(0.0);
 
-  // Real Indian Trading Charges
+  // Real Indian Trading Charges & Execution Realism (C-05: realistic NSE defaults)
+  const [executionProfile, setExecutionProfile] = useState<'realistic_nse' | 'conservative_intraday' | 'zero'>('realistic_nse');
   const [chargesProfile, setChargesProfile] = useState<'zerodha' | 'upstox' | 'zero' | 'custom'>('zerodha');
   const [segment, setSegment] = useState<'equity_intraday' | 'equity_delivery' | 'equity_futures' | 'equity_options'>('equity_intraday');
-  const [slippageBps, setSlippageBps] = useState(0);
+  const [slippageBps, setSlippageBps] = useState(3);
+  const [spreadBps, setSpreadBps] = useState(5);
+  const [maxVolumeParticipationPct, setMaxVolumeParticipationPct] = useState(2);
   const [customBrokerageFlat, setCustomBrokerageFlat] = useState(20);
   const [customSttSellPct, setCustomSttSellPct] = useState(0.025);
+
+  const handleExecutionProfileChange = (next: 'realistic_nse' | 'conservative_intraday' | 'zero') => {
+    setExecutionProfile(next);
+    if (next === 'realistic_nse') {
+      setSlippageBps(3);
+      setSpreadBps(5);
+      setMaxVolumeParticipationPct(2);
+    } else if (next === 'conservative_intraday') {
+      setSlippageBps(8);
+      setSpreadBps(10);
+      setMaxVolumeParticipationPct(1);
+    } else {
+      setSlippageBps(0);
+      setSpreadBps(0);
+      setMaxVolumeParticipationPct(0);
+    }
+  };
 
   const [running, setRunning] = useState(false);
   const [error, setError] = useState('');
@@ -160,7 +180,10 @@ export function StrategyBacktestStudio({ meta, initialPreset, onRefreshMeta, onD
         charges_profile: chargesProfile === 'custom' ? 'zerodha' : chargesProfile,
         segment,
         charges_overrides: overrides,
+        execution_profile: executionProfile,
         slippage_bps: slippageBps,
+        spread_bps: spreadBps,
+        max_volume_participation_pct: maxVolumeParticipationPct,
       };
       if (symbolSourceType === 'basket') {
         payload.basket_id = selectedBasketId;
@@ -542,6 +565,18 @@ export function StrategyBacktestStudio({ meta, initialPreset, onRefreshMeta, onD
 
           <div className="grid grid-cols-1 gap-3 border-t border-slate-800 pt-3 sm:grid-cols-3">
             <label className="space-y-1">
+              <span className="block text-[11px] text-slate-400">Execution Realism</span>
+              <select
+                value={executionProfile}
+                onChange={(e) => handleExecutionProfileChange(e.target.value as typeof executionProfile)}
+                className="h-9 w-full rounded-md border border-slate-700 bg-[#0b1120] px-2 text-xs text-slate-100"
+              >
+                <option value="realistic_nse">Realistic NSE (3 bps / 5 bps spread / 2% vol)</option>
+                <option value="conservative_intraday">Conservative Intraday (8 bps / 10 bps / 1% vol)</option>
+                <option value="zero">Zero Friction (Idealized)</option>
+              </select>
+            </label>
+            <label className="space-y-1">
               <span className="block text-[11px] text-slate-400">Broker Charges Preset</span>
               <select value={chargesProfile} onChange={(e) => setChargesProfile(e.target.value as typeof chargesProfile)} className="h-9 w-full rounded-md border border-slate-700 bg-[#0b1120] px-2 text-xs text-slate-100">
                 <option value="zerodha">Zerodha (2026)</option>
@@ -561,7 +596,15 @@ export function StrategyBacktestStudio({ meta, initialPreset, onRefreshMeta, onD
             </label>
             <label className="space-y-1">
               <span className="block text-[11px] text-slate-400">Slippage (bps / leg)</span>
-              <input type="number" step="1" min={0} value={slippageBps} onChange={(e) => setSlippageBps(Number(e.target.value))} className="h-9 w-full rounded-md border border-slate-700 bg-[#0b1120] px-2.5 font-mono text-xs text-slate-100 tabular-nums" />
+              <input type="number" step="0.5" min={0} value={slippageBps} onChange={(e) => setSlippageBps(Number(e.target.value))} className="h-9 w-full rounded-md border border-slate-700 bg-[#0b1120] px-2.5 font-mono text-xs text-slate-100 tabular-nums" />
+            </label>
+            <label className="space-y-1">
+              <span className="block text-[11px] text-slate-400">Bid-Ask Spread (bps)</span>
+              <input type="number" step="0.5" min={0} value={spreadBps} onChange={(e) => setSpreadBps(Number(e.target.value))} className="h-9 w-full rounded-md border border-slate-700 bg-[#0b1120] px-2.5 font-mono text-xs text-slate-100 tabular-nums" />
+            </label>
+            <label className="space-y-1">
+              <span className="block text-[11px] text-slate-400">Max Volume Cap (%)</span>
+              <input type="number" step="0.5" min={0} max={100} value={maxVolumeParticipationPct} onChange={(e) => setMaxVolumeParticipationPct(Number(e.target.value))} className="h-9 w-full rounded-md border border-slate-700 bg-[#0b1120] px-2.5 font-mono text-xs text-slate-100 tabular-nums" />
             </label>
           </div>
 
@@ -604,17 +647,23 @@ export function StrategyBacktestStudio({ meta, initialPreset, onRefreshMeta, onD
             <div className="rounded-xl border border-slate-800 bg-[#111827] p-4">
               <p className="text-[11px] uppercase tracking-wider text-slate-500">Gross P&amp;L</p>
               <p className="mt-1 font-mono text-lg font-semibold text-slate-100 tabular-nums">{fmtInr(result.gross_pnl)}</p>
-              <p className="font-mono text-[11px] text-slate-500">Before charges</p>
+              <p className="font-mono text-[11px] text-slate-500">
+                Before slip: {fmtInr(result.net_pnl_before_slippage ?? (result.gross_pnl - (result.total_charges - (result.charges_breakdown?.slippage_cost ?? 0))))}
+              </p>
             </div>
             <div className="rounded-xl border border-slate-800 bg-[#111827] p-4">
-              <p className="text-[11px] uppercase tracking-wider text-slate-500">Real Charges</p>
+              <p className="text-[11px] uppercase tracking-wider text-slate-500">Charges + Slip</p>
               <p className="mt-1 font-mono text-lg font-semibold text-amber-300 tabular-nums">{fmtInr(result.total_charges)}</p>
-              <p className="font-mono text-[11px] text-slate-500">{result.charges_profile.toUpperCase()} · {result.segment.replace('equity_', '')}</p>
+              <p className="font-mono text-[11px] text-slate-500">
+                Slip {fmtInr(result.slippage_cost ?? result.charges_breakdown?.slippage_cost ?? 0)} · {(result.execution_profile || 'realistic_nse').replace('_', ' ')}
+              </p>
             </div>
             <div className="rounded-xl border border-slate-800 bg-[#111827] p-4">
               <p className="text-[11px] uppercase tracking-wider text-slate-500">Max Drawdown</p>
               <p className="mt-1 font-mono text-lg font-semibold text-red-400 tabular-nums">-{result.max_drawdown_pct}%</p>
-              <p className="font-mono text-[11px] text-slate-500">Sharpe {result.sharpe_ratio}</p>
+              <p className="font-mono text-[11px] text-slate-500">
+                Sharpe {result.sharpe_ratio !== null && result.sharpe_ratio !== undefined ? result.sharpe_ratio : 'N/A (<30d)'}
+              </p>
             </div>
             <div className="rounded-xl border border-slate-800 bg-[#111827] p-4">
               <p className="text-[11px] uppercase tracking-wider text-slate-500">Win Rate</p>

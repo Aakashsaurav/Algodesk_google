@@ -692,6 +692,26 @@ class AppConfig:
         return float(os.getenv("PER_TRADE_RISK_PERCENT", "1.5"))
 
     @property
+    def RISK_FREE_RATE_PCT(self) -> float:
+        """Canonical Indian 91-day T-bill / MIBOR risk-free rate (%) shared across backtest, portfolio, and options."""
+        return float(os.getenv("RISK_FREE_RATE_PCT", "6.5"))
+
+    @property
+    def RISK_FREE_RATE(self) -> float:
+        """Canonical risk-free rate expressed as a decimal (e.g. 0.065 for 6.5%)."""
+        return self.RISK_FREE_RATE_PCT / 100.0
+
+    @property
+    def DEFAULT_TICK_SIZE(self) -> float:
+        """Canonical NSE/BSE cash-equity tick size in INR (₹0.05)."""
+        return float(os.getenv("DEFAULT_TICK_SIZE", "0.05"))
+
+    @property
+    def BACKTEST_CODE_VERSION(self) -> str:
+        """Semantic engine version included in backtest reproducibility manifests."""
+        return "2026.04.1"
+
+    @property
     def PAPER_TRADE(self) -> bool:
         return os.getenv("PAPER_TRADE", "True").lower() == "true"
 

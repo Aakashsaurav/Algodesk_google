@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useState } from 'react';
 import { ArrowDown, ArrowUp, ArrowUpDown, BarChart2, Download, Filter, Radio, Search } from 'lucide-react';
 import type { QuickOrderTarget } from './QuickOrderModal';
-import type { ScannerColumnSpec, ScannerResultRow } from './types';
+import type { DataAdjustmentSummary, ScannerColumnSpec, ScannerResultRow } from './types';
 
 interface ScannerResultsTableProps {
   rows: ScannerResultRow[];
@@ -13,6 +13,7 @@ interface ScannerResultsTableProps {
   timeframeLabel?: string;
   asOfDate?: string;
   asOfTime?: string;
+  dataAdjustment?: DataAdjustmentSummary | null;
   isLive?: boolean;
   liveTickCount?: number;
   liveStatusText?: string;
@@ -144,6 +145,7 @@ export function ScannerResultsTable({
   timeframeLabel,
   asOfDate,
   asOfTime,
+  dataAdjustment,
   isLive = false,
   liveTickCount = 0,
   liveStatusText,
@@ -348,16 +350,34 @@ export function ScannerResultsTable({
         </div>
       </div>
 
-      {(effectiveBarTs || (liveStatusText && isLive)) && (
+      {(effectiveBarTs || (liveStatusText && isLive) || dataAdjustment) && (
         <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800/80 bg-[#0b1120]/80 px-4 py-2 font-mono text-[11px]">
-          <div className="flex flex-wrap items-center gap-2">
+          <div className="flex flex-wrap items-center gap-3">
             {effectiveBarTs ? (
               <span className="font-semibold text-sky-300">
                 Showing Completed Bar: {formatIstTimestamp(effectiveBarTs, false)}
                 {timeframeLabel ? ` (${timeframeLabel})` : ''}
               </span>
-            ) : (
+            ) : liveStatusText && isLive ? (
               <span className="text-slate-400">Waiting for completed bar warmup...</span>
+            ) : null}
+            {dataAdjustment && (
+              <span
+                className={
+                  dataAdjustment.status === 'ADJUSTED_VERIFIED' ||
+                  dataAdjustment.status === 'ADJUSTED_NO_ACTIONS_IN_RANGE'
+                    ? 'text-emerald-300'
+                    : dataAdjustment.status === 'ADJUSTED_UNVERIFIED_DISCONTINUITY'
+                      ? 'text-red-300'
+                      : 'text-amber-300'
+                }
+              >
+                Data: {dataAdjustment.status_label || dataAdjustment.mode_label || dataAdjustment.mode}
+                {dataAdjustment.as_of_date ? ` · As of ${dataAdjustment.as_of_date}` : ''}
+                {dataAdjustment.corporate_actions_as_of
+                  ? ` · CA sync ${dataAdjustment.corporate_actions_as_of}`
+                  : ''}
+              </span>
             )}
           </div>
           {liveStatusText && isLive && (
