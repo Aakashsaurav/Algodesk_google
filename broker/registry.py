@@ -19,7 +19,7 @@ import stat
 import tempfile
 import threading
 from pathlib import Path
-from typing import Dict, List, Optional, Type
+from typing import Any, Dict, List, Optional, Type
 
 from broker.base import BrokerBase
 from broker.data_sources import YFinanceDataAdapter
@@ -390,6 +390,51 @@ class BrokerRegistry:
         return cls.list_by_capability("supports_websocket")
 
     @classmethod
+    def list_master_sync_brokers(cls) -> List[Dict[str, Any]]:
+        """Return metadata for all registered brokers that support syncing an instrument master."""
+        with cls._lock:
+            out: List[Dict[str, Any]] = []
+            for key in cls._order:
+                broker_cls = cls._brokers[key]
+                caps = getattr(broker_cls, "capabilities", None)
+                if caps is None or not bool(getattr(caps, "supports_trading", False)):
+                    continue
+                display = getattr(broker_cls, "display_name", None) or key.capitalize()
+                out.append(
+                    {
+                        "id": key,
+                        "broker_id": key,
+                        "display_name": str(display),
+                        "stage": str(getattr(broker_cls, "stage", "active") or "active"),
+                        "supports_websocket": bool(getattr(caps, "supports_websocket", False)),
+                        "supports_historical": bool(getattr(caps, "supports_historical", False)),
+                    }
+                )
+            return out
+
+    @classmethod
+    def describe_all(cls) -> List[Dict[str, Any]]:
+        """Declarative metadata for every registered broker/data adapter (for UI & routing)."""
+        with cls._lock:
+            out: List[Dict[str, Any]] = []
+            for key in cls._order:
+                broker_cls = cls._brokers[key]
+                caps = getattr(broker_cls, "capabilities", None)
+                display = getattr(broker_cls, "display_name", None) or key.capitalize()
+                out.append(
+                    {
+                        "id": key,
+                        "display_name": str(display),
+                        "supports_trading": bool(getattr(caps, "supports_trading", False)) if caps else False,
+                        "supports_market_data": bool(getattr(caps, "supports_market_data", False)) if caps else False,
+                        "supports_historical": bool(getattr(caps, "supports_historical", False)) if caps else False,
+                        "supports_websocket": bool(getattr(caps, "supports_websocket", False)) if caps else False,
+                        "supports_instrument_master": bool(getattr(caps, "supports_trading", False)) if caps else False,
+                    }
+                )
+            return out
+
+    @classmethod
     def get_active_trading_broker(cls, store: Optional[SelectionStore] = None) -> BrokerBase:
         sel = (store or SelectionStore()).load()
         return cls.get(sel["trading_broker"])
@@ -405,6 +450,47 @@ class BrokerRegistry:
         return cls.get_active_trading_broker()
 
 
+def resolve_default_data_provider(
+    requested: Optional[str] = None,
+    *,
+    selection_store: Optional[SelectionStore] = None,
+) -> str:
+    """
+    Canonical broker-neutral data-provider resolution:
+      1. Explicit caller request (if non-empty and not 'auto')
+      2. Active tenant container default_data_provider (if configured)
+      3. Persisted user selection (`SelectionStore.load()['data_connection']`)
+      4. `config.ACTIVE_DATA_CONNECTION`
+      5. First registered historical data provider in `BrokerRegistry`
+    """
+    req = (requested or "").strip().lower()
+    if req and req != "auto":
+        return req
+    try:
+        from core.container import get_current_container
+
+        tenant_prov = str(get_current_container().tenant_config.default_data_provider or "").strip().lower()
+        if tenant_prov and tenant_prov != "auto":
+            return tenant_prov
+    except Exception:
+        pass
+    try:
+        sel = (selection_store or SelectionStore()).load()
+        sel_prov = str(sel.get("data_connection") or "").strip().lower()
+        if sel_prov and sel_prov != "auto" and BrokerRegistry.has(sel_prov):
+            return sel_prov
+    except Exception:
+        pass
+    cfg_prov = str(getattr(config, "ACTIVE_DATA_CONNECTION", "") or "").strip().lower()
+    if cfg_prov and cfg_prov != "auto" and BrokerRegistry.has(cfg_prov):
+        return cfg_prov
+    hist_provs = BrokerRegistry.list_historical_providers()
+    if hist_provs:
+        return hist_provs[0]
+    avail = BrokerRegistry.list_available()
+    return avail[0] if avail else "upstox"
+
+
 # Register built-in broker & market-data adapters
 BrokerRegistry.register("upstox", UpstoxBroker)
 BrokerRegistry.register("zerodha", ZerodhaBroker)
@@ -412,4 +498,9 @@ BrokerRegistry.register("yfinance", YFinanceDataAdapter)
 BrokerRegistry.discover_entry_points()
 BrokerRegistry.discover_entry_points("algodesk.data_providers")
 
-__all__ = ["BrokerRegistry", "IsolatedBrokerRegistry", "SelectionStore"]
+__all__ = [
+    "BrokerRegistry",
+    "IsolatedBrokerRegistry",
+    "SelectionStore",
+    "resolve_default_data_provider",
+]

@@ -1,0 +1,592 @@
+"""
+core/historical/quality/checks.py
+=================================
+Timeframe parsing & resampling, missing-date gap planning, OHLCV data-quality
+scoring, and HistoricalQualityMixin for HistoricalDataManager.
+"""
+
+from __future__ import annotations
+
+import re
+from datetime import date, datetime, timedelta
+from typing import Any, Dict, List, Optional, Set, Tuple
+
+from config import IST_TZ
+from core.calendar import is_exchange_holiday
+
+VALID_TIMEFRAMES: Dict[str, Dict[str, Any]] = {
+    "1minute": {
+        "label": "1 Min",
+        "base": "1minute",
+        "minutes": 1,
+        "upstox": "1minute",
+        "upstox_unit": "minutes",
+        "upstox_interval": "1",
+        "zerodha": "minute",
+        "yahoo": "1m",
+        "max_chunk_days": 7,
+    },
+    "3minute": {"label": "3 Min", "base": "1minute", "minutes": 3},
+    "5minute": {"label": "5 Min", "base": "1minute", "minutes": 5},
+    "10minute": {"label": "10 Min", "base": "1minute", "minutes": 10},
+    "15minute": {"label": "15 Min", "base": "1minute", "minutes": 15},
+    "30minute": {"label": "30 Min", "base": "1minute", "minutes": 30},
+    "60minute": {"label": "60 Min (1H)", "base": "1minute", "minutes": 60},
+    "75minute": {"label": "75 Min", "base": "1minute", "minutes": 75},
+    "120minute": {"label": "2 Hour", "base": "1minute", "minutes": 120},
+    "1day": {
+        "label": "1 Day",
+        "base": "1day",
+        "minutes": None,
+        "upstox": "day",
+        "upstox_unit": "days",
+        "upstox_interval": "1",
+        "zerodha": "day",
+        "yahoo": "1d",
+        "max_chunk_days": 365,
+    },
+    "1week": {"label": "1 Week", "base": "1day", "minutes": None},
+    "1month": {"label": "1 Month", "base": "1day", "minutes": None},
+}
+
+_TIMEFRAME_ALIASES: Dict[str, str] = {
+    "1m": "1minute",
+    "1min": "1minute",
+    "minute": "1minute",
+    "3m": "3minute",
+    "3min": "3minute",
+    "5m": "5minute",
+    "5min": "5minute",
+    "10m": "10minute",
+    "10min": "10minute",
+    "15m": "15minute",
+    "15min": "15minute",
+    "30m": "30minute",
+    "30min": "30minute",
+    "60m": "60minute",
+    "60min": "60minute",
+    "1h": "60minute",
+    "1hr": "60minute",
+    "1hour": "60minute",
+    "75m": "75minute",
+    "75min": "75minute",
+    "120m": "120minute",
+    "2h": "120minute",
+    "2hour": "120minute",
+    "1d": "1day",
+    "d": "1day",
+    "day": "1day",
+    "daily": "1day",
+    "1w": "1week",
+    "w": "1week",
+    "week": "1week",
+    "weekly": "1week",
+    "1mo": "1month",
+    "mo": "1month",
+    "month": "1month",
+    "monthly": "1month",
+}
+
+_TIMEFRAME_PATTERN = re.compile(
+    r"^\s*(\d+)\s*(m|min|mins|minute|minutes|h|hr|hrs|hour|hours|d|day|days|w|wk|week|weeks|mo|mon|month|months)\s*$"
+)
+
+_YAHOO_SYMBOL_OVERRIDES = {
+    "NIFTY": "^NSEI",
+    "NIFTY 50": "^NSEI",
+    "BANKNIFTY": "^NSEBANK",
+    "NIFTY BANK": "^NSEBANK",
+    "SENSEX": "^BSESN",
+    "INDIAVIX": "^INDIAVIX",
+}
+
+
+def parse_timeframe(raw_timeframe: Optional[str]) -> Tuple[int, str]:
+    """
+    Parse any user timeframe into `(count, canonical_unit)` where `canonical_unit`
+    is one of `'minute'`, `'day'`, `'week'`, `'month'`.
+    Supports arbitrary positive integers like `1minute`, `2minute`, `7minute`,
+    `75minute`, `1day`, `2day`, `5day`, `30day`, as well as shorthand (`5m`, `2d`, `1h`).
+    """
+    raw = (raw_timeframe or "1day").strip().lower()
+    raw = _TIMEFRAME_ALIASES.get(raw, raw)
+    m = _TIMEFRAME_PATTERN.match(raw)
+    if not m:
+        raise ValueError(
+            f"Invalid timeframe '{raw_timeframe}'. Use a positive integer with 'minute' or 'day' (e.g. 1minute, 5minute, 1day, 3day)."
+        )
+    count = int(m.group(1))
+    unit_tok = m.group(2)
+    if count < 1:
+        raise ValueError(f"Timeframe interval must be >= 1, got '{raw_timeframe}'.")
+
+    if unit_tok in {"m", "min", "mins", "minute", "minutes"}:
+        if count > 1440:
+            raise ValueError(f"Minute timeframe cannot exceed 1440 minutes (got {count}).")
+        return count, "minute"
+    if unit_tok in {"h", "hr", "hrs", "hour", "hours"}:
+        mins = count * 60
+        if mins > 1440:
+            raise ValueError(f"Hour timeframe cannot exceed 24 hours (got {count}h).")
+        return mins, "minute"
+    if unit_tok in {"d", "day", "days"}:
+        if count > 365:
+            raise ValueError(f"Day timeframe cannot exceed 365 days (got {count}).")
+        return count, "day"
+    if unit_tok in {"w", "wk", "week", "weeks"}:
+        if count == 1:
+            return 1, "week"
+        return count * 7, "day"
+    if unit_tok in {"mo", "mon", "month", "months"}:
+        if count == 1:
+            return 1, "month"
+        return count * 30, "day"
+    raise ValueError(f"Unsupported timeframe unit in '{raw_timeframe}'.")
+
+
+def normalize_timeframe(raw_timeframe: Optional[str]) -> str:
+    count, unit = parse_timeframe(raw_timeframe)
+    return f"{count}{unit}"
+
+
+def resolve_base_timeframe(raw_timeframe: Optional[str]) -> str:
+    """
+    Canonical download/storage policy:
+    - Any sub-day timeframe (unit == 'minute') maps to '1minute'
+    - '1day' and any multi-day timeframe (unit in {'day', 'week', 'month'}) maps to '1day'
+    External broker/Yahoo APIs are ONLY ever called for '1minute' or '1day'.
+    """
+    _count, unit = parse_timeframe(raw_timeframe)
+    return "1minute" if unit == "minute" else "1day"
+
+
+def resample_ohlcv_rows(
+    rows: List[Dict[str, Any]],
+    timeframe: str,
+    *,
+    exchange: str = "NSE",
+) -> List[Dict[str, Any]]:
+    """
+    Resample canonical '1minute' or '1day' OHLCV+OI rows into any derived timeframe.
+
+    Rules:
+    - Intraday (`<N>minute` for any N >= 2): Anchored to Indian market open
+      (09:15 IST for NSE/BSE/NFO/BFO; 09:00 IST for MCX).
+    - Multi-day (`<N>day` for any N >= 2): Grouped into consecutive N-trading-day candles.
+    - Calendar (`1week`, `1month`): Grouped by ISO week (Mon-Fri) or calendar month.
+    - Aggregation: open=first, high=max, low=min, close=last, volume=sum, oi=last.
+    """
+    count, unit = parse_timeframe(timeframe)
+    tf = f"{count}{unit}"
+    base_tf = "1minute" if unit == "minute" else "1day"
+    if tf == base_tf or not rows:
+        return list(rows)
+
+    clean_exch = (exchange or "NSE").strip().upper()
+    anchor_minute_of_day = 9 * 60 if clean_exch in {"MCX", "MCX_FO"} else (9 * 60 + 15)
+
+    ordered = sorted(rows, key=lambda r: str(r.get("ts_ist") or ""))
+    buckets: Dict[Any, Dict[str, Any]] = {}
+    bucket_order: List[Any] = []
+
+    for row_idx, row in enumerate(ordered):
+        ts_raw = str(row.get("ts_ist") or "")
+        if not ts_raw:
+            continue
+        dt = datetime.fromisoformat(ts_raw.replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=IST_TZ)
+        else:
+            dt = dt.astimezone(IST_TZ)
+
+        if unit == "minute":
+            step = count
+            mod = dt.hour * 60 + dt.minute
+            if mod >= anchor_minute_of_day:
+                offset = ((mod - anchor_minute_of_day) // step) * step
+                bucket_mod = anchor_minute_of_day + offset
+            else:
+                bucket_mod = (mod // step) * step
+            b_hr, b_min = divmod(min(bucket_mod, 23 * 60 + 59), 60)
+            b_dt = datetime(dt.year, dt.month, dt.day, b_hr, b_min, 0, tzinfo=IST_TZ)
+            b_key: Any = b_dt.isoformat(timespec="seconds")
+            b_ts_ist = str(b_key)
+            b_trade_date = dt.date().isoformat()
+        elif unit == "day":
+            b_key = row_idx // count
+            b_ts_ist = ts_raw
+            b_trade_date = dt.date().isoformat()
+        elif tf == "1week":
+            iso_yr, iso_wk, _ = dt.isocalendar()
+            b_key = (iso_yr, iso_wk)
+            b_ts_ist = ts_raw
+            b_trade_date = dt.date().isoformat()
+        elif tf == "1month":
+            b_key = (dt.year, dt.month)
+            b_ts_ist = ts_raw
+            b_trade_date = dt.date().isoformat()
+        else:
+            b_key = ts_raw
+            b_ts_ist = ts_raw
+            b_trade_date = dt.date().isoformat()
+
+        o_v = float(row["open"])
+        h_v = float(row["high"])
+        l_v = float(row["low"])
+        c_v = float(row["close"])
+        vol_v = int(row.get("volume", 0) or 0)
+        oi_v = int(row.get("oi", 0) or 0)
+        src_v = str(row.get("source") or "")
+
+        existing = buckets.get(b_key)
+        if existing is None:
+            buckets[b_key] = {
+                "ts_ist": b_ts_ist,
+                "trade_date": b_trade_date,
+                "open": o_v,
+                "high": h_v,
+                "low": l_v,
+                "close": c_v,
+                "volume": vol_v,
+                "oi": oi_v,
+                "source": src_v,
+            }
+            bucket_order.append(b_key)
+        else:
+            if h_v > existing["high"]:
+                existing["high"] = h_v
+            if l_v < existing["low"]:
+                existing["low"] = l_v
+            existing["close"] = c_v
+            existing["volume"] += vol_v
+            existing["oi"] = oi_v
+            if unit in {"day", "week", "month"}:
+                existing["trade_date"] = b_trade_date
+                existing["ts_ist"] = b_ts_ist
+            if src_v:
+                existing["source"] = src_v
+
+    return [buckets[k] for k in bucket_order]
+
+
+def _parse_iso_date(raw: Optional[str], default: Optional[date] = None) -> date:
+    if not raw or not str(raw).strip():
+        if default is not None:
+            return default
+        raise ValueError("Date is required in YYYY-MM-DD format.")
+    return datetime.strptime(str(raw).strip()[:10], "%Y-%m-%d").date()
+
+
+def _normalize_symbol(raw_symbol: str) -> str:
+    sym = (raw_symbol or "").strip().upper()
+    for prefix in (
+        "NSE:",
+        "BSE:",
+        "NFO:",
+        "BFO:",
+        "MCX:",
+        "NSE_EQ|",
+        "BSE_EQ|",
+        "NSE_FO|",
+        "BSE_FO|",
+        "MCX_FO|",
+        "NSE_INDEX|",
+        "BSE_INDEX|",
+    ):
+        if sym.startswith(prefix):
+            sym = sym[len(prefix):].strip()
+    if sym.endswith(".NS") or sym.endswith(".BO"):
+        sym = sym[:-3].strip()
+    return sym
+
+
+def _is_fno_contract(symbol: str, exchange: str, instrument_type: Optional[str] = None) -> bool:
+    ex = (exchange or "").strip().upper()
+    if ex in {"NFO", "BFO", "MCX", "NSE_FO", "BSE_FO", "MCX_FO", "NCD", "BCD"}:
+        return True
+    it = (instrument_type or "").strip().upper()
+    if it and (it.startswith("FUT") or it.startswith("OPT") or it in {"CE", "PE", "FO", "FNO", "F&O"}):
+        return True
+    sym = (symbol or "").strip().upper()
+    if len(sym) > 5 and any(ch.isdigit() for ch in sym) and (sym.endswith("FUT") or sym.endswith("CE") or sym.endswith("PE")):
+        return True
+    return False
+
+
+def compute_missing_date_ranges(
+    start_date: date,
+    end_date: date,
+    covered_dates: Set[date],
+    *,
+    exchange: Optional[str] = None,
+) -> List[Tuple[date, date]]:
+    """
+    Compute minimal contiguous [gap_start, gap_end] date intervals covering ONLY
+    absent trading weekdays (Mon–Fri, excluding verified exchange holidays when
+    `exchange` is supplied) not yet in `covered_dates`.
+    """
+    if start_date > end_date:
+        return []
+
+    gaps: List[Tuple[date, date]] = []
+    gap_start: Optional[date] = None
+    last_missing_weekday: Optional[date] = None
+
+    cursor = start_date
+    while cursor <= end_date:
+        is_weekday = cursor.weekday() < 5
+        is_holiday = bool(exchange and is_exchange_holiday(cursor, exchange))
+        if is_weekday and not is_holiday:
+            if cursor not in covered_dates:
+                if gap_start is None:
+                    gap_start = cursor
+                last_missing_weekday = cursor
+            else:
+                if gap_start is not None and last_missing_weekday is not None:
+                    gaps.append((gap_start, last_missing_weekday))
+                    gap_start = None
+                    last_missing_weekday = None
+        cursor += timedelta(days=1)
+
+    if gap_start is not None and last_missing_weekday is not None:
+        gaps.append((gap_start, last_missing_weekday))
+
+    return gaps
+
+
+def _split_chunk(start_d: date, end_d: date, max_days: int) -> List[Tuple[date, date]]:
+    chunks: List[Tuple[date, date]] = []
+    cur = start_d
+    step = max(1, max_days - 1)
+    while cur <= end_d:
+        nxt = min(end_d, cur + timedelta(days=step))
+        chunks.append((cur, nxt))
+        cur = nxt + timedelta(days=1)
+    return chunks
+
+
+def compute_data_quality_score(
+    rows: List[Dict[str, Any]],
+    timeframe: str = "1day",
+    *,
+    exchange: str = "NSE",
+    missing_dates: Optional[List[str]] = None,
+) -> Dict[str, Any]:
+    """Compute deterministic OHLCV dataset quality diagnostics and a 0-100 score."""
+    from core.historical.adjustments.corporate_actions import UNADJUSTED_ACTION_RETURN_THRESHOLD
+
+    total = len(rows)
+    if total == 0:
+        return {
+            "total_bars": 0,
+            "duplicate_timestamps": 0,
+            "non_positive_prices": 0,
+            "invalid_ohlc_bars": 0,
+            "zero_volume_bars": 0,
+            "extreme_jump_bars": 0,
+            "missing_trading_days": len(missing_dates or []),
+            "quality_score": 0.0,
+            "warnings": ["Dataset contains zero bars."],
+        }
+
+    seen_ts: Set[str] = set()
+    dup_ts = 0
+    non_pos = 0
+    invalid_ohlc = 0
+    zero_vol = 0
+    extreme_jumps = 0
+    prev_close: Optional[float] = None
+
+    for r in rows:
+        ts = str(r.get("ts_ist") or r.get("trade_date") or "")
+        if ts in seen_ts:
+            dup_ts += 1
+        else:
+            seen_ts.add(ts)
+
+        o = float(r.get("open", 0.0) or 0.0)
+        h = float(r.get("high", 0.0) or 0.0)
+        l = float(r.get("low", 0.0) or 0.0)
+        c = float(r.get("close", 0.0) or 0.0)
+        v = int(float(r.get("volume", 0) or 0))
+
+        if o <= 0 or h <= 0 or l <= 0 or c <= 0:
+            non_pos += 1
+        if h < l or h < max(o, c) - 1e-6 or l > min(o, c) + 1e-6:
+            invalid_ohlc += 1
+        if v <= 0:
+            zero_vol += 1
+        if prev_close is not None and prev_close > 0 and c > 0:
+            pct_chg = abs(c - prev_close) / prev_close
+            if pct_chg > UNADJUSTED_ACTION_RETURN_THRESHOLD:
+                extreme_jumps += 1
+        if c > 0:
+            prev_close = c
+
+    miss_cnt = len(missing_dates or [])
+    penalties = (
+        min(35.0, (non_pos / total) * 200.0)
+        + min(25.0, (invalid_ohlc / total) * 150.0)
+        + min(15.0, (dup_ts / total) * 150.0)
+        + min(15.0, extreme_jumps * 5.0)
+        + min(10.0, (miss_cnt / max(1, total)) * 60.0)
+    )
+    score = round(max(0.0, 100.0 - penalties), 2)
+    warnings: List[str] = []
+    if non_pos > 0:
+        warnings.append(f"{non_pos} bar(s) contain non-positive OHLC prices.")
+    if invalid_ohlc > 0:
+        warnings.append(f"{invalid_ohlc} bar(s) violate High >= max(O,C) >= min(O,C) >= Low.")
+    if dup_ts > 0:
+        warnings.append(f"{dup_ts} duplicate timestamp(s) detected.")
+    if extreme_jumps > 0:
+        warnings.append(
+            f"{extreme_jumps} bar(s) have >20% single-bar moves (verify stock split / bonus / demerger adjustment)."
+        )
+    if miss_cnt > 0:
+        warnings.append(f"{miss_cnt} missing trading weekday(s) inside dataset span.")
+
+    return {
+        "total_bars": total,
+        "timeframe": timeframe,
+        "exchange": exchange,
+        "duplicate_timestamps": dup_ts,
+        "non_positive_prices": non_pos,
+        "invalid_ohlc_bars": invalid_ohlc,
+        "zero_volume_bars": zero_vol,
+        "extreme_jump_bars": extreme_jumps,
+        "missing_trading_days": miss_cnt,
+        "quality_score": score,
+        "warnings": warnings,
+    }
+
+
+
+class HistoricalQualityMixin:
+    """Data-quality diagnostics and corporate-action adjustment consistency checks."""
+
+    def get_data_quality(
+        self,
+        *,
+        symbol: str,
+        exchange: str = "NSE",
+        timeframe: str = "1day",
+        from_date: Optional[str] = None,
+        to_date: Optional[str] = None,
+        provider: Optional[str] = None,
+        adjustment_mode: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Inspect local OHLCV data quality, provenance, and corporate action lineage."""
+        from core.historical.adjustments.corporate_actions import (
+            _normalize_adjustment_mode,
+            build_data_adjustment_summary,
+            default_adjustment_mode,
+            detect_unadjusted_corporate_actions,
+        )
+
+        clean_sym = _normalize_symbol(symbol)
+        clean_exch = (exchange or "NSE").strip().upper()
+        tf = normalize_timeframe(timeframe)
+        base_tf = resolve_base_timeframe(tf)
+        eff_mode = _normalize_adjustment_mode(
+            adjustment_mode or default_adjustment_mode(clean_sym, clean_exch, timeframe=tf)
+        )
+        recs = self.get_records(
+            symbol=clean_sym,
+            exchange=clean_exch,
+            timeframe=tf,
+            from_date=from_date,
+            to_date=to_date,
+            view="full",
+            provider=provider,
+            adjustment_mode=eff_mode,
+        )
+        hist = self.get_asset_history(
+            clean_sym,
+            clean_exch,
+            base_tf,
+            provider=provider,
+            adjustment_mode=eff_mode,
+        )
+        rows = recs.get("rows") or []
+        missing_dates = list(hist.get("missing_dates") or []) if hist else []
+        quality = compute_data_quality_score(
+            rows,
+            timeframe=tf,
+            exchange=clean_exch,
+            missing_dates=missing_dates,
+        )
+        actions = self.list_corporate_actions(clean_sym, clean_exch)
+        sync_status = self.get_corporate_action_sync_status(clean_sym, clean_exch)
+        eff_prov = (hist or {}).get("provider") or provider or "unknown"
+        disc_report = detect_unadjusted_corporate_actions(
+            rows,
+            actions,
+            adjustment_mode=eff_mode,
+            symbol=clean_sym,
+            exchange=clean_exch,
+            timeframe=tf,
+        )
+        data_adj = build_data_adjustment_summary(
+            rows,
+            actions,
+            symbol=clean_sym,
+            exchange=clean_exch,
+            timeframe=tf,
+            provider=eff_prov,
+            adjustment_mode=eff_mode,
+            sync_meta=sync_status,
+            discontinuity_report=disc_report,
+        )
+        return {
+            "ok": True,
+            "symbol": clean_sym,
+            "exchange": clean_exch,
+            "timeframe": tf,
+            "provider": eff_prov,
+            "adjustment_mode": eff_mode,
+            "storage_backend": recs.get("storage_backend", "sqlite"),
+            "corporate_actions_count": len(actions),
+            "corporate_actions": actions,
+            "corporate_actions_sync": sync_status,
+            "data_adjustment": data_adj,
+            **quality,
+        }
+
+    def check_adjustment_consistency(
+        self,
+        symbols: List[str],
+        exchange: str = "NSE",
+        timeframe: str = "1day",
+    ) -> Dict[str, Any]:
+        """
+        Verify whether a set of symbols share a consistent adjustment_mode and provider
+        in local history so portfolio backtests never silently mix raw and adjusted series.
+        """
+        clean_exch = (exchange or "NSE").strip().upper()
+        base_tf = resolve_base_timeframe(timeframe)
+        modes_by_symbol: Dict[str, str] = {}
+        providers_by_symbol: Dict[str, str] = {}
+        for sym in symbols:
+            clean_sym = _normalize_symbol(sym)
+            hist = self.get_asset_history(clean_sym, clean_exch, base_tf)
+            if hist:
+                modes_by_symbol[clean_sym] = str(hist.get("adjustment_mode") or "raw")
+                providers_by_symbol[clean_sym] = str(hist.get("provider") or "unknown")
+        distinct_modes = sorted(set(modes_by_symbol.values()))
+        distinct_providers = sorted(set(providers_by_symbol.values()))
+        mixed_modes = len(distinct_modes) > 1
+        warning = (
+            f"Mixed adjustment modes detected across symbols ({', '.join(distinct_modes)}). "
+            "Re-download symbols under a single consistent adjustment_mode for apples-to-apples backtesting."
+            if mixed_modes
+            else None
+        )
+        return {
+            "consistent": not mixed_modes,
+            "distinct_adjustment_modes": distinct_modes,
+            "distinct_providers": distinct_providers,
+            "modes_by_symbol": modes_by_symbol,
+            "providers_by_symbol": providers_by_symbol,
+            "warning": warning,
+        }

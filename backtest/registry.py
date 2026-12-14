@@ -237,6 +237,8 @@ class StrategyRegistry:
             return dict(self._errors)
 
 
-strategy_registry = StrategyRegistry()
+from core.container import lazy_singleton as _lazy_singleton
+
+strategy_registry = _lazy_singleton("strategy_registry", StrategyRegistry)
 
 __all__ = ["StrategyRegistry", "strategy_registry"]

@@ -742,6 +742,8 @@ class UniverseResolver:
         return items
 
 
-universe_resolver = UniverseResolver()
+from core.container import lazy_singleton as _lazy_singleton
+
+universe_resolver = _lazy_singleton("universe_resolver", UniverseResolver)
 
 __all__ = ["DEFAULT_WATCHLIST", "UniverseResolver", "universe_resolver"]

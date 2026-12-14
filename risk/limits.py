@@ -876,8 +876,10 @@ class RiskWatchdog:
             }
 
 
-risk_limit_manager = RiskLimitManager()
-risk_watchdog = RiskWatchdog(risk_limit_manager, interval_sec=15.0)
+from core.container import lazy_singleton as _lazy_singleton
+
+risk_limit_manager = _lazy_singleton("risk_limit_manager", RiskLimitManager)
+risk_watchdog = _lazy_singleton("risk_watchdog", lambda: RiskWatchdog(risk_limit_manager, interval_sec=15.0))
 
 __all__ = ["RiskLimitManager", "RiskWatchdog", "risk_limit_manager", "risk_watchdog"]
 

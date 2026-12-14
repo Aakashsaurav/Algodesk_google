@@ -1428,7 +1428,9 @@ class VisualRuleStore:
         return {"ok": True, "removed": removed, "id": clean}
 
 
-visual_rule_store = VisualRuleStore()
+from core.container import lazy_singleton as _lazy_singleton
+
+visual_rule_store = _lazy_singleton("visual_rule_store", VisualRuleStore)
 
 __all__ = [
     "CompiledVisualScreen",

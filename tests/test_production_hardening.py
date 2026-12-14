@@ -1751,14 +1751,12 @@ class SafeStrat(BacktestStrategy):
                 self.assertEqual(resolved2, dist_dir)
                 self.assertEqual(len(build_calls), 1)
 
-        # Verify fallback template has inline operator auth modal & login endpoints
-        fallback_html = (Path(__file__).resolve().parent.parent / "web" / "templates" / "index.html").read_text(
-            encoding="utf-8"
-        )
-        self.assertIn("operatorAuthBackdrop", fallback_html)
-        self.assertIn("/api/security/login", fallback_html)
-        self.assertIn("/api/security/claim", fallback_html)
-        self.assertNotIn("localStorage", fallback_html.split("installFallbackAuth")[1].split("const state =")[0])
+        # Verify legacy duplicate HTML templates were deleted (React SPA is the sole frontend)
+        templates_dir = Path(__file__).resolve().parent.parent / "web" / "templates"
+        self.assertFalse((templates_dir / "index.html").exists())
+        self.assertFalse((templates_dir / "terminal.html").exists())
+        with patch.object(spa_mod, "resolve_spa_dir", return_value=None):
+            self.assertIsNone(spa_mod.render_spa_html("/"))
 
     # ── Test 25: Backtest Chart Endpoint Returns Strategy Indicators ──────
     def test_25_backtest_chart_series_returns_strategy_indicators(self) -> None:

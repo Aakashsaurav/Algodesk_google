@@ -399,7 +399,9 @@ class BacktestEngine:
         today_ist = datetime.now(tz=IST_TZ).date()
         end_str = (to_date or "").strip() or today_ist.isoformat()
         start_str = (from_date or "").strip() or (today_ist - timedelta(days=365)).isoformat()
-        eff_provider = (provider or config.ACTIVE_DATA_CONNECTION or "yfinance").strip().lower()
+        from broker.registry import resolve_default_data_provider
+
+        eff_provider = resolve_default_data_provider(provider)
 
         if progress_cb:
             progress_cb(10, 100, f"Loading OHLCV for {clean_sym} via {eff_provider.upper()}...")
@@ -1378,7 +1380,9 @@ class BacktestEngine:
         return out
 
 
-backtest_engine = BacktestEngine()
+from core.container import lazy_singleton as _lazy_singleton
+
+backtest_engine = _lazy_singleton("backtest_engine", BacktestEngine)
 
 __all__ = [
     "BacktestEngine",

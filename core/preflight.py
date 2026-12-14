@@ -626,10 +626,11 @@ class PreflightChecker:
                 )
             )
 
-        # 5. SQLite Instrument Key Mapping Check (Exchange-aware)
+        # 5. SQLite Instrument Key Mapping Check (Exchange-aware & broker-neutral)
         mapped: Dict[str, Optional[str]] = {}
         missing: List[str] = []
-        lookup_broker = trading_broker if trading_broker in {"upstox", "zerodha"} else "upstox"
+        trading_brokers = BrokerRegistry.list_trading_brokers()
+        lookup_broker = trading_broker if trading_broker in trading_brokers else (trading_brokers[0] if trading_brokers else trading_broker)
         for sym in target_symbols:
             resolved = instrument_index.resolve_key(sym, broker_id=lookup_broker, exchange=clean_exch)
             mapped[sym] = resolved
@@ -674,6 +675,20 @@ class PreflightChecker:
             )
         )
 
+        # 7. Host Environment & Always-On Server Advisory
+        host_env = get_host_environment_status()
+        checks.append(
+            PreflightCheckItem(
+                id="host_environment",
+                name="Host Environment & Process Supervision",
+                passed=bool(host_env["is_supervised_server"]),
+                status="PASS" if host_env["is_supervised_server"] else "WARN",
+                severity="WARNING",
+                message=host_env["advisory"],
+                detail=host_env,
+            )
+        )
+
         blocking_failures = [c for c in checks if c.severity == "ERROR" and not c.passed]
         passed_count = sum(1 for c in checks if c.passed)
         overall_ready = len(blocking_failures) == 0
@@ -695,17 +710,88 @@ class PreflightChecker:
             "total_count": len(checks),
             "blocking_failures": len(blocking_failures),
             "checked_at_ist": ref_dt.isoformat(timespec="seconds"),
+            "host_environment": host_env,
             "checks": [c.to_dict() for c in checks],
         }
 
 
-kill_switch_controller = KillSwitchController()
+def get_host_environment_status() -> Dict[str, Any]:
+    """
+    Evaluate whether AlgoDesk is running on an always-on supervised server vs a
+    desktop/laptop workstation (e.g. macOS Darwin / Windows laptop).
+    """
+    import platform
+
+    sys_name = platform.system() or "Unknown"
+    machine = platform.machine() or ""
+    py_ver = platform.python_version()
+    supervised_env = str(os.environ.get("ALGODESK_SUPERVISED_SERVER", "")).strip().lower() in {
+        "1",
+        "true",
+        "yes",
+        "on",
+    }
+    cloud_env = bool(
+        os.environ.get("K_SERVICE")
+        or os.environ.get("FLY_APP_NAME")
+        or os.environ.get("RENDER")
+        or os.environ.get("SYSTEMD_EXEC_PID")
+        or os.environ.get("SUPERVISOR_ENABLED")
+    )
+    is_workstation = sys_name in {"Darwin", "Windows"} and not supervised_env
+    is_supervised_server = (not is_workstation) and (supervised_env or cloud_env)
+
+    if is_supervised_server:
+        host_type = "supervised_server"
+        risk_level = "OK"
+        supervisor = "systemd/cloud" if cloud_env else "supervised_env"
+        advisory = (
+            f"Running on supervised server ({sys_name} {machine}, Python {py_ver}). "
+            "Broker-side protective SL/SL-M orders and startup reconciliation remain active."
+        )
+    elif is_workstation:
+        host_type = "workstation"
+        risk_level = "HIGH"
+        supervisor = "workstation"
+        advisory = (
+            f"Running on local workstation ({sys_name} {machine}, Python {py_ver}). "
+            "Laptop sleep, lid close, or network drops pause local strategy workers; "
+            "broker-side protective SL/SL-M stops guard open entries, and an always-on Linux server "
+            "with a process supervisor (systemd/Docker) is recommended for unattended live auto-trading."
+        )
+    else:
+        host_type = "unsupervised_host"
+        risk_level = "WARNING"
+        supervisor = "unsupervised"
+        advisory = (
+            f"Running on {sys_name} {machine} (Python {py_ver}) without process-supervisor confirmation "
+            "(set ALGODESK_SUPERVISED_SERVER=1 under systemd/Docker). Broker-side SL/SL-M stops remain active."
+        )
+
+    return {
+        "system": sys_name,
+        "machine": machine,
+        "python_version": py_ver,
+        "host_type": host_type,
+        "supervisor": supervisor,
+        "risk_level": risk_level,
+        "is_workstation": is_workstation,
+        "is_supervised_server": is_supervised_server,
+        "broker_side_stops_enabled": True,
+        "advisory": advisory,
+    }
+
+
+from core.container import lazy_singleton as _lazy_singleton
+
+kill_switch_controller = _lazy_singleton("kill_switch_controller", KillSwitchController)
 
 __all__ = [
     "KillSwitchController",
     "PreflightCheckItem",
     "PreflightChecker",
     "fetch_broker_margin_summary",
+    "get_host_environment_status",
     "kill_switch_controller",
 ]
 

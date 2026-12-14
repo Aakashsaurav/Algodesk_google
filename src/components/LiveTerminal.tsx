@@ -17,6 +17,7 @@ import {
   Wifi,
   WifiOff,
 } from 'lucide-react';
+import type { MasterSyncBrokerInfo } from '../types/brokerHub';
 
 export interface FeedSlotHealth {
   feed_id: string;
@@ -173,6 +174,7 @@ interface FnoContractsPayload {
 
 interface LiveTerminalProps {
   onNavigateHome: () => void;
+  masterSyncBrokers?: MasterSyncBrokerInfo[];
 }
 
 const PRESET_ASSETS: Array<{ symbol: string; exchange: string; instrument_type: string }> = [
@@ -214,11 +216,14 @@ function assetKey(symbol: string, exchange = 'NSE'): string {
   return `${(exchange || 'NSE').toUpperCase()}:${symbol.toUpperCase()}`;
 }
 
-export function LiveTerminal({ onNavigateHome }: LiveTerminalProps) {
+export function LiveTerminal({ onNavigateHome, masterSyncBrokers }: LiveTerminalProps) {
   const [feedState, setFeedState] = useState<FeedManagerPayload | null>(null);
   const [wsStatus, setWsStatus] = useState<'connecting' | 'ws_open' | 'sse_open' | 'paused' | 'reconnecting'>('connecting');
   const [paused, setPaused] = useState(false);
   const [polling, setPolling] = useState(false);
+  const [registrySyncBrokers, setRegistrySyncBrokers] = useState<MasterSyncBrokerInfo[]>(
+    masterSyncBrokers && masterSyncBrokers.length > 0 ? masterSyncBrokers : []
+  );
 
   // Subscribe form + SQLite lookup & F&O Finder state (mirrors Historical Download section)
   const [symbolInput, setSymbolInput] = useState('');
@@ -229,7 +234,7 @@ export function LiveTerminal({ onNavigateHome }: LiveTerminalProps) {
   const [instrTypeFilter, setInstrTypeFilter] = useState('ALL');
   const [instrResults, setInstrResults] = useState<LookupHit[]>([]);
   const [instrStats, setInstrStats] = useState<InstrumentStats | null>(null);
-  const [syncingMaster, setSyncingMaster] = useState<'upstox' | 'zerodha' | null>(null);
+  const [syncingMaster, setSyncingMaster] = useState<string | null>(null);
   const [instrFeedback, setInstrFeedback] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
 
   const [fnoOpen, setFnoOpen] = useState(false);
@@ -429,7 +434,7 @@ export function LiveTerminal({ onNavigateHome }: LiveTerminalProps) {
       if (q.trim() && rows.length === 0) {
         setInstrFeedback({
           type: 'err',
-          text: `No matching ${instType === 'ALL' ? '' : `${instType} `}symbol for "${q.trim().toUpperCase()}" in local SQLite yet. Click Sync Upstox Master or Sync Zerodha Master.`,
+          text: `No matching ${instType === 'ALL' ? '' : `${instType} `}symbol for "${q.trim().toUpperCase()}" in local SQLite yet. Sync a registered broker instrument master above.`,
         });
       } else {
         setInstrFeedback((prev) => (prev?.type === 'err' ? null : prev));
@@ -530,7 +535,9 @@ export function LiveTerminal({ onNavigateHome }: LiveTerminalProps) {
     }
   };
 
-  const handleSyncInstruments = async (brokerId: 'upstox' | 'zerodha') => {
+  const handleSyncInstruments = async (brokerId: string) => {
+    const label =
+      registrySyncBrokers.find((b) => b.broker_id === brokerId)?.display_name || brokerId.toUpperCase();
     setSyncingMaster(brokerId);
     setInstrFeedback(null);
     try {
@@ -540,11 +547,11 @@ export function LiveTerminal({ onNavigateHome }: LiveTerminalProps) {
         body: JSON.stringify({ broker_id: brokerId }),
       });
       const body = await res.json().catch(() => ({}));
-      if (!res.ok) throw new Error(body.detail || `Failed to sync ${brokerId} instruments.`);
+      if (!res.ok) throw new Error(body.detail || `Failed to sync ${label} instruments.`);
       if (body.stats) setInstrStats(body.stats);
       setInstrFeedback({
         type: 'ok',
-        text: `Synced ${Number(body.indexed_count || 0).toLocaleString()} ${brokerId.toUpperCase()} instruments into local SQLite.`,
+        text: `Synced ${Number(body.indexed_count || 0).toLocaleString()} ${label} instruments into local SQLite.`,
       });
       await searchInstruments(instrQuery, instrTypeFilter);
       if (fnoOpen) await fetchFnoContracts();
@@ -557,6 +564,25 @@ export function LiveTerminal({ onNavigateHome }: LiveTerminalProps) {
       setSyncingMaster(null);
     }
   };
+
+  useEffect(() => {
+    if (masterSyncBrokers && masterSyncBrokers.length > 0) {
+      setRegistrySyncBrokers(masterSyncBrokers);
+      return;
+    }
+    let cancelled = false;
+    void apiFetch('/api/overview?refresh=false')
+      .then((r) => (r.ok ? r.json() : null))
+      .then((data) => {
+        if (!cancelled && Array.isArray(data?.master_sync_brokers)) {
+          setRegistrySyncBrokers(data.master_sync_brokers);
+        }
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [masterSyncBrokers]);
 
   useEffect(() => {
     void searchInstruments('', 'ALL');
@@ -1075,25 +1101,24 @@ export function LiveTerminal({ onNavigateHome }: LiveTerminalProps) {
                 </select>
               </div>
 
-              <button
-                type="button"
-                onClick={() => void handleSyncInstruments('upstox')}
-                disabled={syncingMaster !== null}
-                className="inline-flex min-h-[42px] shrink-0 items-center gap-2 whitespace-nowrap rounded-lg border border-slate-700 bg-[#0b1120] px-4 py-2 text-[13px] font-semibold text-slate-200 transition-colors hover:border-slate-500 hover:bg-slate-800 disabled:opacity-50"
-              >
-                <Database className="h-3.5 w-3.5" />
-                <span>{syncingMaster === 'upstox' ? 'Syncing Upstox...' : 'Sync Upstox Master'}</span>
-              </button>
-
-              <button
-                type="button"
-                onClick={() => void handleSyncInstruments('zerodha')}
-                disabled={syncingMaster !== null}
-                className="inline-flex min-h-[42px] shrink-0 items-center gap-2 whitespace-nowrap rounded-lg border border-slate-700 bg-[#0b1120] px-4 py-2 text-[13px] font-semibold text-slate-200 transition-colors hover:border-slate-500 hover:bg-slate-800 disabled:opacity-50"
-              >
-                <Database className="h-3.5 w-3.5" />
-                <span>{syncingMaster === 'zerodha' ? 'Syncing Zerodha...' : 'Sync Zerodha Master'}</span>
-              </button>
+              <div className="flex flex-wrap items-center gap-2">
+                {registrySyncBrokers.map((broker) => (
+                  <button
+                    key={broker.broker_id}
+                    type="button"
+                    onClick={() => void handleSyncInstruments(broker.broker_id)}
+                    disabled={syncingMaster !== null}
+                    className="inline-flex min-h-[42px] shrink-0 items-center gap-2 whitespace-nowrap rounded-lg border border-slate-700 bg-[#0b1120] px-4 py-2 text-[13px] font-semibold text-slate-200 transition-colors hover:border-slate-500 hover:bg-slate-800 disabled:opacity-50"
+                  >
+                    <Database className="h-3.5 w-3.5" />
+                    <span>
+                      {syncingMaster === broker.broker_id
+                        ? `Syncing ${broker.display_name}...`
+                        : `Sync ${broker.display_name} Master`}
+                    </span>
+                  </button>
+                ))}
+              </div>
             </div>
 
             {instrFeedback && (
@@ -1335,25 +1360,20 @@ export function LiveTerminal({ onNavigateHome }: LiveTerminalProps) {
                 ) : (
                   <div className="flex flex-wrap items-center justify-between gap-3 border-t border-slate-800/80 pt-3 text-xs text-slate-400">
                     <span>
-                      No {fnoExchange} {fnoContractType} contracts found in SQLite for the current filter. Sync Upstox or Zerodha instrument master to load live Futures &amp; Options contracts.
+                      No {fnoExchange} {fnoContractType} contracts found in SQLite for the current filter. Sync a connected broker instrument master to load live Futures &amp; Options contracts.
                     </span>
-                    <div className="flex items-center gap-2">
-                      <button
-                        type="button"
-                        onClick={() => void handleSyncInstruments('upstox')}
-                        disabled={syncingMaster !== null}
-                        className="shrink-0 whitespace-nowrap rounded-md border border-slate-700 bg-[#0b1120] px-3 py-1.5 text-xs font-semibold text-slate-200 hover:border-sky-400 disabled:opacity-50"
-                      >
-                        Sync Upstox Master
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => void handleSyncInstruments('zerodha')}
-                        disabled={syncingMaster !== null}
-                        className="shrink-0 whitespace-nowrap rounded-md border border-slate-700 bg-[#0b1120] px-3 py-1.5 text-xs font-semibold text-slate-200 hover:border-sky-400 disabled:opacity-50"
-                      >
-                        Sync Zerodha Master
-                      </button>
+                    <div className="flex flex-wrap items-center gap-2">
+                      {registrySyncBrokers.map((broker) => (
+                        <button
+                          key={broker.broker_id}
+                          type="button"
+                          onClick={() => void handleSyncInstruments(broker.broker_id)}
+                          disabled={syncingMaster !== null}
+                          className="shrink-0 whitespace-nowrap rounded-md border border-slate-700 bg-[#0b1120] px-3 py-1.5 text-xs font-semibold text-slate-200 hover:border-sky-400 disabled:opacity-50"
+                        >
+                          Sync {broker.display_name} Master
+                        </button>
+                      ))}
                     </div>
                   </div>
                 )}

@@ -605,19 +605,23 @@ class TestBrokerWSPerformanceAndLivePush(unittest.TestCase):
             )
             dep_id = dep["deployment"]["id"]
             try:
-                # Entry BUY -> appears in Order Book + Open Positions
+                # Entry BUY -> appears in Order Book (filled entry + resting protective SL) + Open Positions
                 dm.trigger_manual_signal(dep_id, symbol="RELIANCE", side="BUY", price=2500.0, qty=10, reason="BREAKOUT_ENTRY")
                 snap1 = dm.list_deployments()
-                self.assertEqual(len(snap1["orders"]), 1)
-                self.assertEqual(snap1["orders"][0]["symbol"], "RELIANCE")
-                self.assertEqual(snap1["orders"][0]["side"], "BUY")
-                self.assertEqual(snap1["orders"][0]["deployment_name"], "Paper Breakout Test")
-                self.assertEqual(snap1["orders"][0]["exec_mode"], "paper")
+                entry_orders = [o for o in snap1["orders"] if o["side"] == "BUY"]
+                stop_orders = [o for o in snap1["orders"] if o.get("order_type") in {"SL", "SL-M"}]
+                self.assertEqual(len(entry_orders), 1)
+                self.assertEqual(len(stop_orders), 1)
+                self.assertEqual(entry_orders[0]["symbol"], "RELIANCE")
+                self.assertEqual(entry_orders[0]["deployment_name"], "Paper Breakout Test")
+                self.assertEqual(entry_orders[0]["exec_mode"], "paper")
+                self.assertEqual(stop_orders[0]["status"], "OPEN")
 
-                # Exit SELL -> appears in both Order Book (2 orders) AND Trade List (1 closed trade)
+                # Exit SELL -> cancels protective SL and appears in Order Book + Trade List (1 closed trade)
                 dm.trigger_manual_signal(dep_id, symbol="RELIANCE", side="SELL", price=2550.0, qty=10, reason="TAKE_PROFIT")
                 snap2 = dm.list_deployments()
-                self.assertEqual(len(snap2["orders"]), 2)
+                filled_orders = [o for o in snap2["orders"] if o.get("status") == "FILLED"]
+                self.assertEqual(len(filled_orders), 2)
                 self.assertEqual(len(snap2["trades"]), 1)
                 self.assertEqual(snap2["trades"][0]["symbol"], "RELIANCE")
                 self.assertEqual(snap2["trades"][0]["deployment_name"], "Paper Breakout Test")

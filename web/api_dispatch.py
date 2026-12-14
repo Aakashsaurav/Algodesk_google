@@ -10,6 +10,7 @@ from __future__ import annotations
 
 from typing import Any, Dict, List, Optional, Tuple
 
+from core.container import DEFAULT_INITIAL_CAPITAL_INR
 from core.historical import UnadjustedCorporateActionError
 from risk.schema import RiskLimitsValidationError
 from web.security import RateLimitError
@@ -596,7 +597,7 @@ def dispatch_api_post(
                     timeframe=str(body.get("timeframe", "1day")),
                     from_date=body.get("from_date"),
                     to_date=body.get("to_date"),
-                    initial_capital=float(body.get("initial_capital", 500000.0) or 500000.0),
+                    initial_capital=float(body.get("initial_capital", DEFAULT_INITIAL_CAPITAL_INR) or DEFAULT_INITIAL_CAPITAL_INR),
                     capital_per_trade=None if body.get("capital_per_trade") in (None, "") else float(body.get("capital_per_trade")),
                     max_position_pct=None if body.get("max_position_pct") in (None, "") else float(body.get("max_position_pct")),
                     slippage_bps=None if body.get("slippage_bps") in (None, "") else float(body.get("slippage_bps")),
@@ -686,7 +687,7 @@ def dispatch_api_post(
                     strategy_cycle=int(body["strategy_cycle"]) if body.get("strategy_cycle") not in (None, "", "-") else None,
                     side=body.get("side"),
                     short_intraday_only=True if body.get("short_intraday_only") is None else bool(body.get("short_intraday_only")),
-                    initial_capital=float(body.get("initial_capital", 500000.0) or 500000.0),
+                    initial_capital=float(body.get("initial_capital", DEFAULT_INITIAL_CAPITAL_INR) or DEFAULT_INITIAL_CAPITAL_INR),
                     allocation_mode=str(body.get("allocation_mode", "shared_pool")),
                     capital_per_trade=(None if body.get("capital_per_trade") in (None, "") else float(body.get("capital_per_trade"))),
                     max_open_positions=int(body.get("max_open_positions", 5) or 5),
@@ -764,7 +765,7 @@ def dispatch_api_post(
                     strategy_cycle=int(body["strategy_cycle"]) if body.get("strategy_cycle") not in (None, "", "-") else None,
                     side=body.get("side"),
                     short_intraday_only=True if body.get("short_intraday_only") is None else bool(body.get("short_intraday_only")),
-                    initial_capital=float(body.get("initial_capital", 500000.0) or 500000.0),
+                    initial_capital=float(body.get("initial_capital", DEFAULT_INITIAL_CAPITAL_INR) or DEFAULT_INITIAL_CAPITAL_INR),
                     allocation_mode=str(body.get("allocation_mode", "shared_pool")),
                     capital_per_trade=(None if body.get("capital_per_trade") in (None, "") else float(body.get("capital_per_trade"))),
                     max_open_positions=int(body.get("max_open_positions", 5) or 5),
@@ -820,7 +821,7 @@ def dispatch_api_post(
                 200,
                 service.run_monte_carlo_stress(
                     trades=raw_trades,
-                    initial_capital=float(body.get("initial_capital", 500000.0) or 500000.0),
+                    initial_capital=float(body.get("initial_capital", DEFAULT_INITIAL_CAPITAL_INR) or DEFAULT_INITIAL_CAPITAL_INR),
                     simulations=int(body.get("simulations", 500) or 500),
                     mode=str(body.get("mode", "shuffle") or "shuffle"),
                     skip_trade_pct=0.0 if body.get("skip_trade_pct") in (None, "") else float(body.get("skip_trade_pct")),

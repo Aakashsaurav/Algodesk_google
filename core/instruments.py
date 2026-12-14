@@ -1030,12 +1030,18 @@ class InstrumentIndex:
                 seg = "FUT"
             elif raw_it in {"EQ", "EQUITY"}:
                 seg = "EQUITY"
-            upstox_key = str(row.get("instrument_key") or "") if str(row.get("broker_id") or "") == "upstox" else ""
-            zerodha_tok = str(row.get("instrument_token") or "") if str(row.get("broker_id") or "") == "zerodha" else ""
-            if not upstox_key:
-                upstox_key = self.resolve_key(sym, broker_id="upstox", exchange=exch, instrument_type=instrument_type) or ""
-            if not zerodha_tok:
-                zerodha_tok = self.resolve_key(sym, broker_id="zerodha", exchange=exch, instrument_type=instrument_type) or ""
+            from broker.registry import BrokerRegistry
+
+            broker_keys: Dict[str, str] = {}
+            row_broker = str(row.get("broker_id") or "").strip().lower()
+            row_key = str(row.get("instrument_key") or row.get("instrument_token") or "").strip()
+            if row_broker and row_key:
+                broker_keys[row_broker] = row_key
+            for bid in BrokerRegistry.list_trading_brokers():
+                if bid not in broker_keys:
+                    resolved = self.resolve_key(sym, broker_id=bid, exchange=exch, instrument_type=instrument_type) or ""
+                    if resolved:
+                        broker_keys[bid] = resolved
             return InstrumentContract(
                 symbol=str(row.get("trading_symbol") or sym).strip().upper(),
                 exchange=str(row.get("exchange") or exch).strip().upper(),
@@ -1046,8 +1052,7 @@ class InstrumentIndex:
                 expiry=row.get("expiry") or None,
                 strike=float(row["strike"]) if row.get("strike") is not None else None,
                 option_type=opt_type,
-                upstox_key=upstox_key,
-                zerodha_token=zerodha_tok,
+                broker_keys=broker_keys,
             )
 
         # Fallback contract when instrument master hasn't been synced locally yet
@@ -1210,6 +1215,8 @@ class InstrumentIndex:
             return [dict(r) for r in rows]
 
 
-instrument_index = InstrumentIndex()
+from core.container import lazy_singleton as _lazy_singleton
+
+instrument_index = _lazy_singleton("instrument_index", InstrumentIndex)
 
 __all__ = ["InstrumentIndex", "InstrumentRecord", "instrument_index"]

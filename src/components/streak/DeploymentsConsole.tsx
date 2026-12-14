@@ -24,7 +24,10 @@ import type {
   OmsOrderRecord,
 } from './types';
 
+import type { HostEnvironmentStatus } from '../../types/brokerHub';
+
 interface Props {
+  hostEnvironment?: HostEnvironmentStatus | null;
   onGoToStrategies: () => void;
   onGoToRisk?: () => void;
 }
@@ -72,7 +75,7 @@ const csvFileStamp = (): string => {
   return `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())}_${pad(now.getHours())}${pad(now.getMinutes())}${pad(now.getSeconds())}`;
 };
 
-export function DeploymentsConsole({ onGoToStrategies, onGoToRisk }: Props) {
+export function DeploymentsConsole({ hostEnvironment, onGoToStrategies, onGoToRisk }: Props) {
   const [data, setData] = useState<DeploymentsPayload | null>(null);
   const [omsOrders, setOmsOrders] = useState<OmsOrderRecord[]>([]);
   const [tab, setTab] = useState<'live_alert' | 'paper' | 'live_auto' | 'all' | 'trades' | 'alerts' | 'oms'>('all');
@@ -693,6 +696,26 @@ export function DeploymentsConsole({ onGoToStrategies, onGoToRisk }: Props) {
               Open Risk Limits
             </button>
           )}
+        </div>
+      )}
+
+      {hostEnvironment && (hostEnvironment.is_workstation || !hostEnvironment.is_supervised_server) && (
+        <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-amber-800/70 bg-amber-950/30 px-4 py-3 text-xs text-amber-200">
+          <div className="flex items-start gap-2.5">
+            <ShieldAlert className="mt-0.5 h-4 w-4 shrink-0 text-amber-400" />
+            <span>
+              <strong>
+                {hostEnvironment.is_workstation
+                  ? `Workstation Host (${hostEnvironment.system} ${hostEnvironment.machine})`
+                  : `Unsupervised Host (${hostEnvironment.system} ${hostEnvironment.machine})`}
+                :
+              </strong>{' '}
+              {hostEnvironment.advisory}
+            </span>
+          </div>
+          <span className="shrink-0 font-mono text-[11px] font-semibold text-amber-300">
+            Broker SL/SL-M Active
+          </span>
         </div>
       )}
 

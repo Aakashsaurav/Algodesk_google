@@ -1158,6 +1158,8 @@ class LiveScreenerEngine:
             }
 
 
-live_screener_engine = LiveScreenerEngine()
+from core.container import lazy_singleton as _lazy_singleton
+
+live_screener_engine = _lazy_singleton("live_screener_engine", LiveScreenerEngine)
 
 __all__ = ["LiveScreenerEngine", "live_screener_engine", "merge_live_tick_into_candles"]

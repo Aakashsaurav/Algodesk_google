@@ -426,8 +426,19 @@ class InstrumentContract:
     expiry: Optional[str] = None
     strike: Optional[float] = None
     option_type: Optional[str] = None  # CE | PE | None
-    upstox_key: str = ""
-    zerodha_token: str = ""
+    broker_keys: Dict[str, str] = field(default_factory=dict)
+
+    def broker_key(self, broker_id: str) -> str:
+        """Return the broker-specific instrument key/token for `broker_id`, if mapped."""
+        return str((self.broker_keys or {}).get((broker_id or "").strip().lower(), "") or "")
+
+    @property
+    def primary_broker_key(self) -> str:
+        """Return the first available mapped broker key, or empty string."""
+        for val in (self.broker_keys or {}).values():
+            if val:
+                return str(val)
+        return ""
 
     @property
     def effective_lot_size(self) -> int:

@@ -242,6 +242,8 @@ class ScreenRegistry:
             return dict(self._errors)
 
 
-screen_registry = ScreenRegistry()
+from core.container import lazy_singleton as _lazy_singleton
+
+screen_registry = _lazy_singleton("screen_registry", ScreenRegistry)
 
 __all__ = ["ScreenRegistry", "screen_registry"]

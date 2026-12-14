@@ -707,6 +707,8 @@ class ScannerAlertsManager:
         return {"ok": True, "removed": removed, "id": subscription_id, **self.list_alerts()}
 
 
-scanner_alerts_manager = ScannerAlertsManager()
+from core.container import lazy_singleton as _lazy_singleton
+
+scanner_alerts_manager = _lazy_singleton("scanner_alerts_manager", ScannerAlertsManager)
 
 __all__ = ["ScannerAlertsManager", "scanner_alerts_manager"]

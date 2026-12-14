@@ -2914,7 +2914,9 @@ class PortfolioBacktestEngine:
         return result
 
 
-portfolio_backtest_engine = PortfolioBacktestEngine()
+from core.container import lazy_singleton as _lazy_singleton
+
+portfolio_backtest_engine = _lazy_singleton("portfolio_backtest_engine", PortfolioBacktestEngine)
 
 __all__ = [
     "PortfolioBacktestEngine",

@@ -2106,6 +2106,8 @@ class HotStandbyFeedManager:
         }
 
 
-feed_manager = HotStandbyFeedManager()
+from core.container import lazy_singleton as _lazy_singleton
+
+feed_manager = _lazy_singleton("feed_manager", HotStandbyFeedManager)
 
 __all__ = ["FeedSlotHealth", "HotStandbyFeedManager", "feed_manager"]

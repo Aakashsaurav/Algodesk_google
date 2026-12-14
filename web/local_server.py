@@ -45,8 +45,6 @@ from web.service import hub_service
 from web.spa import ensure_spa_bundle, has_spa_bundle, render_spa_html, resolve_spa_asset
 
 logger = logging.getLogger(__name__)
-TEMPLATE_PATH = Path(__file__).resolve().parent / "templates" / "index.html"
-TERMINAL_TEMPLATE_PATH = Path(__file__).resolve().parent / "templates" / "terminal.html"
 
 
 class _StdlibBrokerHandler(BaseHTTPRequestHandler):
@@ -125,16 +123,9 @@ class _StdlibBrokerHandler(BaseHTTPRequestHandler):
         if path in {"/", "/terminal", "/terminal/"}:
             body_html = render_spa_html(path)
             if body_html is None:
-                self._send_json(500, {"detail": "Frontend SPA bundle and fallback template are missing"})
+                self._send_json(503, {"detail": "React SPA bundle not built. Run 'npm install && npm run build'."})
                 return
             self._send_html(200, body_html)
-            return
-
-        if path == "/legacy":
-            if not TEMPLATE_PATH.exists():
-                self._send_json(404, {"detail": "Legacy template not found"})
-                return
-            self._send_html(200, TEMPLATE_PATH.read_text(encoding="utf-8"))
             return
 
         if path.startswith("/api/"):

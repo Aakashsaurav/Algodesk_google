@@ -562,7 +562,9 @@ def list_charge_presets() -> Dict[str, Any]:
     }
 
 
-charges_engine = ChargesEngine()
+from core.container import lazy_singleton as _lazy_singleton
+
+charges_engine = _lazy_singleton("charges_engine", ChargesEngine)
 
 __all__ = [
     "ChargeBreakdown",

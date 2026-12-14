@@ -32,8 +32,6 @@ WEB_DIR = Path(__file__).resolve().parent
 REPO_ROOT = WEB_DIR.parent
 DIST_DIR = REPO_ROOT / "dist"
 STATIC_SPA_DIR = WEB_DIR / "static_spa"
-LEGACY_INDEX_PATH = WEB_DIR / "templates" / "index.html"
-LEGACY_TERMINAL_PATH = WEB_DIR / "templates" / "terminal.html"
 
 _ASSET_REF_RE = re.compile(r"""(?:src|href)\s*=\s*["'](/assets/[^"'?#]+)["']""")
 _FRONTEND_SOURCE_EXTS = {".ts", ".tsx", ".js", ".jsx", ".css", ".html", ".json"}
@@ -219,7 +217,7 @@ def has_spa_bundle() -> bool:
 
 
 def render_spa_html(route_path: str = "/") -> Optional[str]:
-    """Return the SPA index.html (or legacy template fallback) for HTML routes."""
+    """Return the built React SPA index.html for HTML routes, or None if unbuilt."""
     spa_dir = resolve_spa_dir()
     if spa_dir is not None:
         html_text = (spa_dir / "index.html").read_text(encoding="utf-8")
@@ -230,11 +228,6 @@ def render_spa_html(route_path: str = "/") -> Optional[str]:
                 1,
             )
         return html_text
-
-    # Fallback to legacy templates only if no complete SPA bundle exists
-    fallback = LEGACY_TERMINAL_PATH if route_path.rstrip("/") == "/terminal" else LEGACY_INDEX_PATH
-    if fallback.is_file():
-        return fallback.read_text(encoding="utf-8")
     return None
 
 
@@ -273,8 +266,6 @@ def resolve_spa_asset(url_path: str) -> Optional[Tuple[bytes, str, str]]:
 
 __all__ = [
     "DIST_DIR",
-    "LEGACY_INDEX_PATH",
-    "LEGACY_TERMINAL_PATH",
     "STATIC_SPA_DIR",
     "ensure_spa_bundle",
     "has_spa_bundle",

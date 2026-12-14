@@ -2340,7 +2340,9 @@ class BacktestOptimizer:
         }
 
 
-backtest_optimizer = BacktestOptimizer()
+from core.container import lazy_singleton as _lazy_singleton
+
+backtest_optimizer = _lazy_singleton("backtest_optimizer", BacktestOptimizer)
 
 __all__ = [
     "BacktestOptimizer",

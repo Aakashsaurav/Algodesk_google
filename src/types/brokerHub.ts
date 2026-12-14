@@ -49,14 +49,41 @@ export interface BrokerCredSummary {
   data_token_mode?: 'analytics_token' | 'oauth2' | 'none';
 }
 
+export interface HostEnvironmentStatus {
+  system: string;
+  machine: string;
+  python_version: string;
+  is_workstation: boolean;
+  is_supervised_server: boolean;
+  supervisor: string;
+  risk_level: 'OK' | 'WARNING' | 'HIGH';
+  advisory: string;
+}
+
+export interface MasterSyncBrokerInfo {
+  broker_id: string;
+  display_name: string;
+  stage: string;
+}
+
+export interface BrokerDescriptor {
+  broker_id: string;
+  display_name: string;
+  stage: string;
+  capabilities: BrokerCapabilities;
+}
+
 export interface OverviewPayload {
   brokers: BrokerSnapshot[];
+  broker_descriptors?: BrokerDescriptor[];
+  master_sync_brokers?: MasterSyncBrokerInfo[];
   selections: {
     trading_broker: string;
     data_connection: string;
     updated_at: string;
   };
   credentials: Record<string, BrokerCredSummary | undefined>;
+  host_environment?: HostEnvironmentStatus;
   runtime: {
     python_version: string;
     machine: string;

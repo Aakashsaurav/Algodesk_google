@@ -1565,6 +1565,8 @@ class ScreenerEngine:
         }
 
 
-screener_engine = ScreenerEngine()
+from core.container import lazy_singleton as _lazy_singleton
+
+screener_engine = _lazy_singleton("screener_engine", ScreenerEngine)
 
 __all__ = ["ScreenerEngine", "compute_auto_lookback_days", "screener_engine"]

@@ -394,6 +394,8 @@ class AuditTrail:
         return out
 
 
-audit_trail = AuditTrail()
+from core.container import lazy_singleton as _lazy_singleton
+
+audit_trail = _lazy_singleton("audit_trail", AuditTrail)
 
 __all__ = ["AuditTrail", "GENESIS_HASH", "audit_trail"]

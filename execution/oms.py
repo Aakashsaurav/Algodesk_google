@@ -2602,6 +2602,8 @@ class OrderManagementSystem:
             }
 
 
-oms_manager = OrderManagementSystem()
+from core.container import lazy_singleton as _lazy_singleton
+
+oms_manager = _lazy_singleton("oms_manager", OrderManagementSystem)
 
 __all__ = ["OrderManagementSystem", "PaperExecutionAdapter", "oms_manager"]

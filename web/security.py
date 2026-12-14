@@ -591,7 +591,9 @@ class SecurityManager:
         return True
 
 
-security_manager = SecurityManager()
+from core.container import lazy_singleton as _lazy_singleton
+
+security_manager = _lazy_singleton("security_manager", SecurityManager)
 
 __all__ = [
     "PLUGIN_TRUST_NOTICE",
