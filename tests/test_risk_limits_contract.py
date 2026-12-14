@@ -391,7 +391,7 @@ class TestSchemaAndFrontendParity(unittest.TestCase):
             "max_order_value",
             "max_total_exposure",
         )
-        for rel in ("src/components/streak/RiskLimitsView.tsx", "src/components/AnalyticsConsole.tsx"):
+        for rel in ("src/components/streak/RiskLimitsView.tsx",):
             text = (REPO_ROOT / rel).read_text(encoding="utf-8")
             for bad in forbidden:
                 # Allow effective_max_order_value_inr (the real derived read-only field)

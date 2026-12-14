@@ -1044,7 +1044,7 @@ class OrderManagementSystem:
                     return rec
         return None
 
-    def list_orders(
+    def _build_order_filter_sql(
         self,
         *,
         deployment_id: Optional[str] = None,
@@ -1053,8 +1053,7 @@ class OrderManagementSystem:
         symbol: Optional[str] = None,
         side: Optional[str] = None,
         active_only: bool = False,
-        limit: Optional[int] = 100,
-    ) -> List[Dict[str, Any]]:
+    ) -> Tuple[str, List[Any]]:
         clauses: List[str] = []
         params: List[Any] = []
         if deployment_id:
@@ -1077,10 +1076,57 @@ class OrderManagementSystem:
             clauses.append(f"status IN ({placeholders})")
             params.extend(_ACTIVE_STATUSES)
         where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        return where_sql, params
+
+    def count_orders(
+        self,
+        *,
+        deployment_id: Optional[str] = None,
+        tenant_id: Optional[str] = None,
+        broker_id: Optional[str] = None,
+        symbol: Optional[str] = None,
+        side: Optional[str] = None,
+        active_only: bool = False,
+    ) -> int:
+        where_sql, params = self._build_order_filter_sql(
+            deployment_id=deployment_id,
+            tenant_id=tenant_id,
+            broker_id=broker_id,
+            symbol=symbol,
+            side=side,
+            active_only=active_only,
+        )
+        sql = f"SELECT COUNT(*) AS cnt FROM oms_orders {where_sql}"
+        with self._lock:
+            conn = self._connect()
+            row = conn.execute(sql, params).fetchone()
+        return int(row["cnt"] if row else 0)
+
+    def list_orders(
+        self,
+        *,
+        deployment_id: Optional[str] = None,
+        tenant_id: Optional[str] = None,
+        broker_id: Optional[str] = None,
+        symbol: Optional[str] = None,
+        side: Optional[str] = None,
+        active_only: bool = False,
+        limit: Optional[int] = 100,
+        offset: int = 0,
+    ) -> List[Dict[str, Any]]:
+        where_sql, params = self._build_order_filter_sql(
+            deployment_id=deployment_id,
+            tenant_id=tenant_id,
+            broker_id=broker_id,
+            symbol=symbol,
+            side=side,
+            active_only=active_only,
+        )
         sql = f"SELECT * FROM oms_orders {where_sql} ORDER BY created_at_ist DESC"
         if limit is not None:
-            sql += " LIMIT ?"
+            sql += " LIMIT ? OFFSET ?"
             params.append(max(1, int(limit)))
+            params.append(max(0, int(offset)))
         with self._lock:
             conn = self._connect()
             rows = conn.execute(sql, params).fetchall()

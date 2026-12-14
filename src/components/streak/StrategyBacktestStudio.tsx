@@ -81,7 +81,10 @@ export function StrategyBacktestStudio({ meta, initialPreset, onRefreshMeta, onD
 
   // Real Indian Trading Charges & Execution Realism (C-05: realistic NSE defaults)
   const [executionProfile, setExecutionProfile] = useState<'realistic_nse' | 'conservative_intraday' | 'zero'>('realistic_nse');
-  const [chargesProfile, setChargesProfile] = useState<'zerodha' | 'upstox' | 'zero' | 'custom'>('zerodha');
+  const [chargesProfile, setChargesProfile] = useState<'zerodha' | 'upstox' | 'zero' | 'custom'>(() => {
+    const p = (meta?.default_charges_profile || meta?.selections?.trading_broker || meta?.selections?.trading_connection || 'zerodha').toLowerCase();
+    return p === 'upstox' ? 'upstox' : 'zerodha';
+  });
   const [segment, setSegment] = useState<'equity_intraday' | 'equity_delivery' | 'equity_futures' | 'equity_options'>('equity_intraday');
   const [slippageBps, setSlippageBps] = useState(3);
   const [spreadBps, setSpreadBps] = useState(5);

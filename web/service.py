@@ -707,6 +707,7 @@ class BrokerHubService:
         view: str = "snapshot",
         limit: Optional[int] = None,
         offset: int = 0,
+        tail: bool = False,
     ) -> Dict[str, Any]:
         return historical_data_manager.get_records(
             symbol=symbol,
@@ -717,6 +718,7 @@ class BrokerHubService:
             view=view,
             limit=limit,
             offset=offset,
+            tail=tail,
         )
 
     def list_historical_catalog(self) -> Dict[str, Any]:
@@ -1549,11 +1551,20 @@ class BrokerHubService:
     # ── Phase 6: Full Streak Platform (Visual + Python, Portfolio Backtest,
     #    Real Charges, Options Payoff, Technicals, Baskets, Discover, Deploy) ─
 
+    def _default_charges_profile(self, selections: Optional[Dict[str, Any]] = None) -> str:
+        sel = selections if isinstance(selections, dict) else self._store.load()
+        trading_broker = str(sel.get("trading_broker") or sel.get("trading_connection") or "").strip().lower()
+        if trading_broker in {"upstox", "zerodha"}:
+            return trading_broker
+        return "zerodha"
+
     def get_streak_meta(self) -> Dict[str, Any]:
         analytics = self.get_analytics_metadata()
+        default_charges_profile = self._default_charges_profile(analytics.get("selections"))
         return {
             "ok": True,
             "selections": analytics["selections"],
+            "default_charges_profile": default_charges_profile,
             "screens": analytics["screens"],
             "strategy_specs": analytics["strategy_specs"],
             "custom_indicators": analytics["custom_indicators"],
@@ -2302,12 +2313,24 @@ class BrokerHubService:
             ),
         }
 
-    def list_deployments(self) -> Dict[str, Any]:
-        data = deployment_manager.list_deployments()
+    def list_deployments(
+        self,
+        *,
+        orders_limit: int = 200,
+        orders_offset: int = 0,
+        trades_limit: int = 200,
+        trades_offset: int = 0,
+    ) -> Dict[str, Any]:
+        data = deployment_manager.list_deployments(
+            orders_limit=orders_limit,
+            orders_offset=orders_offset,
+            trades_limit=trades_limit,
+            trades_offset=trades_offset,
+        )
         return {
             **data,
             "live_trading_enabled": is_live_trading_enabled(),
-            "oms_orders": data.get("orders") if isinstance(data.get("orders"), list) else oms_manager.list_orders(limit=200),
+            "oms_orders": data.get("orders") if isinstance(data.get("orders"), list) else oms_manager.list_orders(limit=orders_limit, offset=orders_offset),
         }
 
     def start_deployment(self, payload: Dict[str, Any]) -> Dict[str, Any]:
@@ -2407,10 +2430,19 @@ class BrokerHubService:
         self,
         deployment_id: Optional[str] = None,
         limit: int = 100,
+        offset: int = 0,
     ) -> Dict[str, Any]:
+        eff_limit = max(1, min(1000, int(limit)))
+        eff_offset = max(0, int(offset))
+        total_count = oms_manager.count_orders(deployment_id=deployment_id)
+        orders = oms_manager.list_orders(deployment_id=deployment_id, limit=eff_limit, offset=eff_offset)
         return {
             "ok": True,
-            "orders": oms_manager.list_orders(deployment_id=deployment_id, limit=limit),
+            "orders": orders,
+            "total_count": total_count,
+            "limit": eff_limit,
+            "offset": eff_offset,
+            "truncated": (eff_offset + len(orders)) < total_count,
         }
 
     def list_oms_events(
@@ -2819,10 +2851,21 @@ class BrokerHubService:
             provider=eff_provider,
         )
 
-    def control_scanner_alert(self, alert_id: str, action: str) -> Dict[str, Any]:
+    def control_scanner_alert(
+        self,
+        alert_id: str,
+        action: str,
+        *,
+        force_off_hours: bool = False,
+    ) -> Dict[str, Any]:
         sel = self._store.load()
         eff_provider = (sel.get("data_connection") or "yfinance").strip().lower()
-        return scanner_alerts_manager.control(alert_id, action, provider=eff_provider)
+        return scanner_alerts_manager.control(
+            alert_id,
+            action,
+            provider=eff_provider,
+            force_off_hours=bool(force_off_hours),
+        )
 
     def delete_scanner_alert(self, alert_id: str) -> Dict[str, Any]:
         return scanner_alerts_manager.delete(alert_id)

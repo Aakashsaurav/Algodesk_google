@@ -92,12 +92,15 @@ from indicators.toolkit import (
 from notifications.telegram import TelegramNotifier, telegram_notifier
 
 
-class RiskInputUnavailableError(RuntimeError):
-    """Raised when an authoritative risk input (DB P&L, broker positions/funds/orders) fails to load (C-07)."""
-
-    def __init__(self, message: str, *, failures: Optional[List[str]] = None) -> None:
-        super().__init__(message)
-        self.failures: List[str] = list(failures or [message])
+from deploy.helpers import (  # noqa: E402, F401
+    RiskInputUnavailableError,
+    _TIMEFRAME_MAX_LATENCY_SEC,
+    _deterministic_client_order_id,
+    _evaluate_quote_freshness,
+    _now_ist,
+    _quote_age_seconds,
+)
+from deploy import reconciliation as _reconciliation  # noqa: E402
 from risk.limits import RiskLimitManager, RiskWatchdog, risk_limit_manager, risk_watchdog
 from rules.engine import compile_visual_strategy, visual_rule_store
 from screener.engine import compute_auto_lookback_days
@@ -105,170 +108,6 @@ from screener.live_engine import merge_live_tick_into_candles
 
 logger = logging.getLogger(__name__)
 
-
-def _now_ist() -> str:
-    return datetime.now(tz=IST_TZ).isoformat(timespec="seconds")
-
-
-def _deterministic_client_order_id(
-    deployment_id: str,
-    symbol: str,
-    side: str,
-    purpose: str,
-    intent_key: str,
-) -> str:
-    """
-    Build a deterministic, unique 20-char client_order_id per trading intent so
-    repeated ticks or retries collapse cleanly in OMS & fit Zerodha's 20-char tag.
-    """
-    raw = f"{deployment_id}:{symbol.upper()}:{side.upper()}:{purpose.upper()}:{intent_key}"
-    digest = hashlib.sha1(raw.encode("utf-8")).hexdigest()[:16]
-    return f"adk-{digest}"
-
-
-_TIMEFRAME_MAX_LATENCY_SEC: Dict[str, float] = {
-    "1minute": 15.0,
-    "3minute": 30.0,
-    "5minute": 30.0,
-    "15minute": 60.0,
-    "30minute": 90.0,
-    "1hour": 120.0,
-    "1day": 180.0,
-}
-
-
-def _quote_age_seconds(quote: Dict[str, Any], now_ist: Optional[datetime] = None) -> Optional[float]:
-    """
-    Return age in seconds of a live quote using its authentic exchange/provider
-    source timestamp (`source_timestamp_ist`, `exchange_timestamp`, `ts_ist`,
-    `timestamp`, `epoch_ms`, `ltt_ms`). Returns None when no valid source
-    timestamp is present (callers MUST treat None as unknown/fail-closed).
-    """
-    now = now_ist or datetime.now(tz=IST_TZ)
-    for key in ("source_timestamp_ist", "exchange_timestamp", "ts_ist", "timestamp", "quote_ts", "updated_at_ist"):
-        raw = quote.get(key)
-        if not raw:
-            continue
-        if isinstance(raw, (int, float)):
-            val = float(raw)
-            if val > 1e12:
-                val /= 1000.0
-            dt = datetime.fromtimestamp(val, tz=timezone.utc).astimezone(IST_TZ)
-            return max(0.0, (now - dt).total_seconds())
-        text = str(raw).strip()
-        if not text:
-            continue
-        try:
-            dt = datetime.fromisoformat(text.replace("Z", "+00:00"))
-            if dt.tzinfo is None:
-                dt = dt.replace(tzinfo=IST_TZ)
-            return max(0.0, (now - dt.astimezone(IST_TZ)).total_seconds())
-        except Exception:
-            continue
-    for key in ("epoch_ms", "ltt_ms"):
-        raw_ms = quote.get(key)
-        if raw_ms is not None:
-            try:
-                val = float(raw_ms)
-                if val > 1e12:
-                    val /= 1000.0
-                dt = datetime.fromtimestamp(val, tz=timezone.utc).astimezone(IST_TZ)
-                return max(0.0, (now - dt).total_seconds())
-            except Exception:
-                continue
-    return None
-
-
-def _evaluate_quote_freshness(
-    quote: Dict[str, Any],
-    *,
-    timeframe: str = "5minute",
-    exec_mode: str = "paper",
-    max_quote_age_sec: Optional[float] = None,
-    now_ist: Optional[datetime] = None,
-    ws_feed_age_sec: Optional[float] = None,
-) -> Dict[str, Any]:
-    """
-    Fail-closed market-data freshness & execution-grade gate (C-03 / Finding 4).
-    - Rejects Yahoo/delayed daily quotes (`execution_grade is False` or `source == 'yfinance'`)
-      for `live_auto` entries.
-    - Never treats missing/unparseable timestamps (`age is None`) as fresh for live entries.
-    - Enforces timeframe-aware maximum permissible feed latency.
-    - On an actively streaming Broker WebSocket (`transport == 'broker_websocket'` with
-      `ws_feed_age_sec <= limit_sec`), a quieter NSE stock whose last exchange trade (`ltt`)
-      was >30s ago is still at the exact live market price (not a stale/lagging feed), as
-      long as the quote timestamp is from the active session (<= 900s).
-    """
-    tf_key = normalize_timeframe(timeframe or "5minute")
-    default_limit = _TIMEFRAME_MAX_LATENCY_SEC.get(tf_key, 30.0)
-    limit_sec = float(max_quote_age_sec) if max_quote_age_sec is not None else default_limit
-    src = str(quote.get("source") or "").strip().lower()
-    quality = str(quote.get("feed_quality") or "").strip().lower()
-    transport = str(quote.get("transport") or "").strip().lower()
-    exec_grade = quote.get("execution_grade")
-    if exec_grade is None:
-        exec_grade = src not in {"yfinance", "yahoo"} and quality not in {"delayed_daily", "unsupported"}
-    else:
-        exec_grade = bool(exec_grade)
-
-    is_live_auto = str(exec_mode or "").strip().lower() == "live_auto"
-    if is_live_auto and (not exec_grade or src in {"yfinance", "yahoo"}):
-        return {
-            "fresh": False,
-            "status": "delayed_non_execution_grade",
-            "age_sec": _quote_age_seconds(quote, now_ist=now_ist),
-            "max_age_sec": limit_sec,
-            "reason": (
-                f"Feed source '{src or 'unknown'}' ({quality or 'non-execution'}) is not execution-grade; "
-                f"live automated entries require an authenticated broker real-time feed."
-            ),
-        }
-
-    age = _quote_age_seconds(quote, now_ist=now_ist)
-    if age is None:
-        # C-06 / C-07: Fail closed for BOTH live_auto and paper when quote timestamp is missing/unparseable
-        return {
-            "fresh": False,
-            "status": "unknown",
-            "age_sec": None,
-            "max_age_sec": limit_sec,
-            "reason": (
-                "Quote is missing a verifiable exchange/source timestamp; "
-                f"blocking new {exec_mode} entry (fail-closed)."
-            ),
-        }
-
-    if age > limit_sec:
-        # On a live, actively streaming Broker WebSocket, mid/small-cap stocks can go 30-120s
-        # between individual exchange trades while the WS feed itself is receiving frames <1s ago.
-        ws_live_healthy = (
-            transport == "broker_websocket"
-            and ws_feed_age_sec is not None
-            and float(ws_feed_age_sec) <= max(limit_sec, 30.0)
-            and age <= 900.0
-        )
-        if ws_live_healthy:
-            return {
-                "fresh": True,
-                "status": "fresh_ws_quiet",
-                "age_sec": round(float(ws_feed_age_sec), 2),
-                "max_age_sec": limit_sec,
-                "reason": "",
-            }
-        return {
-            "fresh": False,
-            "status": "stale",
-            "age_sec": round(age, 2),
-            "max_age_sec": limit_sec,
-            "reason": f"Stale quote ({int(age)}s > {int(limit_sec)}s max latency for {tf_key}); blocking new entries.",
-        }
-    return {
-        "fresh": True,
-        "status": "fresh",
-        "age_sec": round(age, 2),
-        "max_age_sec": limit_sec,
-        "reason": "",
-    }
 
 
 class DeploymentManager:
@@ -2888,46 +2727,14 @@ class DeploymentManager:
         auto_place_missing_stop: bool = True,
         auto_squareoff_unprotected: bool = False,
     ) -> Dict[str, Any]:
-        """Reconcile active OMS orders against the authoritative broker order book and apply verified fill deltas."""
-        trading_broker = str(self._selections.load().get("trading_broker") or "upstox").strip().lower()
-        adapter = broker_adapter or self._broker_resolver(trading_broker)
-
-        def _on_fill(order_rec: Dict[str, Any], delta_qty: int, fill_px: float) -> None:
-            did = str(order_rec.get("deployment_id") or "")
-            if not did:
-                return
-            with self._lock:
-                rt = self._runtime.get(did)
-                if not rt:
-                    return
-                cfg = self._charges_cfg_for(rt["spec"])
-                self._apply_verified_fill_locked(
-                    rt,
-                    str(order_rec["symbol"]),
-                    str(order_rec["side"]),
-                    int(delta_qty),
-                    float(fill_px or order_rec.get("limit_price") or 0.0),
-                    str(order_rec.get("reason") or "BROKER_RECONCILED_FILL"),
-                    cfg,
-                    broker_order_id=str(order_rec.get("broker_order_id") or ""),
-                )
-                unreal = sum(
-                    (float(p["last_price"]) - float(p["entry_price"])) * int(p["qty"])
-                    for p in rt["positions"].values()
-                )
-                rt["unrealized_pnl"] = round(unreal, 2)
-                self._persist_deployment_locked(rt)
-
-        result = self._oms.reconcile_orders(adapter, deployment_id=deployment_id, on_fill=_on_fill)
-        if check_protective_stops:
-            result["protective_stops_reconcile"] = self.reconcile_protective_stops_on_startup(
-                broker_adapter=adapter,
-                auto_place_missing_stop=auto_place_missing_stop,
-                auto_squareoff_unprotected=auto_squareoff_unprotected,
-            )
-        if result.get("fills_applied"):
-            self._broadcast("deployments:update")
-        return result
+        return _reconciliation.reconcile_orders(
+            self,
+            deployment_id=deployment_id,
+            broker_adapter=broker_adapter,
+            check_protective_stops=check_protective_stops,
+            auto_place_missing_stop=auto_place_missing_stop,
+            auto_squareoff_unprotected=auto_squareoff_unprotected,
+        )
 
     def reconcile_protective_stops_on_startup(
         self,
@@ -2938,164 +2745,14 @@ class DeploymentManager:
         auto_squareoff_unprotected: bool = False,
         squareoff_on_stop_failure: bool = False,
     ) -> Dict[str, Any]:
-        """
-        C-03 Startup Reconciliation:
-        Inspects every open `live_auto` position against active OMS & broker working stop orders.
-        Any open position without an active broker-side SL / SL-M / STOP order:
-          1. Raises an urgent `UNPROTECTED_LIVE_POSITION` audit event + Telegram alert.
-          2. If `auto_squareoff_unprotected=True`, immediately submits a protected square-off exit.
-          3. Else if `auto_place_missing_stop=True`, immediately places a broker-side protective stop
-             (and optionally squares off if stop placement fails and `squareoff_on_stop_failure=True`).
-        """
-        trading_broker = str(self._selections.load().get("trading_broker") or "upstox").strip().lower()
-        adapter = broker_adapter
-        if adapter is None:
-            try:
-                adapter = self._broker_resolver(trading_broker)
-            except Exception:
-                adapter = None
-
-        active_broker_stops: Dict[str, List[Dict[str, Any]]] = {}
-        broker_order_error = ""
-        if adapter is not None:
-            try:
-                for bo in list(adapter.get_orders() or []):
-                    st = getattr(bo, "status", None)
-                    if st is None or not getattr(st, "is_active", False):
-                        continue
-                    req = getattr(bo, "request", None)
-                    if req is None:
-                        continue
-                    ot = str(getattr(req, "order_type", "") or "").upper()
-                    trig = float(getattr(req, "trigger_price", 0.0) or 0.0)
-                    if ot in {"SL", "SL-M", "STOP", "STOP_LIMIT"} or trig > 0:
-                        sym_k = str(getattr(req, "symbol", "") or "").strip().upper()
-                        active_broker_stops.setdefault(sym_k, []).append(
-                            {
-                                "order_id": str(getattr(bo, "order_id", "")),
-                                "side": str(getattr(req, "side", "")).upper(),
-                                "qty": int(getattr(req, "quantity", 0) or 0),
-                                "order_type": ot,
-                                "trigger_price": trig,
-                            }
-                        )
-            except Exception as exc:
-                broker_order_error = f"{exc.__class__.__name__}: {exc}"
-                logger.error("Startup protective-stop reconcile failed reading broker orders: %s", exc)
-
-        checked = 0
-        protected: List[Dict[str, Any]] = []
-        unprotected: List[Dict[str, Any]] = []
-        stops_placed: List[Dict[str, Any]] = []
-        squared_off: List[Dict[str, Any]] = []
-        errors: List[str] = []
-        if broker_order_error:
-            errors.append(f"broker.get_orders(): {broker_order_error}")
-
-        with self._lock:
-            for did, rt in list(self._runtime.items()):
-                if deployment_id and did != deployment_id:
-                    continue
-                if rt.get("exec_mode") != "live_auto" or not rt.get("positions"):
-                    continue
-                for sym, pos in list(rt["positions"].items()):
-                    signed_q = int(pos.get("qty") or 0)
-                    abs_q = abs(signed_q)
-                    if abs_q <= 0:
-                        continue
-                    checked += 1
-                    expected_close_side = "COVER" if signed_q < 0 else "SELL"
-                    expected_txn = "BUY" if signed_q < 0 else "SELL"
-                    broker_stops_for_sym = [
-                        s
-                        for s in active_broker_stops.get(sym.upper(), [])
-                        if s["side"] in {expected_close_side, expected_txn} and s["qty"] >= abs_q
-                    ]
-                    if broker_stops_for_sym:
-                        best = broker_stops_for_sym[0]
-                        pos["broker_stop_order_id"] = best["order_id"]
-                        pos["broker_stop_trigger_price"] = best["trigger_price"]
-                        pos["broker_stop_order_type"] = best["order_type"]
-                        protected.append({"deployment_id": did, "symbol": sym, "qty": abs_q, "stop_order": best})
-                        continue
-
-                    # UNPROTECTED POSITION DETECTED!
-                    item = {
-                        "deployment_id": did,
-                        "deployment_name": rt["name"],
-                        "symbol": sym,
-                        "qty": signed_q,
-                        "entry_price": float(pos.get("entry_price") or 0.0),
-                        "active_stop": pos.get("active_stop"),
-                    }
-                    unprotected.append(item)
-                    alert_msg = (
-                        f"UNPROTECTED LIVE POSITION: {rt['name']} holds {signed_q} {sym} "
-                        f"with NO live broker-side protective stop order!"
-                    )
-                    logger.critical("C-03 %s", alert_msg)
-                    self._audit.log(
-                        event_type="UNPROTECTED_LIVE_POSITION",
-                        actor="startup_reconcile",
-                        payload=item,
-                    )
-                    try:
-                        self._notifier.notify_event(
-                            "UNPROTECTED_LIVE_POSITION",
-                            f"Unprotected Live Position — {sym}",
-                            [alert_msg],
-                        )
-                    except Exception:
-                        pass
-
-                    if auto_squareoff_unprotected and adapter is not None:
-                        sq_cnt, sq_errs = self._flatten_deployment_positions_locked(
-                            rt,
-                            reason="STARTUP_UNPROTECTED_SQUAREOFF",
-                            broker_adapter=adapter,
-                        )
-                        if sq_cnt > 0:
-                            squared_off.append({"deployment_id": did, "symbol": sym, "qty": abs_q})
-                        errors.extend(sq_errs)
-                        self._persist_deployment_locked(rt)
-                    elif auto_place_missing_stop and adapter is not None:
-                        # Clear stale local stop reference before placing fresh broker stop
-                        pos["broker_stop_order_id"] = ""
-                        pos["broker_stop_coid"] = ""
-                        placed = self._place_or_update_protective_stop_locked(
-                            rt,
-                            sym,
-                            pos,
-                            broker_adapter=adapter,
-                            reason="STARTUP_RECONCILE_STOP",
-                        )
-                        if placed and placed.get("action") in {"placed", "modified"}:
-                            stops_placed.append({"deployment_id": did, "symbol": sym, **placed})
-                        else:
-                            err_txt = f"{did}:{sym}: failed to place missing protective stop ({placed})"
-                            errors.append(err_txt)
-                            if squareoff_on_stop_failure:
-                                sq_cnt, sq_errs = self._flatten_deployment_positions_locked(
-                                    rt,
-                                    reason="STARTUP_STOP_FAILED_SQUAREOFF",
-                                    broker_adapter=adapter,
-                                )
-                                if sq_cnt > 0:
-                                    squared_off.append({"deployment_id": did, "symbol": sym, "qty": abs_q})
-                                errors.extend(sq_errs)
-                        self._persist_deployment_locked(rt)
-
-        return {
-            "ok": len(errors) == 0 and (len(unprotected) == 0 or len(stops_placed) + len(squared_off) >= len(unprotected)),
-            "checked_positions": checked,
-            "protected_positions": protected,
-            "unprotected_positions": unprotected,
-            "stops_placed": stops_placed,
-            "positions_squared_off": squared_off,
-            "alerts_raised": len(unprotected),
-            "errors": errors,
-            "checked_at_ist": _now_ist(),
-        }
+        return _reconciliation.reconcile_protective_stops_on_startup(
+            self,
+            deployment_id=deployment_id,
+            broker_adapter=broker_adapter,
+            auto_place_missing_stop=auto_place_missing_stop,
+            auto_squareoff_unprotected=auto_squareoff_unprotected,
+            squareoff_on_stop_failure=squareoff_on_stop_failure,
+        )
 
     def generate_paper_drift_report(
         self,
@@ -3103,99 +2760,11 @@ class DeploymentManager:
         deployment_id: Optional[str] = None,
         date_ist: Optional[str] = None,
     ) -> Dict[str, Any]:
-        """
-        C-06 Daily Paper-vs-Backtest Fill Drift Report:
-        Compares executed paper OMS fills against the canonical `execution.simulator`
-        backtest fill model on the exact same symbol, side, quantity, and reference price.
-        """
-        target_day = (date_ist or datetime.now(tz=IST_TZ).strftime("%Y-%m-%d")).strip()[:10]
-        orders = self._oms.list_orders(
+        return _reconciliation.generate_paper_drift_report(
+            self,
             deployment_id=deployment_id,
-            broker_id="paper",
-            limit=500,
+            date_ist=date_ist,
         )
-        rows: List[Dict[str, Any]] = []
-        abs_drifts: List[float] = []
-        signed_drifts: List[float] = []
-        paper_slippages: List[float] = []
-        bt_slippages: List[float] = []
-
-        for rec in orders:
-            created = str(rec.get("created_at_ist") or "")
-            if target_day and not created.startswith(target_day):
-                continue
-            filled_qty = int(rec.get("filled_quantity") or 0)
-            paper_px = float(rec.get("average_fill_price") or 0.0)
-            if filled_qty <= 0 or paper_px <= 0:
-                continue
-            meta_raw = rec.get("metadata_json") or "{}"
-            try:
-                meta = json.loads(meta_raw) if isinstance(meta_raw, str) else dict(meta_raw)
-            except Exception:
-                meta = {}
-            ref_px = float(meta.get("reference_price") or rec.get("limit_price") or paper_px)
-            if ref_px <= 0:
-                continue
-            sym = str(rec.get("symbol") or "").upper()
-            side = str(rec.get("side") or "BUY").upper()
-            exch = str(rec.get("exchange") or "NSE").upper()
-            is_buy = side in {"BUY", "COVER"}
-
-            bt_sim = simulate_order_fill(
-                side,
-                ref_px,
-                filled_qty,
-                symbol=sym,
-                exchange=exch,
-                segment=str(meta.get("segment") or "EQUITY"),
-                tick_size=float(meta.get("tick_size") or config.DEFAULT_TICK_SIZE),
-                lot_size=max(1, int(meta.get("lot_size") or 1)),
-            )
-            bt_px = bt_sim.fill_price
-            drift_bps = ((paper_px - bt_px) / bt_px) * 10000.0 if bt_px > 0 else 0.0
-            paper_slip_bps = (
-                ((paper_px - ref_px) / ref_px) * 10000.0
-                if is_buy
-                else ((ref_px - paper_px) / ref_px) * 10000.0
-            )
-            abs_drifts.append(abs(drift_bps))
-            signed_drifts.append(drift_bps)
-            paper_slippages.append(paper_slip_bps)
-            bt_slippages.append(bt_sim.total_adverse_bps)
-            rows.append(
-                {
-                    "client_order_id": rec.get("client_order_id"),
-                    "deployment_id": rec.get("deployment_id"),
-                    "symbol": sym,
-                    "side": side,
-                    "qty": filled_qty,
-                    "reference_price": round(ref_px, 4),
-                    "paper_fill_price": round(paper_px, 4),
-                    "backtest_modeled_price": round(bt_px, 4),
-                    "drift_bps": round(drift_bps, 2),
-                    "paper_slippage_bps": round(paper_slip_bps, 2),
-                    "backtest_slippage_bps": round(bt_sim.total_adverse_bps, 2),
-                    "liquidity_tier": bt_sim.liquidity_tier,
-                    "executed_at_ist": created,
-                }
-            )
-
-        n = len(rows)
-        return {
-            "ok": True,
-            "date_ist": target_day,
-            "deployment_id": deployment_id,
-            "paper_simulator_profile": getattr(self._paper_adapter, "profile", "realistic_spread"),
-            "fills_compared": n,
-            "mean_abs_drift_bps": round(sum(abs_drifts) / n, 2) if n else 0.0,
-            "max_abs_drift_bps": round(max(abs_drifts), 2) if n else 0.0,
-            "mean_signed_drift_bps": round(sum(signed_drifts) / n, 2) if n else 0.0,
-            "avg_paper_slippage_bps": round(sum(paper_slippages) / n, 2) if n else 0.0,
-            "avg_backtest_slippage_bps": round(sum(bt_slippages) / n, 2) if n else 0.0,
-            "within_parity_band": (max(abs_drifts) <= 5.0) if n else True,
-            "rows": rows,
-            "generated_at_ist": _now_ist(),
-        }
 
     def reconcile_positions(
         self,
@@ -3205,277 +2774,17 @@ class DeploymentManager:
         notifier: Optional[Any] = None,
         isolate_external_positions: bool = False,
     ) -> Dict[str, Any]:
-        """
-        Compare expected live deployment positions against authoritative broker
-        `get_positions()` using FULL composite instrument identity (H-02 / H-06):
-        `exchange|segment|instrument_key|symbol|product|expiry|strike|option_type`.
-
-        Also distinguishes externally/manually placed broker positions (§6.4)
-        from strategy-owned mismatches. On any mismatch, immediately PAUSE
-        affected live deployments, record a SEBI audit entry, notify Telegram,
-        and report into RiskWatchdog's `position_reconciliation` dimension.
-        """
-        with self._lock:
-            target_deps = [
-                rt
-                for rt in self._runtime.values()
-                if rt["exec_mode"] != "paper"
-                and (deployment_id is None or rt["id"] == deployment_id)
-                and (rt["status"] in {"RUNNING", "PAUSED_PROTECTING"} or bool(rt["positions"]))
-            ]
-            if not target_deps:
-                return {
-                    "ok": True,
-                    "checked_deployments": 0,
-                    "mismatches": [],
-                    "external_positions": [],
-                    "halted_deployments": [],
-                }
-
-            expected_by_ident: Dict[str, int] = {}
-            ident_meta: Dict[str, Dict[str, Any]] = {}
-            deps_by_ident: Dict[str, List[str]] = {}
-            managed_syms: Set[str] = set()
-            for rt in target_deps:
-                dep_exch = str(rt.get("exchange") or "NSE").strip().upper()
-                dep_prod = str((rt.get("spec") or {}).get("product") or "MIS").strip().upper()
-                for sym, pos in rt["positions"].items():
-                    sym_u = sym.strip().upper()
-                    managed_syms.add(sym_u)
-                    contract = self._resolve_contract_locked(rt, sym_u)
-                    ident = build_position_identity(
-                        symbol=sym_u,
-                        exchange=dep_exch,
-                        segment=contract.segment,
-                        instrument_key=str(rt.get("instrument_keys", {}).get(sym_u) or ""),
-                        product=dep_prod,
-                        expiry=contract.expiry,
-                        strike=contract.strike,
-                        option_type=contract.option_type,
-                    )
-                    q_signed = int(pos.get("qty") or 0)
-                    expected_by_ident[ident] = expected_by_ident.get(ident, 0) + q_signed
-                    ident_meta[ident] = {
-                        "identity_key": ident,
-                        "symbol": sym_u,
-                        "exchange": dep_exch,
-                        "product": dep_prod,
-                        "expiry": contract.expiry,
-                        "strike": contract.strike,
-                        "option_type": contract.option_type,
-                    }
-                    deps_by_ident.setdefault(ident, []).append(rt["id"])
-                for sym in rt["spec"].get("symbols") or []:
-                    sym_u = str(sym).strip().upper()
-                    managed_syms.add(sym_u)
-                    contract = self._resolve_contract_locked(rt, sym_u)
-                    ident = build_position_identity(
-                        symbol=sym_u,
-                        exchange=dep_exch,
-                        segment=contract.segment,
-                        instrument_key=str(rt.get("instrument_keys", {}).get(sym_u) or ""),
-                        product=dep_prod,
-                        expiry=contract.expiry,
-                        strike=contract.strike,
-                        option_type=contract.option_type,
-                    )
-                    deps_by_ident.setdefault(ident, []).append(rt["id"])
-
-        trading_broker = str(self._selections.load().get("trading_broker") or "upstox").strip().lower()
-        adapter = broker_adapter or self._broker_resolver(trading_broker)
-
-        # If broker_adapter wasn't explicitly injected, skip silently when broker is offline
-        if broker_adapter is None:
-            try:
-                if not adapter.health_check(timeout=2.5).is_connected:
-                    return {
-                        "ok": True,
-                        "skipped": True,
-                        "reason": f"{adapter.display_name} disconnected",
-                        "checked_deployments": len(target_deps),
-                        "mismatches": [],
-                        "external_positions": [],
-                        "halted_deployments": [],
-                    }
-            except Exception as exc:
-                if self._watchdog is not None:
-                    self._watchdog.report_dimension("position_reconciliation", healthy=False, error=str(exc))
-                return {
-                    "ok": False,
-                    "skipped": True,
-                    "position_error": str(exc),
-                    "reason": str(exc),
-                    "checked_deployments": len(target_deps),
-                    "mismatches": [],
-                    "external_positions": [],
-                    "halted_deployments": [],
-                }
-
-        broker_positions = list(adapter.get_positions() or [])
-        broker_by_ident: Dict[str, int] = {}
-        for bp in broker_positions:
-            sym_u = str(getattr(bp, "symbol", "") or "").strip().upper()
-            if not sym_u:
-                continue
-            bp_meta = getattr(bp, "metadata", None) or {}
-            bp_exch = str(getattr(bp, "exchange", "NSE") or "NSE").strip().upper()
-            bp_prod = str(getattr(bp, "product", "MIS") or "MIS").strip().upper()
-            bp_ikey = str(getattr(bp, "instrument_key", "") or "")
-            bp_ident = build_position_identity(
-                symbol=sym_u,
-                exchange=bp_exch,
-                segment=str(bp_meta.get("segment") or ""),
-                instrument_key=bp_ikey,
-                product=bp_prod,
-                expiry=bp_meta.get("expiry"),
-                strike=bp_meta.get("strike"),
-                option_type=bp_meta.get("option_type"),
-            )
-            # If local position had blank instrument_key while broker returned one, normalize match
-            # on (exchange, segment, symbol, product, expiry, strike, option_type) when unique
-            matched_ident = bp_ident
-            if bp_ident not in expected_by_ident and bp_ident not in deps_by_ident:
-                bp_no_key = build_position_identity(
-                    symbol=sym_u,
-                    exchange=bp_exch,
-                    segment=str(bp_meta.get("segment") or ""),
-                    instrument_key="",
-                    product=bp_prod,
-                    expiry=bp_meta.get("expiry"),
-                    strike=bp_meta.get("strike"),
-                    option_type=bp_meta.get("option_type"),
-                )
-                if bp_no_key in expected_by_ident or bp_no_key in deps_by_ident:
-                    matched_ident = bp_no_key
-            signed_q = int(getattr(bp, "signed_quantity", getattr(bp, "quantity", 0)))
-            broker_by_ident[matched_ident] = broker_by_ident.get(matched_ident, 0) + signed_q
-            ident_meta.setdefault(
-                matched_ident,
-                {
-                    "identity_key": matched_ident,
-                    "symbol": sym_u,
-                    "exchange": bp_exch,
-                    "product": bp_prod,
-                    "expiry": bp_meta.get("expiry"),
-                    "strike": bp_meta.get("strike"),
-                    "option_type": bp_meta.get("option_type"),
-                },
-            )
-
-        all_idents = sorted(set(expected_by_ident.keys()) | set(broker_by_ident.keys()))
-        mismatches: List[Dict[str, Any]] = []
-        external_positions: List[Dict[str, Any]] = []
-        affected_ids: Set[str] = set()
-        for ident in all_idents:
-            local_q = expected_by_ident.get(ident, 0)
-            broker_q = broker_by_ident.get(ident, 0)
-            meta_row = ident_meta.get(ident) or {"identity_key": ident, "symbol": ident}
-            sym_u = str(meta_row.get("symbol") or ident)
-            if local_q == broker_q:
-                continue
-            is_unowned_external = local_q == 0 and sym_u not in managed_syms
-            if is_unowned_external:
-                external_positions.append(
-                    {
-                        **meta_row,
-                        "broker_qty": broker_q,
-                        "externally_managed": True,
-                        "policy": "tracked_in_account_risk_no_auto_modify",
-                    }
-                )
-                if isolate_external_positions:
-                    continue
-            mismatches.append(
-                {
-                    **meta_row,
-                    "local_qty": local_q,
-                    "broker_qty": broker_q,
-                    "delta": broker_q - local_q,
-                    "externally_managed": is_unowned_external,
-                }
-            )
-            for did in deps_by_ident.get(ident, []):
-                affected_ids.add(did)
-            if not deps_by_ident.get(ident):
-                for rt in target_deps:
-                    affected_ids.add(rt["id"])
-
-        halted_deployments: List[str] = []
-        if mismatches:
-            summary_lines = [
-                f"{m['exchange']}:{m['symbol']}({m['product']}): local={m['local_qty']} vs broker={m['broker_qty']}"
-                for m in mismatches[:5]
-            ]
-            summary_txt = "; ".join(summary_lines)
-            with self._lock:
-                for did in sorted(affected_ids):
-                    rt = self._runtime.get(did)
-                    if not rt:
-                        continue
-                    rt["stop_event"].set()
-                    rt["status"] = "PAUSED"
-                    rt["last_error"] = f"Broker position mismatch: {summary_txt}"
-                    rt["last_note"] = f"HALTED: Broker position mismatch detected ({summary_txt}). Reconcile manually before resuming."
-                    self._persist_deployment_locked(rt)
-                    halted_deployments.append(did)
-
-            if self._watchdog is not None:
-                self._watchdog.report_dimension(
-                    "position_reconciliation",
-                    healthy=False,
-                    error=f"Position mismatch: {summary_txt}",
-                    immediate_degrade=True,
-                )
-
-            self._audit.log(
-                event_type="POSITION_MISMATCH_HALT",
-                actor="reconciler",
-                payload={
-                    "broker": adapter.name,
-                    "mismatches": mismatches,
-                    "external_positions": external_positions,
-                    "halted_deployments": halted_deployments,
-                },
-            )
-            eff_notifier = notifier or self._notifier
-            try:
-                eff_notifier.notify_event(
-                    "POSITION_MISMATCH",
-                    f"Position Mismatch on {adapter.name.upper()} — Live Deployments Halted",
-                    [
-                        *summary_lines,
-                        f"Halted deployments: {', '.join(halted_deployments)}",
-                    ],
-                )
-            except Exception:
-                pass
-            self._refresh_deploy_ws_scope()
-            self._broadcast("deployments:update")
-
-        elif self._watchdog is not None:
-            self._watchdog.report_dimension("position_reconciliation", healthy=True)
-
-        return {
-            "ok": True,
-            "broker": adapter.name,
-            "checked_deployments": len(target_deps),
-            "mismatches": mismatches,
-            "external_positions": external_positions,
-            "halted_deployments": halted_deployments,
-            "reconciled_at_ist": _now_ist(),
-        }
+        return _reconciliation.reconcile_positions(
+            self,
+            deployment_id=deployment_id,
+            broker_adapter=broker_adapter,
+            notifier=notifier,
+            isolate_external_positions=isolate_external_positions,
+        )
 
     def reconcile_startup(self, *, broker_adapter: Optional[BrokerBase] = None) -> Dict[str, Any]:
-        """Run startup order + position reconciliation for any persisted live deployments."""
-        has_live = any(rt["exec_mode"] != "paper" for rt in self._runtime.values())
-        active_live_orders = [
-            o for o in self._oms.list_orders(active_only=True, limit=50) if o.get("exec_mode") != "paper"
-        ]
-        if not has_live and not active_live_orders:
-            return {"ok": True, "skipped": True, "reason": "No persisted live deployments or active live orders."}
-        orders_res = self.reconcile_orders(broker_adapter=broker_adapter)
-        pos_res = self.reconcile_positions(broker_adapter=broker_adapter)
-        return {"ok": True, "orders": orders_res, "positions": pos_res}
+        return _reconciliation.reconcile_startup(self, broker_adapter=broker_adapter)
+
 
     # ── OMS Order Cancellation & Kill-Switch Emergency Handler ───────────
 
@@ -4374,10 +3683,31 @@ class DeploymentManager:
                 raise ValueError(f"Deployment '{deployment_id}' not found.")
             return {"ok": True, "deployment": self._serialize_deployment_locked(rt, trades, dep_orders)}
 
-    def list_deployments(self) -> Dict[str, Any]:
+    def list_deployments(
+        self,
+        *,
+        orders_limit: int = 200,
+        orders_offset: int = 0,
+        trades_limit: int = 200,
+        trades_offset: int = 0,
+    ) -> Dict[str, Any]:
+        eff_orders_limit = max(1, min(1000, int(orders_limit)))
+        eff_orders_offset = max(0, int(orders_offset))
+        eff_trades_limit = max(1, min(1000, int(trades_limit)))
+        eff_trades_offset = max(0, int(trades_offset))
+
         with self._connect() as conn:
+            total_trades_row = conn.execute("SELECT COUNT(*) AS cnt FROM deployment_trades").fetchone()
+            total_trades_count = int(total_trades_row["cnt"] if total_trades_row else 0)
+            dep_trade_counts = {
+                str(r["deployment_id"]): int(r["cnt"])
+                for r in conn.execute(
+                    "SELECT deployment_id, COUNT(*) AS cnt FROM deployment_trades GROUP BY deployment_id"
+                ).fetchall()
+            }
             all_trades = conn.execute(
-                "SELECT * FROM deployment_trades ORDER BY executed_at_ist DESC LIMIT 200"
+                "SELECT * FROM deployment_trades ORDER BY executed_at_ist DESC LIMIT ? OFFSET ?",
+                (eff_trades_limit, eff_trades_offset),
             ).fetchall()
             alert_rows = conn.execute(
                 "SELECT * FROM actionable_alerts ORDER BY created_at_ist DESC LIMIT 60"
@@ -4392,7 +3722,9 @@ class DeploymentManager:
                 for rt_id, rt in self._runtime.items()
             }
 
-        raw_orders = self._oms.list_orders(limit=200)
+        total_orders_count = self._oms.count_orders()
+        active_oms_orders_count = self._oms.count_orders(active_only=True)
+        raw_orders = self._oms.list_orders(limit=eff_orders_limit, offset=eff_orders_offset)
         all_orders: List[Dict[str, Any]] = []
         orders_by_dep: Dict[str, List[Dict[str, Any]]] = {}
         for o in raw_orders:
@@ -4422,13 +3754,15 @@ class DeploymentManager:
         deployments: List[Dict[str, Any]] = []
         with self._lock:
             for rt in sorted(self._runtime.values(), key=lambda x: str(x["created_at_ist"]), reverse=True):
-                deployments.append(
-                    self._serialize_deployment_locked(
-                        rt,
-                        trades_by_dep.get(rt["id"], []),
-                        orders_by_dep.get(rt["id"], []),
-                    )
+                serialized = self._serialize_deployment_locked(
+                    rt,
+                    trades_by_dep.get(rt["id"], []),
+                    orders_by_dep.get(rt["id"], []),
                 )
+                dep_id = rt["id"]
+                if dep_id in dep_trade_counts:
+                    serialized["trades_count"] = max(int(serialized.get("trades_count") or 0), dep_trade_counts[dep_id])
+                deployments.append(serialized)
 
         paper_deps = [d for d in deployments if d["exec_mode"] == "paper"]
         live_deps = [d for d in deployments if d["exec_mode"] != "paper"]
@@ -4444,13 +3778,21 @@ class DeploymentManager:
                 "live_net_pnl": round(sum(d["net_pnl"] for d in live_deps), 2),
                 "total_charges": round(sum(d["total_charges"] for d in deployments), 2),
                 "pending_alerts_count": len(pending_alerts),
-                "active_oms_orders_count": sum(
-                    1 for o in all_orders if str(o.get("status") or "") not in {"FILLED", "CANCELLED", "REJECTED", "EXPIRED"}
-                ),
+                "active_oms_orders_count": active_oms_orders_count,
+                "total_orders_count": total_orders_count,
+                "total_trades_count": total_trades_count,
             },
             "deployments": deployments,
-            "trades": all_trades_list[:200],
-            "orders": all_orders[:200],
+            "trades": all_trades_list,
+            "total_trades_count": total_trades_count,
+            "trades_limit": eff_trades_limit,
+            "trades_offset": eff_trades_offset,
+            "trades_truncated": (eff_trades_offset + len(all_trades_list)) < total_trades_count,
+            "orders": all_orders,
+            "total_orders_count": total_orders_count,
+            "orders_limit": eff_orders_limit,
+            "orders_offset": eff_orders_offset,
+            "orders_truncated": (eff_orders_offset + len(all_orders)) < total_orders_count,
             "alerts": alerts,
             "pending_alerts": pending_alerts,
             "kill_switch": self._kill_switch.status(),

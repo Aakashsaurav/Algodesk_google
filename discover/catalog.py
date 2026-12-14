@@ -178,7 +178,19 @@ def list_discover_catalog(
     mode: Optional[str] = None,
     kind: Optional[str] = None,
 ) -> List[Dict[str, Any]]:
-    items = [dict(x) for x in _DISCOVER_ITEMS]
+    items: List[Dict[str, Any]] = []
+    for raw in _DISCOVER_ITEMS:
+        name_l = str(raw.get("name") or "").strip().lower()
+        if name_l in {"test strategy", "test", "dummy strategy", "untitled"}:
+            continue
+        item = dict(raw)
+        item.setdefault("illustrative_template", True)
+        item.setdefault("template_badge", "Illustrative Template · Backtest Only")
+        item.setdefault(
+            "disclaimer",
+            "Educational template for historical research only — past backtest results do not guarantee future performance.",
+        )
+        items.append(item)
     eff_cat = (category or kind or "").strip().lower()
     if eff_cat and eff_cat != "all":
         items = [x for x in items if x["category"].lower() == eff_cat]

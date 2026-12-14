@@ -202,6 +202,12 @@ class ScannerAlertsManager:
     def _is_sub_due(self, sub: Dict[str, Any], now_dt: datetime) -> bool:
         if sub.get("status") != "ACTIVE":
             return False
+
+        # Outside unit tests (when real market data is queried), never schedule polls on
+        # weekends or NSE exchange holidays — even for newly created subscriptions.
+        if self._scan_runner is None and not _is_nse_trading_day(now_dt):
+            return False
+
         freq = max(30, min(3600, int(sub.get("frequency_sec") or 60)))
         last_raw = sub.get("last_checked_ist")
         if not last_raw:
@@ -216,15 +222,10 @@ class ScannerAlertsManager:
         if elapsed < freq:
             return False
 
-        # Outside unit tests (when real market data is queried), avoid polling overnight or on
-        # weekends/exchange holidays once a check has already been performed.
+        # Avoid polling repeatedly overnight on trading weekdays once post-close check has run.
         if self._scan_runner is None and not _is_nse_market_hours_ist(now_dt):
-            if not _is_nse_trading_day(now_dt):
-                # Weekend or NSE holiday: never re-poll repeatedly once last_checked_ist exists
-                return False
             if last_dt.date() == now_dt.date() and (last_dt.hour > 15 or (last_dt.hour == 15 and last_dt.minute >= 35)):
                 return False
-            # Allow at most one off-hours refresh every 15 minutes on a trading weekday if no post-close check yet
             if elapsed < 900:
                 return False
         return True
@@ -295,6 +296,7 @@ class ScannerAlertsManager:
         if subscription_id:
             events = [e for e in events if e.get("subscription_id") == subscription_id]
         sliced = events[:200]
+        now_dt = datetime.now(tz=IST_TZ)
         return {
             "ok": True,
             "subscriptions": subs,
@@ -302,6 +304,8 @@ class ScannerAlertsManager:
             "history": sliced,
             "active_count": sum(1 for s in subs if s.get("status") == "ACTIVE"),
             "scheduler_running": bool(self._sched_thread is not None and self._sched_thread.is_alive()),
+            "is_trading_day": _is_nse_trading_day(now_dt),
+            "is_market_hours": _is_nse_market_hours_ist(now_dt),
             "generated_at_ist": _now_ist(),
         }
 
@@ -324,6 +328,9 @@ class ScannerAlertsManager:
 
         now = _now_ist()
         sub_id = str(payload.get("id") or "").strip() or f"sa-{uuid.uuid4().hex[:8]}"
+        default_hysteresis = 2 if self._scan_runner is None else 1
+        raw_hyst = payload.get("exit_hysteresis_scans")
+        exit_hysteresis_scans = max(1, min(10, int(raw_hyst))) if raw_hyst is not None else default_hysteresis
 
         record: Dict[str, Any] = {
             "id": sub_id,
@@ -340,12 +347,16 @@ class ScannerAlertsManager:
             "timeframe": str(payload.get("timeframe") or "1day").strip().lower(),
             "chart_type": str(payload.get("chart_type") or "candlestick").strip().lower(),
             "frequency_sec": max(30, min(3600, int(payload.get("frequency_sec") or 60))),
+            "exit_hysteresis_scans": exit_hysteresis_scans,
             "status": "ACTIVE",
             "last_checked_ist": None,
             "evaluated_bar_ts_ist": None,
             "last_error": None,
             "last_matched_symbols": [],
             "last_matched_count": 0,
+            "exit_miss_counts": {},
+            "seen_bar_alert_keys": [],
+            "stale_symbols_skipped": [],
             "alerts_triggered": 0,
             "created_at_ist": now,
             "updated_at_ist": now,
@@ -357,6 +368,8 @@ class ScannerAlertsManager:
             if existing:
                 record["created_at_ist"] = existing.get("created_at_ist") or now
                 record["last_matched_symbols"] = list(existing.get("last_matched_symbols") or [])
+                record["exit_miss_counts"] = dict(existing.get("exit_miss_counts") or {})
+                record["seen_bar_alert_keys"] = list(existing.get("seen_bar_alert_keys") or [])[-2000:]
                 record["alerts_triggered"] = int(existing.get("alerts_triggered") or 0)
             data["subscriptions"] = [record] + [s for s in data["subscriptions"] if s.get("id") != sub_id]
             self._write_locked(data)
@@ -364,7 +377,6 @@ class ScannerAlertsManager:
         eff_provider = self._resolve_provider(provider)
         self._refresh_alerts_ws_scope(eff_provider)
         if run_initial_scan:
-            self.start_scheduler()
             if async_initial_scan:
                 def _bg_initial() -> None:
                     try:
@@ -380,11 +392,13 @@ class ScannerAlertsManager:
                 t.start()
                 # Wait briefly so cached universes populate immediately before HTTP response returns
                 t.join(timeout=1.5)
+                self.start_scheduler()
             else:
                 try:
                     self.control(sub_id, "scan_now", provider=eff_provider, fetcher=fetcher)
                 except Exception as exc:
                     logger.debug("Initial alert scan for '%s' failed: %s", sub_id, exc)
+                self.start_scheduler()
 
         listed = self.list_alerts()
         latest_sub = next((s for s in listed["subscriptions"] if s.get("id") == sub_id), record)
@@ -397,6 +411,8 @@ class ScannerAlertsManager:
         *,
         provider: Optional[str] = None,
         fetcher: Optional[Callable[..., List[Dict[str, Any]]]] = None,
+        force_off_hours: bool = False,
+        now_dt: Optional[datetime] = None,
     ) -> Dict[str, Any]:
         act = (action or "").strip().lower()
         with self._lock:
@@ -423,12 +439,38 @@ class ScannerAlertsManager:
             if act == "clear_history":
                 data["events"] = [e for e in data["events"] if e.get("subscription_id") != subscription_id]
                 sub["alerts_triggered"] = 0
+                sub["seen_bar_alert_keys"] = []
+                sub["exit_miss_counts"] = {}
                 sub["updated_at_ist"] = _now_ist()
                 self._write_locked(data)
                 return {"ok": True, "subscription": sub, **self.list_alerts()}
 
             if act != "scan_now":
                 raise ValueError(f"Unsupported scanner alert action '{action}'.")
+
+            # C-17: Enforce non-trading-day calendar guard on BOTH scheduled and manual Check Now paths.
+            # Bypassed only when caller explicitly passes force_off_hours=True (or offline unit-test hooks
+            # without an explicit now_dt).
+            check_calendar = (self._scan_runner is None and fetcher is None) or (now_dt is not None)
+            eff_now_dt = now_dt or datetime.now(tz=IST_TZ)
+            if check_calendar and not force_off_hours and not _is_nse_trading_day(eff_now_dt):
+                day_label = (
+                    "weekend"
+                    if eff_now_dt.weekday() >= 5
+                    else "NSE exchange holiday"
+                )
+                reason = (
+                    f"NSE market is closed ({day_label}, {eff_now_dt.strftime('%a %Y-%m-%d')}). "
+                    "Live scanner alert checks are paused on non-trading days to prevent stale alerts."
+                )
+                return {
+                    "ok": True,
+                    "skipped": True,
+                    "market_closed": True,
+                    "skipped_reason": reason,
+                    "subscription": sub,
+                    **self.list_alerts(),
+                }
 
             if subscription_id in self._in_flight:
                 return {"ok": True, "skipped": True, "subscription": sub, **self.list_alerts()}
@@ -483,17 +525,35 @@ class ScannerAlertsManager:
                 raise
 
             raw_rows = scan_res.get("results") if scan_res.get("results") is not None else (scan_res.get("rows") or [])
-            matched_rows = [r for r in raw_rows if r.get("matched", True)]
-            matched_by_sym = {str(r.get("symbol", "")).upper(): r for r in matched_rows if r.get("symbol")}
-            evaluated_bar_ts = scan_res.get("evaluated_bar_ts_ist")
+            all_rows_by_sym = {
+                str(r.get("symbol", "")).upper(): r
+                for r in raw_rows
+                if isinstance(r, dict) and r.get("symbol")
+            }
+            evaluated_bar_ts = str(scan_res.get("evaluated_bar_ts_ist") or "").strip() or None
             if not evaluated_bar_ts:
                 for r in raw_rows:
                     cand_ts = str(r.get("last_ts") or r.get("last_ts_ist") or "").strip()
                     if cand_ts and (not evaluated_bar_ts or cand_ts > evaluated_bar_ts):
                         evaluated_bar_ts = cand_ts
 
+            eval_date = evaluated_bar_ts[:10] if evaluated_bar_ts and len(evaluated_bar_ts) >= 10 else ""
+            matched_by_sym: Dict[str, Dict[str, Any]] = {}
+            stale_symbols_skipped: List[str] = []
+            for r in raw_rows:
+                if not isinstance(r, dict) or not r.get("symbol") or not r.get("matched", True):
+                    continue
+                sym = str(r.get("symbol", "")).upper()
+                row_bar_ts = str(r.get("last_ts") or r.get("last_ts_ist") or "").strip()
+                # C-17: Do not fire alerts on symbols whose latest bar is stale from an earlier trading session
+                if eval_date and len(row_bar_ts) >= 10 and row_bar_ts[:10] < eval_date:
+                    stale_symbols_skipped.append(sym)
+                    continue
+                matched_by_sym[sym] = r
+
             now = _now_ist()
             new_events: List[Dict[str, Any]] = []
+            deduped_count = 0
 
             with self._lock:
                 data = self._read_locked()
@@ -504,12 +564,52 @@ class ScannerAlertsManager:
                 prev_syms = set(str(s).upper() for s in (sub.get("last_matched_symbols") or []))
                 cur_syms = set(matched_by_sym.keys())
 
-                entered = sorted(cur_syms - prev_syms)
-                exited = sorted(prev_syms - cur_syms)
+                default_hyst = 2 if self._scan_runner is None else 1
+                exit_hysteresis = max(1, int(sub.get("exit_hysteresis_scans") or default_hyst))
+                miss_counts: Dict[str, int] = {
+                    str(k).upper(): int(v)
+                    for k, v in (sub.get("exit_miss_counts") or {}).items()
+                    if int(v or 0) > 0
+                }
+                seen_keys_list: List[str] = list(sub.get("seen_bar_alert_keys") or [])
+                seen_keys_set: Set[str] = set(seen_keys_list)
 
-                for sym in entered:
+                def _record_bar_key(key: str) -> None:
+                    if key not in seen_keys_set:
+                        seen_keys_set.add(key)
+                        seen_keys_list.append(key)
+
+                # Reset miss count for any symbol currently matching
+                for sym in cur_syms:
+                    miss_counts.pop(sym, None)
+
+                entered_candidates = sorted(cur_syms - prev_syms)
+                missing_prev = sorted(prev_syms - cur_syms)
+
+                # Apply exit hysteresis: a symbol must miss `exit_hysteresis` consecutive checks before exiting
+                retained_by_hysteresis: Set[str] = set()
+                confirmed_exited: List[str] = []
+                for sym in missing_prev:
+                    misses = miss_counts.get(sym, 0) + 1
+                    if misses < exit_hysteresis:
+                        miss_counts[sym] = misses
+                        retained_by_hysteresis.add(sym)
+                    else:
+                        miss_counts.pop(sym, None)
+                        confirmed_exited.append(sym)
+
+                effective_matched = set(cur_syms) | retained_by_hysteresis
+
+                for sym in entered_candidates:
                     row = matched_by_sym[sym]
-                    row_bar_ts = str(row.get("last_ts") or row.get("last_ts_ist") or evaluated_bar_ts or "")
+                    row_bar_ts = str(row.get("last_ts") or row.get("last_ts_ist") or evaluated_bar_ts or "").strip()
+                    # C-17: One alert per (symbol, bar_ts) prevents flapping/duplicates on the same bar
+                    if row_bar_ts:
+                        bar_sym_key = f"{sym}|{row_bar_ts}"
+                        if bar_sym_key in seen_keys_set:
+                            deduped_count += 1
+                            continue
+                        _record_bar_key(bar_sym_key)
                     new_events.append(
                         {
                             "id": f"sae-{uuid.uuid4().hex[:8]}",
@@ -524,24 +624,44 @@ class ScannerAlertsManager:
                             "signal": str(row.get("signal") or "MATCH"),
                             "timeframe": str(sub.get("timeframe") or "1day"),
                             "bar_ts_ist": row_bar_ts or None,
+                            "evaluated_bar_ts_ist": evaluated_bar_ts,
+                            "off_hours_manual": bool(force_off_hours),
                             "ts_ist": now,
                         }
                     )
-                for sym in exited:
+
+                for sym in confirmed_exited:
+                    exit_row = all_rows_by_sym.get(sym) or {}
+                    exit_bar_ts = str(
+                        exit_row.get("last_ts")
+                        or exit_row.get("last_ts_ist")
+                        or evaluated_bar_ts
+                        or ""
+                    ).strip()
+                    if exit_bar_ts:
+                        bar_sym_key = f"{sym}|{exit_bar_ts}"
+                        if bar_sym_key in seen_keys_set:
+                            # Same bar already emitted an alert for this symbol -> suppress intrabar flap
+                            deduped_count += 1
+                            effective_matched.add(sym)
+                            continue
+                        _record_bar_key(bar_sym_key)
                     new_events.append(
                         {
                             "id": f"sae-{uuid.uuid4().hex[:8]}",
                             "subscription_id": subscription_id,
                             "scanner_name": sub["name"],
                             "symbol": sym,
-                            "exchange": str(sub.get("exchange") or "NSE"),
+                            "exchange": str(exit_row.get("exchange") or sub.get("exchange") or "NSE"),
                             "transition": "EXITED",
-                            "ltp": 0.0,
-                            "change_pct": 0.0,
-                            "volume": 0,
+                            "ltp": float(exit_row.get("ltp") or exit_row.get("close") or 0.0),
+                            "change_pct": float(exit_row.get("change_pct") or 0.0),
+                            "volume": int(exit_row.get("volume") or 0),
                             "signal": "EXIT",
                             "timeframe": str(sub.get("timeframe") or "1day"),
-                            "bar_ts_ist": evaluated_bar_ts or None,
+                            "bar_ts_ist": exit_bar_ts or None,
+                            "evaluated_bar_ts_ist": evaluated_bar_ts,
+                            "off_hours_manual": bool(force_off_hours),
                             "ts_ist": now,
                         }
                     )
@@ -549,8 +669,12 @@ class ScannerAlertsManager:
                 sub["last_checked_ist"] = now
                 sub["evaluated_bar_ts_ist"] = evaluated_bar_ts
                 sub["last_error"] = None
-                sub["last_matched_symbols"] = sorted(cur_syms)
-                sub["last_matched_count"] = len(cur_syms)
+                sub["last_matched_symbols"] = sorted(effective_matched)
+                sub["last_matched_count"] = len(effective_matched)
+                sub["exit_hysteresis_scans"] = exit_hysteresis
+                sub["exit_miss_counts"] = miss_counts
+                sub["seen_bar_alert_keys"] = seen_keys_list[-2000:]
+                sub["stale_symbols_skipped"] = sorted(set(stale_symbols_skipped))[:50]
                 sub["alerts_triggered"] = int(sub.get("alerts_triggered") or 0) + len(new_events)
                 sub["updated_at_ist"] = now
 
@@ -560,7 +684,9 @@ class ScannerAlertsManager:
             return {
                 "ok": True,
                 "new_events_count": len(new_events),
-                "matched_count": len(matched_by_sym),
+                "deduped_count": deduped_count,
+                "stale_symbols_skipped": sorted(set(stale_symbols_skipped)),
+                "matched_count": len(effective_matched),
                 "evaluated_bar_ts_ist": evaluated_bar_ts,
                 "subscription": sub,
                 **self.list_alerts(),

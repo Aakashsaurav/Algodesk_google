@@ -611,19 +611,16 @@ def _fetch_live_quotes_upstox(symbols: List[Any], timeout: float = 4.5) -> Dict[
             else 0.0
         )
 
-        ts_ms = live_ohlc.get("ts") or item.get("timestamp")
-        source_ts: Optional[str] = None
-        if ts_ms:
-            try:
-                v_ts = float(ts_ms)
-                ep = v_ts / 1000.0 if v_ts > 1_000_000_000_000 else v_ts
-                if ep > 1_000_000_000:
-                    source_ts = datetime.fromtimestamp(ep, tz=timezone.utc).astimezone(IST_TZ).isoformat(timespec="seconds")
-            except Exception:
-                try:
-                    source_ts = str(ts_ms)
-                except Exception:
-                    source_ts = None
+        from core.broker_ws import pick_best_exchange_timestamp_ist
+
+        source_ts, ts_is_eod = pick_best_exchange_timestamp_ist(
+            [
+                item.get("last_trade_time"),
+                item.get("ltt"),
+                item.get("timestamp"),
+                live_ohlc.get("ts"),
+            ]
+        )
 
         depth = item.get("depth") or {}
         buys = depth.get("buy") or []
@@ -681,6 +678,7 @@ def _fetch_live_quotes_upstox(symbols: List[Any], timeout: float = 4.5) -> Dict[
             "execution_grade": True,
             "feed_quality": "exchange_realtime",
             "source_timestamp_ist": source_ts,
+            "timestamp_is_eod": ts_is_eod,
             "received_at_ist": now_ist,
             "note": "",
             "ts_ist": source_ts or now_ist,
@@ -818,8 +816,11 @@ def _fetch_live_quotes_zerodha(symbols: List[Any], timeout: float = 4.5) -> Dict
         ]
         bid = round(bids_norm[0]["price"], 2) if (bids_norm and bids_norm[0]["price"] > 0) else None
         ask = round(asks_norm[0]["price"], 2) if (asks_norm and asks_norm[0]["price"] > 0) else None
-        raw_zts = item.get("timestamp") or item.get("last_trade_time")
-        z_source_ts: Optional[str] = str(raw_zts).strip() if raw_zts else None
+        from core.broker_ws import pick_best_exchange_timestamp_ist
+
+        z_source_ts, z_ts_is_eod = pick_best_exchange_timestamp_ist(
+            [item.get("last_trade_time"), item.get("timestamp")]
+        )
         depth_payload = (
             {
                 "symbol": sym,
@@ -861,6 +862,7 @@ def _fetch_live_quotes_zerodha(symbols: List[Any], timeout: float = 4.5) -> Dict
             "execution_grade": True,
             "feed_quality": "exchange_realtime",
             "source_timestamp_ist": z_source_ts,
+            "timestamp_is_eod": z_ts_is_eod,
             "received_at_ist": now_ist,
             "note": "",
             "ts_ist": z_source_ts or now_ist,
@@ -1932,6 +1934,55 @@ class HotStandbyFeedManager:
                     d["transport"] = "broker_websocket"
                 slots_out.append(d)
 
+            from core.calendar import is_exchange_holiday, is_market_open, is_trading_day
+            from core.broker_ws import parse_exchange_timestamp_ist
+
+            now_dt_ist = datetime.now(tz=IST_TZ)
+            sub_exchanges = {
+                str(s.get("exchange") or "NSE").strip().upper()
+                for s in self._subscriptions
+                if isinstance(s, dict)
+            } or {"NSE"}
+            market_open_now = any(is_market_open(now_dt_ist, exchange=ex) for ex in sub_exchanges)
+            if market_open_now:
+                market_session_label = "Market Open"
+            elif now_dt_ist.weekday() >= 5:
+                market_session_label = "Market Closed (Weekend)"
+            elif all(is_exchange_holiday(now_dt_ist.date(), exchange=ex) for ex in sub_exchanges):
+                market_session_label = "Market Closed (Exchange Holiday)"
+            elif not any(is_trading_day(now_dt_ist.date(), exchange=ex) for ex in sub_exchanges):
+                market_session_label = "Market Closed"
+            else:
+                market_session_label = "Market Closed (After Hours)"
+
+            latest_exch_iso: Optional[str] = None
+            latest_exch_dt: Optional[datetime] = None
+            for qrow in ordered_quotes:
+                cand_iso, _ = parse_exchange_timestamp_ist(qrow.get("source_timestamp_ist") or qrow.get("ts_ist"))
+                if cand_iso:
+                    try:
+                        cand_dt = datetime.fromisoformat(cand_iso)
+                        if latest_exch_dt is None or cand_dt > latest_exch_dt:
+                            latest_exch_dt = cand_dt
+                            latest_exch_iso = cand_iso
+                    except Exception:
+                        pass
+            exch_age_sec: Optional[float] = (
+                round(max(0.0, (now_dt_ist - latest_exch_dt).total_seconds()), 1)
+                if latest_exch_dt is not None
+                else None
+            )
+            if not market_open_now:
+                feed_freshness = "market_closed"
+            elif active_ws_connected and exch_age_sec is not None and exch_age_sec <= 30.0:
+                feed_freshness = "live"
+            elif exch_age_sec is not None and exch_age_sec <= 60.0:
+                feed_freshness = "live"
+            elif ordered_quotes:
+                feed_freshness = "stale"
+            else:
+                feed_freshness = "offline"
+
             return {
                 "primary_feed": self._primary_id,
                 "active_feed": self._active_feed_id,
@@ -1940,6 +1991,11 @@ class HotStandbyFeedManager:
                 "broker_ws_subscribed_count": int(active_ws_st.get("subscribed_count") or 0),
                 "broker_ws_ticks": int(active_ws_st.get("ticks_received") or 0),
                 "broker_ws_error": str(active_ws_st.get("last_error") or ""),
+                "market_open": market_open_now,
+                "market_session_label": market_session_label,
+                "feed_freshness": feed_freshness,
+                "latest_exchange_ts_ist": latest_exch_iso,
+                "exchange_tick_age_sec": exch_age_sec,
                 "in_failover": self._active_feed_id != self._primary_id,
                 "forced_failover": self._forced_failover,
                 "failover_count": self._failover_count,

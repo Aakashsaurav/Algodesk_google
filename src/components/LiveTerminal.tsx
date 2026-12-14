@@ -95,6 +95,8 @@ export interface LiveQuoteRow {
   direction?: 'up' | 'down' | 'flat';
   tick_seq?: number;
   note?: string;
+  source_timestamp_ist?: string | null;
+  timestamp_is_eod?: boolean;
   ts_ist: string | null;
   history?: LiveTickPoint[];
 }
@@ -120,6 +122,11 @@ export interface FeedManagerPayload {
   broker_ws_subscribed_count?: number;
   broker_ws_ticks?: number;
   broker_ws_error?: string;
+  market_open?: boolean;
+  market_session_label?: string;
+  feed_freshness?: 'live' | 'market_closed' | 'stale' | 'offline' | string;
+  latest_exchange_ts_ist?: string | null;
+  exchange_tick_age_sec?: number | null;
   in_failover: boolean;
   forced_failover: boolean;
   failover_count: number;
@@ -188,14 +195,17 @@ function fmtInt(val: number | null | undefined): string {
   return Math.round(val).toLocaleString('en-IN');
 }
 
-function fmtShortTime(ts: string | null | undefined): string {
+function fmtShortTime(ts: string | null | undefined, withIstSuffix = false): string {
   if (!ts) return '—';
-  const match = ts.match(/^(\d{4}-\d{2}-\d{2})T(\d{2}:\d{2}:\d{2})/);
+  const match = ts.match(/^(\d{4}-\d{2}-\d{2})[T ](\d{2}:\d{2}:\d{2})/);
   if (match) {
     if (match[2] === '00:00:00') {
       return `${match[1]} EOD`;
     }
-    return match[2];
+    return withIstSuffix ? `${match[2]} IST` : match[2];
+  }
+  if (/^\d{4}-\d{2}-\d{2}$/.test(ts.trim())) {
+    return `${ts.trim()} EOD`;
   }
   return ts.slice(0, 19);
 }
@@ -789,7 +799,28 @@ export function LiveTerminal({ onNavigateHome }: LiveTerminalProps) {
   const statusMeta = useMemo(() => {
     const brokerWsUp = Boolean(feedState?.broker_ws_connected || feedState?.active_transport === 'broker_websocket');
     const isRestFallback = feedState?.active_transport === 'rest_fallback';
+    const marketOpen = feedState?.market_open;
+    const freshness = feedState?.feed_freshness;
+    const sessionLabel = feedState?.market_session_label || 'Market Closed';
+
+    if (wsStatus === 'paused') return { label: 'Stream Paused', dot: 'bg-slate-500' };
+    if (wsStatus === 'reconnecting') return { label: 'Reconnecting...', dot: 'bg-amber-500' };
+
+    if (marketOpen === false || freshness === 'market_closed') {
+      return {
+        label: brokerWsUp ? `${sessionLabel} · WS Standby` : `${sessionLabel} · Last Close`,
+        dot: 'bg-slate-400',
+      };
+    }
+
     if (wsStatus === 'ws_open') {
+      if (freshness === 'stale') {
+        const ageTxt =
+          feedState?.exchange_tick_age_sec != null
+            ? ` (${Math.round(feedState.exchange_tick_age_sec)}s old)`
+            : '';
+        return { label: `Feed Stale${ageTxt}`, dot: 'bg-amber-500' };
+      }
       if (brokerWsUp) {
         return { label: 'Broker WS Live', dot: 'bg-emerald-500 shadow-[0_0_8px_rgba(16,185,129,0.75)]' };
       }
@@ -799,10 +830,16 @@ export function LiveTerminal({ onNavigateHome }: LiveTerminalProps) {
       return { label: 'WebSocket Connected', dot: 'bg-emerald-600 shadow-[0_0_8px_rgba(22,163,74,0.75)]' };
     }
     if (wsStatus === 'sse_open') return { label: 'EventStream Active', dot: 'bg-emerald-600' };
-    if (wsStatus === 'paused') return { label: 'Stream Paused', dot: 'bg-slate-500' };
-    if (wsStatus === 'reconnecting') return { label: 'Reconnecting...', dot: 'bg-amber-500' };
     return { label: 'Connecting Socket...', dot: 'bg-amber-500' };
-  }, [wsStatus, feedState?.broker_ws_connected, feedState?.active_transport]);
+  }, [
+    wsStatus,
+    feedState?.broker_ws_connected,
+    feedState?.active_transport,
+    feedState?.market_open,
+    feedState?.market_session_label,
+    feedState?.feed_freshness,
+    feedState?.exchange_tick_age_sec,
+  ]);
 
   return (
     <div className="min-h-screen bg-[#0b1120] text-slate-100">
@@ -1586,7 +1623,8 @@ export function LiveTerminal({ onNavigateHome }: LiveTerminalProps) {
                   </h3>
                   {selectedQuote && (
                     <span className="text-xs text-slate-400">
-                      {selectedQuote.instrument_type || 'EQUITY'} · Feed {(selectedQuote.source || '').toUpperCase()} · {fmtShortTime(selectedQuote.ts_ist)} IST
+                      {selectedQuote.instrument_type || 'EQUITY'} · Feed {(selectedQuote.source || '').toUpperCase()} ·{' '}
+                      {fmtShortTime(selectedQuote.source_timestamp_ist || selectedQuote.ts_ist, true)}
                     </span>
                   )}
                 </div>
@@ -1777,7 +1815,12 @@ export function LiveTerminal({ onNavigateHome }: LiveTerminalProps) {
                           <div className="space-y-2 font-mono text-[11px] tabular-nums">
                             <div className="flex flex-wrap items-center justify-between gap-2 text-[10px] text-slate-400">
                               <span>
-                                Levels: <strong className="text-slate-200">{rows}</strong>
+                                Levels: <strong className="text-slate-200">{rows} / {depthLevels}</strong>
+                                {rows < depthLevels && (
+                                  <span className="ml-1 text-amber-300/90">
+                                    (exchange sent {rows} active)
+                                  </span>
+                                )}
                                 {activeDepth.source ? ` · ${activeDepth.source.toUpperCase()}` : ''}
                               </span>
                               <span>

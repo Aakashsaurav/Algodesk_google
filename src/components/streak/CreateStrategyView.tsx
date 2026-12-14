@@ -122,7 +122,10 @@ export function CreateStrategyView({
   const [initialCapital, setInitialCapital] = useState(500000);
   const [capitalPerTrade, setCapitalPerTrade] = useState(100000);
   const [maxOpenPositions, setMaxOpenPositions] = useState(5);
-  const [chargesProfile, setChargesProfile] = useState('zerodha');
+  const [chargesProfile, setChargesProfile] = useState<string>(() => {
+    const p = (meta?.default_charges_profile || meta?.selections?.trading_broker || meta?.selections?.trading_connection || 'zerodha').toLowerCase();
+    return p === 'upstox' ? 'upstox' : 'zerodha';
+  });
   const [segment, setSegment] = useState('equity_delivery');
   const [holdingType, setHoldingType] = useState<'MIS' | 'CNC'>('CNC');
   const [strategyCycle, setStrategyCycle] = useState<string>('');

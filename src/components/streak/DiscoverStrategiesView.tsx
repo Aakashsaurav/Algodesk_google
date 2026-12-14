@@ -78,9 +78,18 @@ export function DiscoverStrategiesView({
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const [deletingId, setDeletingId] = useState<string | null>(null);
 
+  const defaultChargesProfile = useMemo(() => {
+    const p = (meta.default_charges_profile || meta.selections?.trading_broker || meta.selections?.trading_connection || 'zerodha').toLowerCase();
+    return p === 'upstox' ? 'upstox' : 'zerodha';
+  }, [meta.default_charges_profile, meta.selections?.trading_broker, meta.selections?.trading_connection]);
+
   const allStrategies = useMemo<UnifiedStrategyItem[]>(() => {
+    const isDummyPlaceholder = (name: string) => {
+      const norm = name.trim().toLowerCase();
+      return norm === 'test strategy' || norm === 'test' || norm === 'dummy strategy' || norm === 'untitled strategy';
+    };
     const visuals: UnifiedStrategyItem[] = (meta.visual_rules || [])
-      .filter((r) => r.kind === 'strategy')
+      .filter((r) => r.kind === 'strategy' && !isDummyPlaceholder(r.name || ''))
       .map((r) => {
         const tf = r.timeframe || '1day';
         const isIntraday = tf.includes('minute') || r.segment === 'equity_intraday';
@@ -203,7 +212,7 @@ export function DiscoverStrategiesView({
         trail_step_pct: typeof cfg.trail_step_pct === 'number' ? cfg.trail_step_pct : 0,
         intraday_square_off_time:
           typeof cfg.intraday_square_off_time === 'string' ? cfg.intraday_square_off_time : undefined,
-        charges_profile: 'zerodha',
+        charges_profile: defaultChargesProfile,
         segment: item.segment,
       };
       const res = await apiFetch('/api/streak/backtest', {
@@ -219,7 +228,7 @@ export function DiscoverStrategiesView({
     } finally {
       setLoadingKey(null);
     }
-  }, []);
+  }, [defaultChargesProfile]);
 
   useEffect(() => {
     if (selected && !selectedKey) {
@@ -427,8 +436,11 @@ export function DiscoverStrategiesView({
                 <div className="min-w-0">
                   <div className="flex flex-wrap items-center gap-2">
                     <h3 className="text-lg font-bold text-slate-100">{selected.name}</h3>
+                    <span className="inline-flex items-center rounded border border-amber-700/60 bg-amber-950/35 px-2 py-0.5 font-mono text-[10px] font-semibold uppercase tracking-wide text-amber-300">
+                      Illustrative Template · Backtest Only
+                    </span>
                     <span className="font-mono text-xs text-slate-400">
-                      · {selected.timeframe} · {selected.engine === 'python' ? 'Python (.py)' : 'Visual'}
+                      · {selected.timeframe} · {selected.engine === 'python' ? 'Python (.py)' : 'Visual'} · Cost: {defaultChargesProfile.toUpperCase()}
                     </span>
                   </div>
                   <p className="mt-0.5 text-xs text-slate-400">{selected.description}</p>

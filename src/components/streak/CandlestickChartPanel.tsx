@@ -191,6 +191,14 @@ export function CandlestickChartPanel({
   const [enabledIndicators, setEnabledIndicators] = useState<Record<string, boolean>>({});
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
+  const [dataSourceMeta, setDataSourceMeta] = useState<{
+    source: string;
+    timeframe: string;
+    adjustmentMode: string;
+    isSynthetic: boolean;
+    isStale: boolean;
+    latestBarDate: string;
+  } | null>(null);
   // Default overlays used ONLY when no backtestRunId is provided (e.g. Create Strategy preview)
   const [showEma20, setShowEma20] = useState(true);
   const [showEma50, setShowEma50] = useState(false);
@@ -206,6 +214,7 @@ export function CandlestickChartPanel({
   const barsLenRef = useRef(0);
   const wheelPanAccumRef = useRef(0);
   const lastRunIdRef = useRef<string | undefined>(undefined);
+  const fetchSeqRef = useRef(0);
   const dragRef = useRef<{
     pointerId: number;
     startClientX: number;
@@ -233,16 +242,28 @@ export function CandlestickChartPanel({
     async (sym: string, tf: string, forceDownload = false) => {
       const clean = sym.trim().toUpperCase();
       if (!clean) return;
+      const reqId = ++fetchSeqRef.current;
       setLoading(true);
       setError('');
+
+      const isBarDateStale = (dateStr: string): boolean => {
+        if (!dateStr || !/^\d{4}-\d{2}-\d{2}/.test(dateStr)) return false;
+        const barMs = Date.parse(`${dateStr.slice(0, 10)}T00:00:00Z`);
+        if (Number.isNaN(barMs)) return false;
+        const ageDays = (Date.now() - barMs) / 86400_000;
+        return ageDays > 5;
+      };
+
       try {
         // When viewing a backtest result, load the exact backtest candles + strategy indicators first
         if (backtestRunId) {
           const chartRes = await apiFetch(
             `/api/streak/backtest/${encodeURIComponent(backtestRunId)}/chart?symbol=${encodeURIComponent(clean)}&limit=${MAX_LOADED_BARS}`
           );
+          if (reqId !== fetchSeqRef.current) return;
           if (chartRes.ok) {
             const chartBody = await chartRes.json();
+            if (reqId !== fetchSeqRef.current) return;
             if (Array.isArray(chartBody.bars) && chartBody.bars.length > 0) {
               const loadedBars: OhlcvBar[] = chartBody.bars;
               const loadedInds: StrategyIndicatorSeries[] = Array.isArray(chartBody.indicators)
@@ -254,7 +275,17 @@ export function CandlestickChartPanel({
               const loadedOrderMarkers: ChartOrderMarker[] = Array.isArray(chartBody.order_markers)
                 ? chartBody.order_markers
                 : [];
+              const lastBar = loadedBars[loadedBars.length - 1];
+              const lastDate = String(lastBar?.trade_date || lastBar?.ts_ist?.slice(0, 10) || '');
               setBars(loadedBars);
+              setDataSourceMeta({
+                source: String(chartBody.data_source || 'backtest'),
+                timeframe: String(chartBody.timeframe || tf),
+                adjustmentMode: String(chartBody.adjustment_mode || 'split_adjusted'),
+                isSynthetic: Boolean(chartBody.is_synthetic),
+                isStale: false,
+                latestBarDate: lastDate,
+              });
               setStrategyIndicators(loadedInds);
               setChartOrderMarkers(loadedOrderMarkers);
               setSrZones(loadedZones);
@@ -297,31 +328,53 @@ export function CandlestickChartPanel({
           timeframe: tf,
           view: 'full',
           limit: String(MAX_LOADED_BARS),
+          tail: 'true',
         });
         if (paddedFrom) params.set('from_date', paddedFrom);
         if (toDate) params.set('to_date', toDate);
 
+        let cachedFallback: { rows: OhlcvBar[]; body: Record<string, unknown> } | null = null;
         if (!forceDownload) {
           const recRes = await apiFetch(`/api/data/records?${params.toString()}`);
+          if (reqId !== fetchSeqRef.current) return;
           if (recRes.ok) {
             const recBody = await recRes.json();
+            if (reqId !== fetchSeqRef.current) return;
             if (Array.isArray(recBody.rows) && recBody.rows.length >= 5) {
               const loaded: OhlcvBar[] =
                 recBody.rows.length > MAX_LOADED_BARS
                   ? recBody.rows.slice(-MAX_LOADED_BARS)
                   : recBody.rows;
-              setBars(loaded);
-              setViewRange(computeDefaultRange(loaded.length));
-              setHoverIdx(null);
-              setLoading(false);
-              return;
+              const lastDate = String(
+                recBody.latest_bar_date ||
+                  loaded[loaded.length - 1]?.trade_date ||
+                  loaded[loaded.length - 1]?.ts_ist?.slice(0, 10) ||
+                  ''
+              );
+              const stale = !toDate && isBarDateStale(lastDate);
+              if (!stale) {
+                setBars(loaded);
+                setDataSourceMeta({
+                  source: String(recBody.data_source || recBody.storage_backend || 'local_cache'),
+                  timeframe: String(recBody.timeframe || tf),
+                  adjustmentMode: String(recBody.adjustment_mode || 'raw'),
+                  isSynthetic: Boolean(recBody.is_synthetic),
+                  isStale: false,
+                  latestBarDate: lastDate,
+                });
+                setViewRange(computeDefaultRange(loaded.length));
+                setHoverIdx(null);
+                setLoading(false);
+                return;
+              }
+              cachedFallback = { rows: loaded, body: recBody };
             }
           }
         }
 
-        // Gap-only download if not yet cached locally
+        // Gap-only download if not cached locally or if cached preview bars are stale (>5 days old)
         const toIso = toDate || new Date().toISOString().slice(0, 10);
-        const lookbackMs = tf.includes('minute') ? 35 * 86400_000 : 180 * 86400_000;
+        const lookbackMs = tf.includes('minute') ? 35 * 86400_000 : 365 * 86400_000;
         const fromIso = fromDate || new Date(Date.now() - lookbackMs).toISOString().slice(0, 10);
         const dlRes = await apiFetch('/api/data/download', {
           method: 'POST',
@@ -334,27 +387,70 @@ export function CandlestickChartPanel({
             to_date: toIso,
           }),
         });
+        if (reqId !== fetchSeqRef.current) return;
         const dlBody = await dlRes.json().catch(() => ({}));
-        if (!dlRes.ok) throw new Error(dlBody.detail || `Could not load ${clean} candles.`);
+        if (!dlRes.ok) {
+          if (cachedFallback) {
+            const lastDate = String(
+              cachedFallback.body.latest_bar_date ||
+                cachedFallback.rows[cachedFallback.rows.length - 1]?.trade_date ||
+                ''
+            );
+            setBars(cachedFallback.rows);
+            setDataSourceMeta({
+              source: String(cachedFallback.body.data_source || 'local_cache'),
+              timeframe: String(cachedFallback.body.timeframe || tf),
+              adjustmentMode: String(cachedFallback.body.adjustment_mode || 'raw'),
+              isSynthetic: Boolean(cachedFallback.body.is_synthetic),
+              isStale: true,
+              latestBarDate: lastDate,
+            });
+            setViewRange(computeDefaultRange(cachedFallback.rows.length));
+            setHoverIdx(null);
+            setLoading(false);
+            return;
+          }
+          throw new Error(dlBody.detail || `Could not load ${clean} candles.`);
+        }
 
         const recRes2 = await apiFetch(`/api/data/records?${params.toString()}`);
+        if (reqId !== fetchSeqRef.current) return;
         const recBody2 = await recRes2.json().catch(() => ({}));
+        if (reqId !== fetchSeqRef.current) return;
         const loaded2: OhlcvBar[] = Array.isArray(recBody2.rows)
           ? recBody2.rows.length > MAX_LOADED_BARS
             ? recBody2.rows.slice(-MAX_LOADED_BARS)
             : recBody2.rows
           : [];
+        const lastDate2 = String(
+          recBody2.latest_bar_date ||
+            loaded2[loaded2.length - 1]?.trade_date ||
+            loaded2[loaded2.length - 1]?.ts_ist?.slice(0, 10) ||
+            ''
+        );
         setBars(loaded2);
+        setDataSourceMeta({
+          source: String(recBody2.data_source || recBody2.storage_backend || 'local_cache'),
+          timeframe: String(recBody2.timeframe || tf),
+          adjustmentMode: String(recBody2.adjustment_mode || 'raw'),
+          isSynthetic: Boolean(recBody2.is_synthetic),
+          isStale: !toDate && isBarDateStale(lastDate2),
+          latestBarDate: lastDate2,
+        });
         setViewRange(computeDefaultRange(loaded2.length));
         setHoverIdx(null);
       } catch (err) {
+        if (reqId !== fetchSeqRef.current) return;
         setError(err instanceof Error ? err.message : 'Unable to load chart candles.');
         setBars([]);
+        setDataSourceMeta(null);
         setStrategyIndicators([]);
         setUsingStrategyIndicators(false);
         setViewRange({ start: 0, end: 0 });
       } finally {
-        setLoading(false);
+        if (reqId === fetchSeqRef.current) {
+          setLoading(false);
+        }
       }
     },
     [backtestRunId, exchange, fromDate, toDate, computeDefaultRange]
@@ -1680,7 +1776,23 @@ export function CandlestickChartPanel({
               </div>
             )}
 
-            {/* Compact interactive status footer */}
+            {/* Compact interactive status footer with data-source provenance (C-18) */}
+            {dataSourceMeta && (dataSourceMeta.isSynthetic || dataSourceMeta.isStale) && (
+              <div className="flex flex-wrap items-center justify-between gap-2 border-t border-amber-900/60 bg-amber-950/35 px-3 py-1.5 text-[11px] text-amber-200">
+                <span>
+                  {dataSourceMeta.isSynthetic
+                    ? `Synthetic / sample preview data (${dataSourceMeta.source}). Connect a live market data provider before building rules.`
+                    : `Cached preview data ends ${dataSourceMeta.latestBarDate || 'earlier'} (>5 days old). Click refresh to pull latest real bars.`}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => void fetchBars(activeSymbol, timeframe, true)}
+                  className="rounded border border-amber-600/70 bg-amber-900/40 px-2 py-0.5 font-mono text-[10px] font-semibold text-amber-100 hover:bg-amber-800/60"
+                >
+                  Refresh Latest
+                </button>
+              </div>
+            )}
             <div className="flex flex-wrap items-center justify-between gap-2 border-t border-slate-800/80 bg-[#0b1120] px-3 py-1.5 font-mono text-[10px] text-slate-500">
               <span>
                 Bars {clampedStart + 1}–{clampedEnd} of {bars.length}
@@ -1690,6 +1802,14 @@ export function CandlestickChartPanel({
                     {(visibleBars[0].trade_date || visibleBars[0].ts_ist.slice(0, 10))} →{' '}
                     {(visibleBars[visibleBars.length - 1].trade_date ||
                       visibleBars[visibleBars.length - 1].ts_ist.slice(0, 10))}
+                  </>
+                )}
+                {dataSourceMeta && (
+                  <>
+                    {' · '}
+                    <span className={dataSourceMeta.isSynthetic || dataSourceMeta.isStale ? 'text-amber-400' : 'text-sky-400/90'}>
+                      {dataSourceMeta.timeframe} · Source: {dataSourceMeta.source.toUpperCase()} ({dataSourceMeta.adjustmentMode})
+                    </span>
                   </>
                 )}
               </span>

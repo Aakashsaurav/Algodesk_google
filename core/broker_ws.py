@@ -481,17 +481,112 @@ def _decode_upstox_feed_entry(buf: bytes) -> Dict[str, Any]:
     return {}
 
 
+def parse_exchange_timestamp_ist(raw: Any) -> Tuple[Optional[str], bool]:
+    """
+    Canonical exchange timestamp parser (C-16).
+    Accepts epoch seconds / ms / us / ns (int, float, or numeric string),
+    `datetime`, or ISO-8601 / space-separated strings (UTC `Z`, explicit offset,
+    or naive IST). Rejects zero, negative, or pre-2000 bogus epochs.
+
+    Returns `(iso_ist_or_none, is_eod_midnight)`.
+    """
+    if raw is None or raw == "":
+        return None, False
+
+    min_valid_epoch = 946_684_800.0  # 2000-01-01T00:00:00Z
+    max_valid_epoch = 4_102_444_800.0  # 2100-01-01T00:00:00Z
+
+    def _finalize(dt_obj: datetime) -> Tuple[Optional[str], bool]:
+        dt_ist = dt_obj.astimezone(IST_TZ) if dt_obj.tzinfo is not None else dt_obj.replace(tzinfo=IST_TZ)
+        ep = dt_ist.timestamp()
+        if ep < min_valid_epoch or ep > max_valid_epoch:
+            return None, False
+        is_midnight = dt_ist.hour == 0 and dt_ist.minute == 0 and dt_ist.second == 0
+        return dt_ist.isoformat(timespec="seconds"), is_midnight
+
+    if isinstance(raw, datetime):
+        return _finalize(raw)
+
+    # Numeric epoch (int / float / numeric string)
+    num_val: Optional[float] = None
+    if isinstance(raw, (int, float)) and not isinstance(raw, bool):
+        num_val = float(raw)
+    elif isinstance(raw, str):
+        s = raw.strip()
+        if not s:
+            return None, False
+        # Pure numeric string?
+        try:
+            num_val = float(s)
+        except ValueError:
+            num_val = None
+        if num_val is None:
+            # Parse ISO-8601 or space-separated datetime or date-only string
+            s_norm = s
+            if s_norm.endswith("Z"):
+                s_norm = s_norm[:-1] + "+00:00"
+            if len(s_norm) == 10 and s_norm[4] == "-" and s_norm[7] == "-":
+                try:
+                    dt_d = datetime.strptime(s_norm, "%Y-%m-%d").replace(tzinfo=IST_TZ)
+                    return dt_d.isoformat(timespec="seconds"), True
+                except ValueError:
+                    return None, False
+            for candidate in (s_norm, s_norm.replace(" ", "T")):
+                try:
+                    return _finalize(datetime.fromisoformat(candidate))
+                except ValueError:
+                    continue
+            for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%dT%H:%M:%S", "%d-%b-%Y %H:%M:%S"):
+                try:
+                    return _finalize(datetime.strptime(s, fmt))
+                except ValueError:
+                    continue
+            return None, False
+
+    if num_val is not None:
+        if num_val <= 0 or not (num_val == num_val):  # reject <=0 and NaN
+            return None, False
+        ep = num_val
+        if ep > 1e17:  # nanoseconds
+            ep = ep / 1e9
+        elif ep > 1e14:  # microseconds
+            ep = ep / 1e6
+        elif ep > 1e11:  # milliseconds
+            ep = ep / 1e3
+        if ep < min_valid_epoch or ep > max_valid_epoch:
+            return None, False
+        try:
+            return _finalize(datetime.fromtimestamp(ep, tz=timezone.utc))
+        except Exception:
+            return None, False
+
+    return None, False
+
+
+def pick_best_exchange_timestamp_ist(candidates: Any) -> Tuple[Optional[str], bool]:
+    """
+    Choose the highest-priority valid exchange timestamp from `candidates`.
+    Prefers genuine intraday non-midnight exchange timestamps over EOD midnight
+    candle timestamps (such as Upstox `live_ohlc.ts` = 00:00:00 IST).
+    """
+    eod_fallback: Optional[str] = None
+    for raw in candidates:
+        iso_ts, is_midnight = parse_exchange_timestamp_ist(raw)
+        if not iso_ts:
+            continue
+        if not is_midnight:
+            return iso_ts, False
+        if eod_fallback is None:
+            eod_fallback = iso_ts
+    if eod_fallback is not None:
+        return eod_fallback, True
+    return None, False
+
+
 def _ms_to_ist(ms_val: Optional[int], *, allow_fallback_now: bool = True) -> Optional[str]:
-    if ms_val and ms_val > 1_000_000_000_000:
-        try:
-            return datetime.fromtimestamp(ms_val / 1000.0, tz=timezone.utc).astimezone(IST_TZ).isoformat(timespec="seconds")
-        except Exception:
-            pass
-    elif ms_val and ms_val > 1_000_000_000:
-        try:
-            return datetime.fromtimestamp(float(ms_val), tz=timezone.utc).astimezone(IST_TZ).isoformat(timespec="seconds")
-        except Exception:
-            pass
+    parsed, _ = parse_exchange_timestamp_ist(ms_val)
+    if parsed:
+        return parsed
     if allow_fallback_now:
         return datetime.now(tz=IST_TZ).isoformat(timespec="seconds")
     return None
@@ -578,8 +673,9 @@ def decode_upstox_feed_response(
         net_chg = (ltp - prev_close) if (prev_close is not None and prev_close > 0) else None
         chg_pct = round((net_chg / prev_close) * 100.0, 2) if (net_chg is not None and prev_close) else 0.0
 
-        ts_ms = ltpc.get("ltt") or current_ts_ms
-        source_ts = _ms_to_ist(ts_ms, allow_fallback_now=False)
+        source_ts, ts_is_eod = pick_best_exchange_timestamp_ist(
+            [ltpc.get("ltt"), current_ts_ms, day_ohlc.get("ts") if isinstance(day_ohlc, dict) else None]
+        )
         received_ts = datetime.now(tz=IST_TZ).isoformat(timespec="seconds")
         tbq = int(data.get("tbq") or sum(b["quantity"] for b in bids_list))
         tsq = int(data.get("tsq") or sum(a["quantity"] for a in asks_list))
@@ -630,6 +726,7 @@ def decode_upstox_feed_response(
             "transport": "broker_websocket",
             "execution_grade": True,
             "source_timestamp_ist": source_ts,
+            "timestamp_is_eod": ts_is_eod,
             "received_at_ist": received_ts,
             "note": "",
             "ts_ist": source_ts or received_ts,
@@ -729,15 +826,14 @@ def decode_zerodha_binary_packets(
             cp_raw = struct.unpack("!I", pkt[40:44])[0] / divisor
             prev_close = round(cp_raw, 2) if cp_raw > 0 else None
 
+            ts_is_eod = False
             if pkt_len >= 184:
                 ltt = struct.unpack("!I", pkt[44:48])[0]
                 oi_val = int(struct.unpack("!I", pkt[48:52])[0])
                 exch_ts = struct.unpack("!I", pkt[60:64])[0]
-                chosen_ts = exch_ts if exch_ts > 1_000_000_000 else ltt
-                if chosen_ts > 1_000_000_000:
-                    source_ts = _ms_to_ist(chosen_ts, allow_fallback_now=False)
-                    if source_ts:
-                        ts_str = source_ts
+                source_ts, ts_is_eod = pick_best_exchange_timestamp_ist([exch_ts, ltt])
+                if source_ts:
+                    ts_str = source_ts
                 # Market depth: 5 buy entries (64..124) + 5 sell entries (124..184), 12 bytes each: qty(I), price(I), orders(H), pad(2x)
                 for lvl_i in range(5):
                     b_off = 64 + lvl_i * 12
@@ -805,9 +901,10 @@ def decode_zerodha_binary_packets(
             "transport": "broker_websocket",
             "execution_grade": True,
             "source_timestamp_ist": source_ts,
+            "timestamp_is_eod": ts_is_eod if pkt_len >= 184 else False,
             "received_at_ist": now_ist,
             "note": "",
-            "ts_ist": ts_str,
+            "ts_ist": source_ts or ts_str,
         }
 
     return quotes

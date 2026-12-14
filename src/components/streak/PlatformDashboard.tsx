@@ -1,5 +1,7 @@
+import { useEffect, useState } from 'react';
 import { ArrowUpRight, Blocks, Code2, Radar, Sliders, Rocket, Gauge } from 'lucide-react';
-import type { DiscoverItem, PlatformNavId, StreakMetaPayload } from './types';
+import { apiFetch, createAuthenticatedWebSocket } from '../../utils/authClient';
+import type { DeploymentSummary, DiscoverItem, PlatformNavId, StreakMetaPayload } from './types';
 
 interface Props {
   meta: StreakMetaPayload | null;
@@ -11,7 +13,47 @@ interface Props {
 const fmtInr = (v: number) => `₹${v.toLocaleString('en-IN', { maximumFractionDigits: 2 })}`;
 
 export function PlatformDashboard({ meta, brokerSummary, onNavigate, onOpenDiscoverItem }: Props) {
-  const depSum = meta?.deployments_summary;
+  const [liveDepSum, setLiveDepSum] = useState<DeploymentSummary | null>(null);
+
+  useEffect(() => {
+    let active = true;
+    const loadCanonicalSummary = async () => {
+      try {
+        const res = await apiFetch('/api/streak/deployments?orders_limit=1&trades_limit=1');
+        if (!res.ok) return;
+        const body = await res.json();
+        if (active && body?.summary) {
+          setLiveDepSum(body.summary as DeploymentSummary);
+        }
+      } catch {
+        // Fallback to meta summary
+      }
+    };
+    void loadCanonicalSummary();
+
+    const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+    const ws = createAuthenticatedWebSocket(`${proto}//${window.location.host}/ws/deployments`);
+    ws.onmessage = (ev) => {
+      try {
+        const msg = JSON.parse(ev.data);
+        if (active && msg?.summary) {
+          setLiveDepSum(msg.summary as DeploymentSummary);
+        }
+      } catch {
+        // ignore
+      }
+    };
+    return () => {
+      active = false;
+      try {
+        ws.close();
+      } catch {
+        // ignore
+      }
+    };
+  }, []);
+
+  const depSum = liveDepSum ?? meta?.deployments_summary;
   const recent = meta?.recent_backtests || [];
   const featured = (meta?.discover || []).slice(0, 6);
 
@@ -47,7 +89,7 @@ export function PlatformDashboard({ meta, brokerSummary, onNavigate, onOpenDisco
       {/* Executive KPI Strip */}
       <div className="grid grid-cols-2 gap-3 lg:grid-cols-5">
         <div className="rounded-xl border border-slate-800 bg-[#111827] p-4">
-          <p className="text-[11px] uppercase tracking-wider text-slate-500">Paper Trade MTM</p>
+          <p className="text-[11px] uppercase tracking-wider text-slate-500">Paper Net P&amp;L</p>
           <p className={`mt-1 font-mono text-lg font-bold tabular-nums ${(depSum?.paper_net_pnl ?? 0) >= 0 ? 'text-emerald-400' : 'text-red-400'}`}>
             {fmtInr(depSum?.paper_net_pnl ?? 0)}
           </p>

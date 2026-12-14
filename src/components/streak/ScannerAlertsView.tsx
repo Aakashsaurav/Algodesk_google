@@ -51,6 +51,7 @@ export function ScannerAlertsView({
   const [loading, setLoading] = useState(true);
   const [busyId, setBusyId] = useState<string | null>(null);
   const [error, setError] = useState('');
+  const [skippedNotice, setSkippedNotice] = useState<{ subId: string; reason: string; marketClosed?: boolean } | null>(null);
 
   // New Alert creator modal state
   const [createOpen, setCreateOpen] = useState(false);
@@ -163,17 +164,29 @@ export function ScannerAlertsView({
     return history.filter((h) => h.subscription_id === selectedSub.id);
   }, [history, selectedSub]);
 
-  const runAction = async (subId: string, action: 'pause' | 'resume' | 'scan_now' | 'clear_history') => {
+  const runAction = async (
+    subId: string,
+    action: 'pause' | 'resume' | 'scan_now' | 'clear_history',
+    forceOffHours = false,
+  ) => {
     setBusyId(subId);
     setError('');
+    setSkippedNotice(null);
     try {
       const res = await apiFetch(`/api/streak/scanners/alerts/${encodeURIComponent(subId)}/action`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ action }),
+        body: JSON.stringify({ action, force_off_hours: forceOffHours }),
       });
       const body = await res.json().catch(() => ({}));
       if (!res.ok) throw new Error(body.detail || 'Action failed.');
+      if (body.skipped && body.skipped_reason) {
+        setSkippedNotice({
+          subId,
+          reason: String(body.skipped_reason),
+          marketClosed: Boolean(body.market_closed),
+        });
+      }
       await loadAlerts(true);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Action failed.');
@@ -317,6 +330,32 @@ export function ScannerAlertsView({
       {error && (
         <div className="rounded-lg border border-red-900/70 bg-red-950/40 px-4 py-2.5 text-xs text-red-200">
           {error}
+        </div>
+      )}
+
+      {skippedNotice && (
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-800/70 bg-amber-950/35 px-4 py-2.5 text-xs text-amber-200">
+          <span>{skippedNotice.reason}</span>
+          {skippedNotice.marketClosed && (
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={() => void runAction(skippedNotice.subId, 'scan_now', true)}
+                disabled={busyId === skippedNotice.subId}
+                className="rounded border border-amber-500/70 bg-amber-900/50 px-2.5 py-1 text-[11px] font-semibold text-amber-100 hover:bg-amber-800/70 disabled:opacity-50"
+              >
+                Run Historical Check Anyway
+              </button>
+              <button
+                type="button"
+                onClick={() => setSkippedNotice(null)}
+                className="text-amber-300/80 hover:text-amber-100"
+                aria-label="Dismiss notice"
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
+            </div>
+          )}
         </div>
       )}
 

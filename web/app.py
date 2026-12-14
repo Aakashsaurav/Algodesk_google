@@ -559,6 +559,7 @@ def create_app() -> FastAPI:
         view: str = Query(default="snapshot"),
         limit: Optional[int] = Query(default=None),
         offset: int = Query(default=0),
+        tail: bool = Query(default=False),
     ) -> dict:
         try:
             return hub_service.get_historical_records(
@@ -570,6 +571,7 @@ def create_app() -> FastAPI:
                 view=view,
                 limit=limit,
                 offset=offset,
+                tail=tail,
             )
         except Exception as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -1280,8 +1282,18 @@ def create_app() -> FastAPI:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @app.get("/api/streak/deployments")
-    def api_streak_deployments() -> dict:
-        return hub_service.list_deployments()
+    def api_streak_deployments(
+        orders_limit: int = Query(default=200),
+        orders_offset: int = Query(default=0),
+        trades_limit: int = Query(default=200),
+        trades_offset: int = Query(default=0),
+    ) -> dict:
+        return hub_service.list_deployments(
+            orders_limit=orders_limit,
+            orders_offset=orders_offset,
+            trades_limit=trades_limit,
+            trades_offset=trades_offset,
+        )
 
     @app.post("/api/streak/deployments/start")
     def api_streak_deployments_start(payload: Dict[str, Any]) -> dict:
@@ -1349,7 +1361,11 @@ def create_app() -> FastAPI:
     @app.post("/api/streak/scanners/alerts/{alert_id}/action")
     def api_streak_scanner_alerts_action(alert_id: str, payload: Dict[str, Any]) -> dict:
         try:
-            return hub_service.control_scanner_alert(alert_id, str(payload.get("action", "")))
+            return hub_service.control_scanner_alert(
+                alert_id,
+                str(payload.get("action", "")),
+                force_off_hours=bool(payload.get("force_off_hours", False)),
+            )
         except Exception as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -1401,8 +1417,9 @@ def create_app() -> FastAPI:
     def api_streak_oms_orders(
         deployment_id: Optional[str] = Query(default=None),
         limit: int = Query(default=100),
+        offset: int = Query(default=0),
     ) -> dict:
-        return hub_service.list_oms_orders(deployment_id=deployment_id, limit=limit)
+        return hub_service.list_oms_orders(deployment_id=deployment_id, limit=limit, offset=offset)
 
     @app.get("/api/streak/oms/events")
     def api_streak_oms_events(

@@ -181,7 +181,8 @@ export interface UniverseMeta {
 
 export interface StreakMetaPayload {
   ok: boolean;
-  selections: { trading_broker: string; data_connection: string };
+  selections: { trading_broker: string; trading_connection?: string; data_connection: string };
+  default_charges_profile?: string;
   screens: ScreenSpecMeta[];
   strategy_specs: StrategySpecMeta[];
   custom_indicators?: CustomIndicatorSpecMeta[];
@@ -591,6 +592,9 @@ export interface DeploymentSummary {
   live_net_pnl: number;
   total_charges: number;
   pending_alerts_count: number;
+  active_oms_orders_count?: number;
+  total_orders_count?: number;
+  total_trades_count?: number;
 }
 
 export interface OmsOrderRecord {
@@ -729,8 +733,16 @@ export interface DeploymentsPayload {
   summary: DeploymentSummary;
   deployments: DeploymentRecord[];
   trades?: DeploymentTradeRow[];
+  total_trades_count?: number;
+  trades_limit?: number;
+  trades_offset?: number;
+  trades_truncated?: boolean;
   orders?: OmsOrderRecord[];
   oms_orders?: OmsOrderRecord[];
+  total_orders_count?: number;
+  orders_limit?: number;
+  orders_offset?: number;
+  orders_truncated?: boolean;
   alerts: ActionableAlert[];
   pending_alerts: ActionableAlert[];
   kill_switch: { engaged: boolean; reason?: string };

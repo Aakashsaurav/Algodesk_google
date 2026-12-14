@@ -658,13 +658,30 @@ export function RiskLimitsView() {
               Immediately halts all new quick orders, 1-click alert executions, and gated auto-execute strategies on the server.
             </p>
             <div className="mt-3 space-y-3">
-              <input
-                type="text"
-                value={killReason}
-                onChange={(e) => setKillReason(e.target.value)}
-                placeholder="Reason for halting trading"
-                className="min-h-[38px] w-full rounded-lg border border-slate-700 bg-[#0b1120] px-3 text-xs text-slate-100 focus:border-sky-400 focus:outline-none"
-              />
+              {killSwitch.engaged && (
+                <div className="rounded-lg border border-red-900/70 bg-red-950/35 px-3 py-2 text-xs text-red-200">
+                  <div className="font-mono text-[10px] uppercase tracking-wider text-red-300">
+                    Active Server Halt Reason
+                  </div>
+                  <div className="mt-0.5 font-medium text-red-100">
+                    {killSwitch.reason || 'Operator halt'}
+                  </div>
+                </div>
+              )}
+              <div>
+                <label className="mb-1 block text-[11px] font-medium text-slate-400">
+                  {killSwitch.engaged
+                    ? 'Audit note for releasing kill switch'
+                    : 'Reason to record when engaging kill switch'}
+                </label>
+                <input
+                  type="text"
+                  value={killReason}
+                  onChange={(e) => setKillReason(e.target.value)}
+                  placeholder={killSwitch.engaged ? 'Operator resumed trading after review' : 'Reason for halting trading'}
+                  className="min-h-[38px] w-full rounded-lg border border-slate-700 bg-[#0b1120] px-3 text-xs text-slate-100 focus:border-sky-400 focus:outline-none"
+                />
+              </div>
               <div className="flex gap-2">
                 {killSwitch.engaged ? (
                   <button

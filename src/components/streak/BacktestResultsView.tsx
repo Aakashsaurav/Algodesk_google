@@ -716,10 +716,10 @@ export function BacktestResultsView({
                 : 'border-slate-800 bg-[#111827] hover:border-slate-700'
             }`}
           >
-            <div className="flex items-baseline justify-between gap-2">
+            <div className="flex flex-wrap items-baseline justify-between gap-x-3 gap-y-1">
               <span className="text-sm font-bold text-slate-100">Combined Results</span>
               <span
-                className={`font-mono text-sm font-bold tabular-nums ${
+                className={`whitespace-nowrap font-mono text-sm font-bold tabular-nums ${
                   combinedStats.totalPnl >= 0 ? 'text-emerald-400' : 'text-red-400'
                 }`}
               >
@@ -727,12 +727,14 @@ export function BacktestResultsView({
                 {combinedStats.totalPnl.toLocaleString('en-IN', { maximumFractionDigits: 2 })} ₹
               </span>
             </div>
-            <div className="mt-2 flex items-center justify-between font-mono text-xs text-slate-400">
-              <span>
-                Wins: <strong className="text-emerald-400">{combinedStats.wins}</strong>, Losses:{' '}
-                <strong className="text-red-400">{combinedStats.losses}</strong>
+            <div className="mt-2 flex flex-wrap items-center gap-x-3 gap-y-1 font-mono text-xs text-slate-400">
+              <span className="whitespace-nowrap">
+                Wins: <strong className="text-emerald-400">{combinedStats.wins}</strong>
               </span>
-              <span>
+              <span className="whitespace-nowrap">
+                Losses: <strong className="text-red-400">{combinedStats.losses}</strong>
+              </span>
+              <span className="whitespace-nowrap">
                 Trades: <strong className="text-slate-200">{combinedStats.totalTrades}</strong>
               </span>
             </div>
@@ -890,12 +892,12 @@ export function BacktestResultsView({
               </div>
             )}
 
-            {/* 9-Metric Streak Strip */}
-            <div className="grid grid-cols-3 gap-4 px-5 py-4 sm:grid-cols-5 lg:grid-cols-9">
-              <div>
+            {/* Responsive 9-Metric Strip (C-20: spacious columns prevent Total P&L / W-L overlap) */}
+            <div className="grid grid-cols-2 gap-x-5 gap-y-4 px-5 py-4 sm:grid-cols-3 xl:grid-cols-5">
+              <div className="min-w-0">
                 <div className="text-[11px] text-slate-400">Total P&amp;L</div>
                 <div
-                  className={`mt-1 font-mono text-sm font-bold tabular-nums ${
+                  className={`mt-1 whitespace-nowrap font-mono text-sm font-bold tabular-nums ${
                     activeStats.totalPnl >= 0 ? 'text-emerald-400' : 'text-red-400'
                   }`}
                 >
@@ -903,53 +905,54 @@ export function BacktestResultsView({
                   {activeStats.totalPnl.toLocaleString('en-IN', { maximumFractionDigits: 2 })} ₹
                 </div>
               </div>
-              <div>
+              <div className="min-w-0">
                 <div className="text-[11px] text-slate-400">W / L Count</div>
-                <div className="mt-1 font-mono text-sm font-semibold tabular-nums">
+                <div className="mt-1 whitespace-nowrap font-mono text-sm font-semibold tabular-nums">
                   <span className="text-emerald-400">{activeStats.wins}</span>
                   <span className="mx-1 text-slate-600">/</span>
                   <span className="text-red-400">{activeStats.losses}</span>
                 </div>
               </div>
-              <div>
+              <div className="min-w-0">
                 <div className="text-[11px] text-slate-400">Trades</div>
-                <div className="mt-1 font-mono text-sm font-semibold text-slate-100 tabular-nums">
+                <div className="mt-1 whitespace-nowrap font-mono text-sm font-semibold text-slate-100 tabular-nums">
                   {activeStats.totalTrades}
                 </div>
               </div>
-              <div>
+              <div className="min-w-0">
                 <div className="text-[11px] text-slate-400">W / L Streak</div>
-                <div className="mt-1 font-mono text-sm font-semibold tabular-nums">
+                <div className="mt-1 whitespace-nowrap font-mono text-sm font-semibold tabular-nums">
                   <span className="text-emerald-400">{activeStats.maxWStreak}</span>
                   <span className="mx-1 text-slate-600">/</span>
                   <span className="text-red-400">{activeStats.maxLStreak}</span>
                 </div>
               </div>
-              <div>
+              <div className="min-w-0">
                 <div className="text-[11px] text-slate-400">Max Gain</div>
-                <div className="mt-1 font-mono text-sm font-semibold text-emerald-400 tabular-nums">
+                <div className="mt-1 whitespace-nowrap font-mono text-sm font-semibold text-emerald-400 tabular-nums">
                   {activeStats.maxGain.toFixed(2)}
                 </div>
               </div>
-              <div>
+              <div className="min-w-0">
                 <div className="text-[11px] text-slate-400">Max Loss</div>
-                <div className="mt-1 font-mono text-sm font-semibold text-red-400 tabular-nums">
+                <div className="mt-1 whitespace-nowrap font-mono text-sm font-semibold text-red-400 tabular-nums">
                   {activeStats.maxLoss.toFixed(2)}
                 </div>
               </div>
-              <div>
+              <div className="min-w-0">
                 <div className="text-[11px] text-slate-400">Winning Avg.</div>
-                <div className="mt-1 font-mono text-sm font-semibold text-slate-100 tabular-nums">
+                <div className="mt-1 whitespace-nowrap font-mono text-sm font-semibold text-slate-100 tabular-nums">
                   {activeStats.winAvg.toFixed(2)}
                 </div>
               </div>
-              <div>
+              <div className="min-w-0">
                 <div className="text-[11px] text-slate-400">Losing Avg.</div>
-                <div className="mt-1 font-mono text-sm font-semibold text-slate-100 tabular-nums">
+                <div className="mt-1 whitespace-nowrap font-mono text-sm font-semibold text-slate-100 tabular-nums">
                   {activeStats.lossAvg.toFixed(2)}
                 </div>
               </div>
               <div
+                className="min-w-0"
                 title={
                   typeof result.realized_max_drawdown_pct === 'number'
                     ? `MTM Max DD: ${maxDdPctDisplay.toFixed(2)}% · Closed-Trade Realized DD: ${result.realized_max_drawdown_pct.toFixed(2)}%`
@@ -957,7 +960,7 @@ export function BacktestResultsView({
                 }
               >
                 <div className="text-[11px] text-slate-400">Max DD (MTM)</div>
-                <div className="mt-1 font-mono text-sm font-semibold text-amber-300 tabular-nums">
+                <div className="mt-1 whitespace-nowrap font-mono text-sm font-semibold text-amber-300 tabular-nums">
                   {maxDdPctDisplay.toFixed(2)}%
                 </div>
               </div>

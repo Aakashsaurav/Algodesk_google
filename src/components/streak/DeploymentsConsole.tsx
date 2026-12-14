@@ -100,7 +100,16 @@ export function DeploymentsConsole({ onGoToStrategies, onGoToRisk }: Props) {
   } | null>(null);
   const [expandedLogId, setExpandedLogId] = useState<string | null>(null);
   const [feedback, setFeedback] = useState<{ ok: boolean; text: string } | null>(null);
+  const [ordersOffset, setOrdersOffset] = useState(0);
+  const [tradesOffset, setTradesOffset] = useState(0);
+  const [totalOrdersCount, setTotalOrdersCount] = useState(0);
+  const [totalTradesCount, setTotalTradesCount] = useState(0);
+  const PAGE_SIZE = 200;
   const wsRef = useRef<WebSocket | null>(null);
+  const ordersOffsetRef = useRef(0);
+  const tradesOffsetRef = useRef(0);
+  ordersOffsetRef.current = ordersOffset;
+  tradesOffsetRef.current = tradesOffset;
 
   const syncOrdersFromPayload = useCallback((payload: DeploymentsPayload) => {
     const incoming = Array.isArray(payload.orders)
@@ -111,36 +120,63 @@ export function DeploymentsConsole({ onGoToStrategies, onGoToRisk }: Props) {
     if (incoming) {
       setOmsOrders(incoming);
     }
+    const srvOrdersTotal =
+      typeof payload.total_orders_count === 'number'
+        ? payload.total_orders_count
+        : typeof payload.summary?.total_orders_count === 'number'
+          ? payload.summary.total_orders_count
+          : incoming
+            ? incoming.length
+            : 0;
+    const srvTradesTotal =
+      typeof payload.total_trades_count === 'number'
+        ? payload.total_trades_count
+        : typeof payload.summary?.total_trades_count === 'number'
+          ? payload.summary.total_trades_count
+          : Array.isArray(payload.trades)
+            ? payload.trades.length
+            : 0;
+    setTotalOrdersCount(srvOrdersTotal);
+    setTotalTradesCount(srvTradesTotal);
   }, []);
 
-  const fetchOmsOrders = useCallback(async () => {
+  const fetchOmsOrders = useCallback(async (nextOffset?: number) => {
+    const effOff = nextOffset ?? ordersOffsetRef.current;
     try {
-      const res = await apiFetch('/api/streak/oms/orders?limit=200');
+      const res = await apiFetch(`/api/streak/oms/orders?limit=${PAGE_SIZE}&offset=${effOff}`);
       if (res.ok) {
         const body = await res.json();
-        setOmsOrders(Array.isArray(body.orders) ? (body.orders as OmsOrderRecord[]) : []);
+        const rows = Array.isArray(body.orders) ? (body.orders as OmsOrderRecord[]) : [];
+        setOmsOrders(rows);
+        if (typeof body.total_count === 'number') {
+          setTotalOrdersCount(body.total_count);
+        }
       }
     } catch {
       // ignore
     }
   }, []);
 
-  const fetchDeployments = useCallback(async () => {
+  const fetchDeployments = useCallback(async (opts?: { ordersOff?: number; tradesOff?: number }) => {
+    const ordOff = opts?.ordersOff ?? ordersOffsetRef.current;
+    const trdOff = opts?.tradesOff ?? tradesOffsetRef.current;
     try {
-      const res = await apiFetch('/api/streak/deployments');
+      const res = await apiFetch(
+        `/api/streak/deployments?orders_limit=${PAGE_SIZE}&orders_offset=${ordOff}&trades_limit=${PAGE_SIZE}&trades_offset=${trdOff}`
+      );
       if (res.ok) {
         const body = (await res.json()) as DeploymentsPayload;
         setData(body);
         syncOrdersFromPayload(body);
         if (!Array.isArray(body.orders) && !Array.isArray(body.oms_orders)) {
-          void fetchOmsOrders();
+          void fetchOmsOrders(ordOff);
         }
         return;
       }
     } catch {
       // ignore transient network glitches
     }
-    void fetchOmsOrders();
+    void fetchOmsOrders(ordOff);
   }, [fetchOmsOrders, syncOrdersFromPayload]);
 
   const handleReconcileBroker = async () => {
@@ -216,8 +252,15 @@ export function DeploymentsConsole({ onGoToStrategies, onGoToRisk }: Props) {
       try {
         const msg = JSON.parse(ev.data) as DeploymentsPayload;
         if (msg && Array.isArray(msg.deployments)) {
-          setData(msg);
-          syncOrdersFromPayload(msg);
+          // Only overwrite paginated order/trade slices when viewing page 1 (offset 0)
+          if (ordersOffsetRef.current === 0 && tradesOffsetRef.current === 0) {
+            setData(msg);
+            syncOrdersFromPayload(msg);
+          } else {
+            setData((prev) => (prev ? { ...prev, summary: msg.summary, deployments: msg.deployments, alerts: msg.alerts, pending_alerts: msg.pending_alerts, kill_switch: msg.kill_switch } : msg));
+            if (typeof msg.total_orders_count === 'number') setTotalOrdersCount(msg.total_orders_count);
+            if (typeof msg.total_trades_count === 'number') setTotalTradesCount(msg.total_trades_count);
+          }
         }
       } catch {
         // ignore
@@ -808,8 +851,8 @@ export function DeploymentsConsole({ onGoToStrategies, onGoToRisk }: Props) {
             ['paper', `Paper Trading (${paperCount})`],
             ['live_alert', `Notification Based Trading (${nbtCount})`],
             ['live_auto', `Gated Auto-Execute (${autoCount})`],
-            ['oms', `Order Book / OMS (${omsOrders.length})`],
-            ['trades', `Trade List (${allTrades.length})`],
+            ['oms', `Order Book / OMS (${Math.max(totalOrdersCount, omsOrders.length)})`],
+            ['trades', `Trade List (${Math.max(totalTradesCount, allTrades.length)})`],
             ['alerts', `Alert Log (${allAlerts.length})`],
           ] as const
         ).map(([id, label]) => (
@@ -858,6 +901,40 @@ export function DeploymentsConsole({ onGoToStrategies, onGoToRisk }: Props) {
               </button>
             </div>
           </div>
+          {totalOrdersCount > PAGE_SIZE && (
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-slate-800 bg-[#0b1120] px-3.5 py-2 font-mono text-[11px] text-slate-300">
+              <span>
+                Showing {ordersOffset + 1}–{Math.min(ordersOffset + omsOrders.length, totalOrdersCount)} of{' '}
+                <strong className="text-sky-300">{totalOrdersCount.toLocaleString('en-IN')}</strong> total orders
+              </span>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  disabled={ordersOffset === 0}
+                  onClick={() => {
+                    const next = Math.max(0, ordersOffset - PAGE_SIZE);
+                    setOrdersOffset(next);
+                    void fetchDeployments({ ordersOff: next });
+                  }}
+                  className="rounded border border-slate-700 px-2.5 py-1 text-slate-200 hover:border-sky-400 disabled:opacity-40"
+                >
+                  Previous
+                </button>
+                <button
+                  type="button"
+                  disabled={ordersOffset + PAGE_SIZE >= totalOrdersCount}
+                  onClick={() => {
+                    const next = ordersOffset + PAGE_SIZE;
+                    setOrdersOffset(next);
+                    void fetchDeployments({ ordersOff: next });
+                  }}
+                  className="rounded border border-slate-700 px-2.5 py-1 text-slate-200 hover:border-sky-400 disabled:opacity-40"
+                >
+                  Next
+                </button>
+              </div>
+            </div>
+          )}
           {filteredOmsTabOrders.some((o) => {
             const st = (o.status || '').toUpperCase();
             return st === 'MANUAL_INTERVENTION' || st === 'UNCERTAIN';
@@ -1028,6 +1105,40 @@ export function DeploymentsConsole({ onGoToStrategies, onGoToRisk }: Props) {
               </button>
             </div>
           </div>
+          {totalTradesCount > PAGE_SIZE && (
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-slate-800 bg-[#0b1120] px-3.5 py-2 font-mono text-[11px] text-slate-300">
+              <span>
+                Showing {tradesOffset + 1}–{Math.min(tradesOffset + allTrades.length, totalTradesCount)} of{' '}
+                <strong className="text-sky-300">{totalTradesCount.toLocaleString('en-IN')}</strong> total closed trades
+              </span>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  disabled={tradesOffset === 0}
+                  onClick={() => {
+                    const next = Math.max(0, tradesOffset - PAGE_SIZE);
+                    setTradesOffset(next);
+                    void fetchDeployments({ tradesOff: next });
+                  }}
+                  className="rounded border border-slate-700 px-2.5 py-1 text-slate-200 hover:border-sky-400 disabled:opacity-40"
+                >
+                  Previous
+                </button>
+                <button
+                  type="button"
+                  disabled={tradesOffset + PAGE_SIZE >= totalTradesCount}
+                  onClick={() => {
+                    const next = tradesOffset + PAGE_SIZE;
+                    setTradesOffset(next);
+                    void fetchDeployments({ tradesOff: next });
+                  }}
+                  className="rounded border border-slate-700 px-2.5 py-1 text-slate-200 hover:border-sky-400 disabled:opacity-40"
+                >
+                  Next
+                </button>
+              </div>
+            </div>
+          )}
           <div className="overflow-x-auto rounded-xl border border-slate-800 bg-[#111827] p-4">
             {filteredTradesTabRows.length === 0 ? (
               <p className="py-8 text-center text-xs text-slate-500">
@@ -1470,9 +1581,19 @@ export function DeploymentsConsole({ onGoToStrategies, onGoToRisk }: Props) {
               <div className="flex flex-wrap items-center gap-1 rounded-lg border border-slate-800 bg-[#111827] p-1 text-xs">
                 {(
                   [
-                    ['orders', `Order Book (${scopedOrders.length})`],
+                    [
+                      'orders',
+                      tab === 'all' && totalOrdersCount > scopedOrders.length
+                        ? `Order Book (${scopedOrders.length} of ${totalOrdersCount})`
+                        : `Order Book (${scopedOrders.length})`,
+                    ],
                     ['positions', `Open Positions (${scopedPositions.length})`],
-                    ['trades', `Closed Trades (${scopedTrades.length})`],
+                    [
+                      'trades',
+                      tab === 'all' && totalTradesCount > scopedTrades.length
+                        ? `Closed Trades (${scopedTrades.length} of ${totalTradesCount})`
+                        : `Closed Trades (${scopedTrades.length})`,
+                    ],
                   ] as const
                 ).map(([subId, subLabel]) => (
                   <button
