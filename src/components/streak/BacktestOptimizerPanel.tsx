@@ -66,6 +66,17 @@ const fmtInr = (v: number) =>
 
 const fmtPct = (v: number) => `${v >= 0 ? '+' : ''}${v.toFixed(2)}%`;
 
+const fmtPf = (
+  val: number | null | undefined,
+  infinite?: boolean,
+  display?: string,
+): string => {
+  if (display) return display;
+  if (infinite) return '∞';
+  if (val === null || val === undefined) return '—';
+  return String(val);
+};
+
 function countSteps(row: ParamRowState): number {
   if (!row.enabled) return 1;
   if (row.type === 'str') return Math.max(1, row.selectedOptions.length);
@@ -1361,7 +1372,7 @@ export function BacktestOptimizerPanel({ meta, baseConfig, onBack, onApplyParams
                     {result.walk_forward.stitched_total_trades}
                   </div>
                   <div className="mt-0.5 font-mono text-[11px] text-slate-400 tabular-nums">
-                    PF {result.walk_forward.stitched_profit_factor} · Win {result.walk_forward.stitched_win_rate_pct}%
+                    PF {fmtPf(result.walk_forward.stitched_profit_factor, result.walk_forward.stitched_profit_factor_infinite, result.walk_forward.stitched_profit_factor_display)} · Win {result.walk_forward.stitched_win_rate_pct}%
                   </div>
                 </div>
               </>
@@ -1377,7 +1388,7 @@ export function BacktestOptimizerPanel({ meta, baseConfig, onBack, onApplyParams
                     {topTrial ? fmtPct(topTrial.is_metrics.total_return_pct) : '—'}
                   </div>
                   <div className="mt-0.5 font-mono text-[11px] text-slate-400 tabular-nums">
-                    PF {topTrial?.is_metrics.profit_factor ?? 0} · DD -{topTrial?.is_metrics.max_drawdown_pct ?? 0}% · {topTrial?.is_metrics.total_trades ?? 0} trades
+                    PF {fmtPf(topTrial?.is_metrics.profit_factor, topTrial?.is_metrics.profit_factor_infinite, topTrial?.is_metrics.profit_factor_display)} · DD -{topTrial?.is_metrics.max_drawdown_pct ?? 0}% · {topTrial?.is_metrics.total_trades ?? 0} trades
                   </div>
                 </div>
                 <div className="rounded-xl border border-slate-800 bg-[#111827] p-4">
@@ -1390,7 +1401,7 @@ export function BacktestOptimizerPanel({ meta, baseConfig, onBack, onApplyParams
                     {bestOosTrial?.oos_metrics ? fmtPct(bestOosTrial.oos_metrics.total_return_pct) : '—'}
                   </div>
                   <div className="mt-0.5 font-mono text-[11px] text-slate-400 tabular-nums">
-                    Eff {bestOosTrial?.oos_efficiency_pct ?? 0}% · PF {bestOosTrial?.oos_metrics?.profit_factor ?? 0} · {bestOosTrial?.oos_metrics?.total_trades ?? 0} trades
+                    Eff {bestOosTrial?.oos_efficiency_pct ?? 0}% · PF {fmtPf(bestOosTrial?.oos_metrics?.profit_factor, bestOosTrial?.oos_metrics?.profit_factor_infinite, bestOosTrial?.oos_metrics?.profit_factor_display)} · {bestOosTrial?.oos_metrics?.total_trades ?? 0} trades
                   </div>
                 </div>
                 <div className="rounded-xl border border-slate-800 bg-[#111827] p-4">
@@ -1540,7 +1551,9 @@ export function BacktestOptimizerPanel({ meta, baseConfig, onBack, onApplyParams
                           <td className={`py-2.5 text-right font-semibold ${f.oos_metrics.total_return_pct >= 0 ? 'text-emerald-400' : 'text-red-400'}`}>
                             {fmtPct(f.oos_metrics.total_return_pct)}
                           </td>
-                          <td className="py-2.5 text-right text-slate-300">{f.oos_metrics.profit_factor}</td>
+                          <td className="py-2.5 text-right text-slate-300">
+                            {fmtPf(f.oos_metrics.profit_factor, f.oos_metrics.profit_factor_infinite, f.oos_metrics.profit_factor_display)}
+                          </td>
                           <td className="py-2.5 text-right text-red-400">-{f.oos_metrics.max_drawdown_pct}%</td>
                           <td className="py-2.5 text-right text-slate-300">{f.oos_metrics.total_trades}</td>
                           <td
@@ -1623,7 +1636,9 @@ export function BacktestOptimizerPanel({ meta, baseConfig, onBack, onApplyParams
                           <td className={`py-2 px-2 text-right font-semibold ${ism.total_return_pct >= 0 ? 'text-emerald-400' : 'text-red-400'}`}>
                             {fmtPct(ism.total_return_pct)}
                           </td>
-                          <td className="py-2 px-2 text-right text-slate-300">{ism.profit_factor}</td>
+                          <td className="py-2 px-2 text-right text-slate-300">
+                            {fmtPf(ism.profit_factor, ism.profit_factor_infinite, ism.profit_factor_display)}
+                          </td>
                           <td className="py-2 px-2 text-right text-red-400">-{ism.max_drawdown_pct}%</td>
                           <td className="py-2 px-2 text-right text-slate-300">{ism.total_trades}</td>
                           {result.validation_mode !== 'walk_forward' ? (
@@ -1635,7 +1650,9 @@ export function BacktestOptimizerPanel({ meta, baseConfig, onBack, onApplyParams
                               >
                                 {oosm ? fmtPct(oosm.total_return_pct) : '—'}
                               </td>
-                              <td className="py-2 px-2 text-right text-slate-300">{oosm ? oosm.profit_factor : '—'}</td>
+                              <td className="py-2 px-2 text-right text-slate-300">
+                                {oosm ? fmtPf(oosm.profit_factor, oosm.profit_factor_infinite, oosm.profit_factor_display) : '—'}
+                              </td>
                               <td className="py-2 px-2 text-right text-red-400">{oosm ? `-${oosm.max_drawdown_pct}%` : '—'}</td>
                               <td
                                 className={`py-2 px-2 text-right font-semibold ${
@@ -1813,7 +1830,7 @@ export function BacktestOptimizerPanel({ meta, baseConfig, onBack, onApplyParams
                               >
                                 <div className="font-semibold text-slate-100">{fmtPct(cell.is_metrics.total_return_pct)}</div>
                                 <div className="text-[10px] text-slate-300/85">
-                                  PF {cell.is_metrics.profit_factor} · {cell.is_metrics.total_trades}t
+                                  PF {fmtPf(cell.is_metrics.profit_factor, cell.is_metrics.profit_factor_infinite, cell.is_metrics.profit_factor_display)} · {cell.is_metrics.total_trades}t
                                 </div>
                               </td>
                             );
@@ -1833,7 +1850,7 @@ export function BacktestOptimizerPanel({ meta, baseConfig, onBack, onApplyParams
                           .join(' · ')}
                       </div>
                       <div className="font-mono text-[11px] text-slate-400 tabular-nums">
-                        IS: {fmtPct(selectedTrial.is_metrics.total_return_pct)} · PF {selectedTrial.is_metrics.profit_factor} · DD -{selectedTrial.is_metrics.max_drawdown_pct}% · {selectedTrial.is_metrics.total_trades} trades · Stability: {selectedTrial.stability_label || '—'}
+                        IS: {fmtPct(selectedTrial.is_metrics.total_return_pct)} · PF {fmtPf(selectedTrial.is_metrics.profit_factor, selectedTrial.is_metrics.profit_factor_infinite, selectedTrial.is_metrics.profit_factor_display)} · DD -{selectedTrial.is_metrics.max_drawdown_pct}% · {selectedTrial.is_metrics.total_trades} trades · Stability: {selectedTrial.stability_label || '—'}
                       </div>
                     </div>
                     <div className="flex items-center gap-2">

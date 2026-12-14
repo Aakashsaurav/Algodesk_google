@@ -68,21 +68,56 @@ export function PortfolioPnlChart({
   totalPnl,
 }: PortfolioPnlChartProps) {
   const hasDailyCurve = isCombined && includeCharges && equityCurve.length >= 2;
-  const [seriesMode, setSeriesMode] = useState<'daily' | 'trades'>(hasDailyCurve ? 'daily' : 'trades');
+  const hasIntradayBars = useMemo(() => {
+    if (!hasDailyCurve) return false;
+    const seenDays = new Set<string>();
+    for (const pt of equityCurve) {
+      const raw = String(pt.date || '');
+      if (raw.length > 10 && (raw.includes(' ') || raw.includes('T'))) return true;
+      const day = raw.slice(0, 10);
+      if (seenDays.has(day)) return true;
+      seenDays.add(day);
+    }
+    return false;
+  }, [hasDailyCurve, equityCurve]);
+
+  const dailyEodCurve = useMemo(() => {
+    if (!hasDailyCurve) return [];
+    if (!hasIntradayBars) return equityCurve;
+    const byDay = new Map<string, (typeof equityCurve)[number]>();
+    for (const pt of equityCurve) {
+      const dayKey = String(pt.date || '').slice(0, 10);
+      byDay.set(dayKey, { ...pt, date: dayKey });
+    }
+    return Array.from(byDay.values());
+  }, [hasDailyCurve, hasIntradayBars, equityCurve]);
+
+  const [seriesMode, setSeriesMode] = useState<'daily' | 'bars' | 'trades'>(
+    hasDailyCurve ? (hasIntradayBars ? 'bars' : 'daily') : 'trades'
+  );
 
   // Switch cleanly if equityCurve availability changes (e.g. toggling Gross/Net or selecting a single symbol)
   useEffect(() => {
-    if (!hasDailyCurve && seriesMode === 'daily') {
+    if (!hasDailyCurve && seriesMode !== 'trades') {
       setSeriesMode('trades');
     } else if (hasDailyCurve && isCombined) {
-      setSeriesMode('daily');
+      setSeriesMode(hasIntradayBars ? 'bars' : 'daily');
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [hasDailyCurve, isCombined]);
+  }, [hasDailyCurve, hasIntradayBars, isCombined]);
 
   const points: PortfolioCurvePoint[] = useMemo(() => {
-    if (seriesMode === 'daily' && hasDailyCurve) {
+    if (seriesMode === 'bars' && hasDailyCurve) {
       return equityCurve.map((pt) => ({
+        date: pt.date,
+        equity: pt.equity,
+        pnl: pt.equity - initialCapital,
+        drawdownPct: pt.drawdown_pct,
+        openPositions: pt.open_positions,
+      }));
+    }
+    if (seriesMode === 'daily' && hasDailyCurve) {
+      return dailyEodCurve.map((pt) => ({
         date: pt.date,
         equity: pt.equity,
         pnl: pt.equity - initialCapital,
@@ -97,7 +132,7 @@ export function PortfolioPnlChart({
       symbol: pt.symbol,
       tradePnl: pt.tradePnl,
     }));
-  }, [seriesMode, hasDailyCurve, equityCurve, initialCapital, tradeSeries, fromDate]);
+  }, [seriesMode, hasDailyCurve, equityCurve, dailyEodCurve, initialCapital, tradeSeries, fromDate]);
 
   const [viewRange, setViewRange] = useState<{ start: number; end: number }>({
     start: 0,
@@ -275,6 +310,19 @@ export function PortfolioPnlChart({
           )}
           {hasDailyCurve && (
             <div className="inline-flex rounded-md border border-slate-800 bg-[#0b1120] p-0.5 text-[10px]">
+              {hasIntradayBars && (
+                <button
+                  type="button"
+                  onClick={() => setSeriesMode('bars')}
+                  className={`rounded px-2 py-0.5 font-semibold transition-colors ${
+                    seriesMode === 'bars'
+                      ? 'bg-sky-500/20 text-sky-300'
+                      : 'text-slate-400 hover:text-slate-200'
+                  }`}
+                >
+                  By Bar (Intraday)
+                </button>
+              )}
               <button
                 type="button"
                 onClick={() => setSeriesMode('daily')}
@@ -284,7 +332,7 @@ export function PortfolioPnlChart({
                     : 'text-slate-400 hover:text-slate-200'
                 }`}
               >
-                By Date (Daily)
+                {hasIntradayBars ? 'By Date (Daily EOD)' : 'By Date (Daily)'}
               </button>
               <button
                 type="button"
@@ -571,8 +619,12 @@ export function PortfolioPnlChart({
 
         <div className="flex flex-wrap items-center justify-between gap-2 border-t border-slate-800/80 px-3 py-1.5 font-mono text-[10px] text-slate-500">
           <span>
-            {seriesMode === 'daily' ? 'Daily portfolio dates' : 'Trade exit dates'}:{' '}
-            {visibleCount} / {points.length} points
+            {seriesMode === 'bars'
+              ? 'Intraday portfolio bars'
+              : seriesMode === 'daily'
+                ? 'Daily EOD portfolio dates'
+                : 'Trade exit dates'}
+            : {visibleCount} / {points.length} points
           </span>
           <span className="font-sans">
             Hover to inspect date &amp; P&amp;L · Scroll to zoom · Drag to pan

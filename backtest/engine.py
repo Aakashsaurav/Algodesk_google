@@ -69,303 +69,21 @@ from indicators.toolkit import (
     build_indicator_backend_manifest,
     resolve_indicator_backend,
 )
+from backtest.metrics import (
+    MIN_CAGR_CALENDAR_DAYS,
+    MIN_SHARPE_TRADES,
+    MIN_SHARPE_TRADING_DAYS,
+    compute_canonical_backtest_metrics,
+    compute_daily_weekday_summary,
+    compute_drawdown_stats,
+    compute_monthly_returns,
+    compute_sharpe_metrics,
+    compute_trade_summary_stats,
+    downsample_curve_preserving_extrema,
+)
 
 
-def compute_daily_weekday_summary(
-    raw_curve: Optional[List[Dict[str, Any]]],
-    initial_capital: float,
-) -> List[Dict[str, Any]]:
-    """
-    Compute authoritative IST trading-day portfolio equity returns grouped by weekday (Mon-Fri).
-    Each trading day's return is `(eod_equity - prev_eod_equity) / prev_eod_equity * 100`.
-    """
-    weekday_names = ("Monday", "Tuesday", "Wednesday", "Thursday", "Friday")
-    day_buckets: Dict[int, List[float]] = {0: [], 1: [], 2: [], 3: [], 4: []}
-
-    if raw_curve:
-        eod_equity: Dict[str, float] = {}
-        for pt in raw_curve:
-            day_key = str(pt.get("date") or "")[:10]
-            if len(day_key) == 10 and day_key[4] == "-":
-                eod_equity[day_key] = float(pt.get("equity", initial_capital))
-
-        prev_eq = max(1.0, float(initial_capital))
-        for d_key in sorted(eod_equity.keys()):
-            d_eq = eod_equity[d_key]
-            day_ret_pct = ((d_eq - prev_eq) / prev_eq) * 100.0 if prev_eq > 0 else 0.0
-            prev_eq = d_eq
-            try:
-                dow = date.fromisoformat(d_key).weekday()
-                if dow in day_buckets:
-                    day_buckets[dow].append(day_ret_pct)
-            except ValueError:
-                pass
-
-    out: List[Dict[str, Any]] = []
-    for idx, name in enumerate(weekday_names):
-        arr = day_buckets[idx]
-        if not arr:
-            out.append(
-                {
-                    "day": name,
-                    "avg": 0.0,
-                    "max_profit": 0.0,
-                    "max_loss": 0.0,
-                    "count": 0,
-                    "days": 0,
-                    "source": "daily_portfolio_equity_ist",
-                }
-            )
-        else:
-            out.append(
-                {
-                    "day": name,
-                    "avg": round(sum(arr) / float(len(arr)), 2),
-                    "max_profit": round(max(0.0, max(arr)), 2),
-                    "max_loss": round(min(0.0, min(arr)), 2),
-                    "count": len(arr),
-                    "days": len(arr),
-                    "source": "daily_portfolio_equity_ist",
-                }
-            )
-    return out
-
-
-def compute_trade_summary_stats(
-    trades: List[Dict[str, Any]],
-    *,
-    use_gross: bool = False,
-    raw_curve: Optional[List[Dict[str, Any]]] = None,
-    initial_capital: Optional[float] = None,
-) -> Dict[str, Any]:
-    """
-    Authoritative backend trade & daily-equity summary statistics.
-    Wins are strictly pnl > 0, losses strictly pnl < 0.
-    Weekday summary is computed from IST daily portfolio equity returns when `raw_curve` is supplied.
-    """
-    def _val(t: Dict[str, Any]) -> float:
-        if use_gross:
-            return float(t.get("gross_pnl", t.get("pnl", 0.0)))
-        return float(t.get("pnl", 0.0))
-
-    vals = [_val(t) for t in trades]
-    wins = [v for v in vals if v > 0.0]
-    losses = [v for v in vals if v < 0.0]
-    breakevens = [v for v in vals if v == 0.0]
-    n_trades = len(trades)
-    win_rate = (len(wins) / float(n_trades)) * 100.0 if n_trades > 0 else 0.0
-    total_pnl = sum(vals)
-    gross_win = sum(wins)
-    gross_loss = abs(sum(losses))
-    profit_factor = (gross_win / gross_loss) if gross_loss > 0 else (99.0 if gross_win > 0 else 0.0)
-
-    max_win_streak = 0
-    max_loss_streak = 0
-    cur_win = 0
-    cur_loss = 0
-    max_gain = 0.0
-    max_loss = 0.0
-
-    for pnl in vals:
-        if pnl > 0.0:
-            if pnl > max_gain:
-                max_gain = pnl
-            cur_win += 1
-            cur_loss = 0
-            if cur_win > max_win_streak:
-                max_win_streak = cur_win
-        elif pnl < 0.0:
-            if pnl < max_loss:
-                max_loss = pnl
-            cur_loss += 1
-            cur_win = 0
-            if cur_loss > max_loss_streak:
-                max_loss_streak = cur_loss
-        else:
-            cur_win = 0
-            cur_loss = 0
-
-    cap = float(initial_capital) if initial_capital is not None else float(config.TOTAL_CAPITAL)
-    weekday_summary = compute_daily_weekday_summary(raw_curve, cap)
-
-    avg_win = (gross_win / float(len(wins))) if wins else 0.0
-    avg_loss = (-gross_loss / float(len(losses))) if losses else 0.0
-    avg_trade = (total_pnl / float(n_trades)) if n_trades > 0 else 0.0
-    return {
-        "total_pnl": round(total_pnl, 2),
-        "total_trades": n_trades,
-        "winning_trades": len(wins),
-        "losing_trades": len(losses),
-        "breakeven_trades": len(breakevens),
-        "win_rate_pct": round(win_rate, 1),
-        "profit_factor": round(profit_factor, 2),
-        "max_winning_streak": max_win_streak,
-        "max_losing_streak": max_loss_streak,
-        "max_gain": round(max_gain, 2),
-        "max_loss": round(max_loss, 2),
-        "avg_win": round(avg_win, 2),
-        "avg_loss": round(avg_loss, 2),
-        "avg_trade_pnl": round(avg_trade, 2),
-        "weekday_summary": weekday_summary,
-    }
-
-
-def compute_monthly_returns(
-    raw_curve: List[Dict[str, Any]],
-    trades: List[Dict[str, Any]],
-    initial_capital: float,
-) -> List[Dict[str, Any]]:
-    """
-    Compute true compounded equity-based monthly returns from the mark-to-market equity curve.
-    Each month's return is `(month_end_equity - month_start_equity) / month_start_equity * 100`.
-    """
-    cap = max(1.0, float(initial_capital))
-    month_end_equity: Dict[str, float] = {}
-    for pt in raw_curve:
-        d = str(pt.get("date") or "")[:7]
-        if len(d) == 7 and d[4] == "-":
-            month_end_equity[d] = float(pt.get("equity", cap))
-
-    trades_by_month: Dict[str, int] = {}
-    for t in trades:
-        ed = str(t.get("exit_date") or t.get("entry_date") or "")[:7]
-        if len(ed) == 7 and ed[4] == "-":
-            trades_by_month[ed] = trades_by_month.get(ed, 0) + 1
-
-    out: List[Dict[str, Any]] = []
-    prev_eq = cap
-    for ym in sorted(month_end_equity.keys()):
-        end_eq = month_end_equity[ym]
-        pnl = end_eq - prev_eq
-        ret_pct = ((end_eq - prev_eq) / prev_eq) * 100.0 if prev_eq > 0 else 0.0
-        parts = ym.split("-")
-        out.append(
-            {
-                "month_key": ym,
-                "year": int(parts[0]),
-                "month": int(parts[1]),
-                "start_equity": round(prev_eq, 2),
-                "end_equity": round(end_eq, 2),
-                "pnl": round(pnl, 2),
-                "return_pct": round(ret_pct, 2),
-                "trades": trades_by_month.get(ym, 0),
-            }
-        )
-        prev_eq = end_eq
-    return out
-
-
-MIN_SHARPE_TRADING_DAYS = 30
-
-
-def compute_sharpe_metrics(
-    raw_curve: List[Dict[str, Any]],
-    initial_capital: float,
-    timeframe: str,
-    exchange: str = "NSE",
-    *,
-    risk_free_rate_pct: Optional[float] = None,
-    min_trading_days: int = MIN_SHARPE_TRADING_DAYS,
-) -> Dict[str, Any]:
-    """
-    Compute statistically sound excess-return Sharpe ratios across all timeframes:
-    - Uses canonical Indian risk-free rate (`config.RISK_FREE_RATE_PCT`, default 6.5% p.a.).
-    - `daily_sharpe_ratio`: Headline Sharpe computed from end-of-day resampled
-      excess equity returns annualized by `sqrt(252)` (comparable across 1m, 5m, 15m, 1d).
-    - `bar_sharpe_ratio`: Bar-frequency excess Sharpe annualized by the exact number of
-      bars per trading year for `(timeframe, exchange)`.
-    - Enforces a minimum sample guard (`min_trading_days=30`): when fewer trading days exist,
-      Sharpe is suppressed to `None` with an explicit warning.
-    """
-    rf_pct = float(config.RISK_FREE_RATE_PCT if risk_free_rate_pct is None else risk_free_rate_pct)
-    rf_annual = rf_pct / 100.0
-    count, unit = parse_timeframe(timeframe)
-    if unit == "minute":
-        sess_mins = float(session_minutes(exchange))
-        bars_per_year = 252.0 * max(1.0, sess_mins / float(max(1, count)))
-    elif unit == "day":
-        bars_per_year = 252.0 / float(max(1, count))
-    elif unit == "week":
-        bars_per_year = 52.0
-    elif unit == "month":
-        bars_per_year = 12.0
-    else:
-        bars_per_year = 252.0
-
-    # Bar-level returns
-    bar_rets: List[float] = []
-    prev_eq = max(1.0, float(initial_capital))
-    eod_equity: Dict[str, float] = {}
-    for pt in raw_curve:
-        eq = float(pt.get("equity", prev_eq))
-        if prev_eq > 0:
-            bar_rets.append((eq - prev_eq) / prev_eq)
-        prev_eq = eq
-        day_key = str(pt.get("date") or "")[:10]
-        if day_key:
-            eod_equity[day_key] = eq
-
-    rf_bar = rf_annual / max(1.0, bars_per_year)
-    bar_sharpe = 0.0
-    if len(bar_rets) >= 2:
-        excess_b = [r - rf_bar for r in bar_rets]
-        mean_b = sum(excess_b) / float(len(excess_b))
-        var_b = sum((r - mean_b) ** 2 for r in excess_b) / float(len(excess_b) - 1)
-        std_b = math.sqrt(max(0.0, var_b))
-        if std_b > 1e-12:
-            bar_sharpe = (mean_b / std_b) * math.sqrt(bars_per_year)
-
-    # Daily-resampled returns (end-of-day equity per calendar trading date)
-    daily_rets: List[float] = []
-    prev_d_eq = max(1.0, float(initial_capital))
-    for d_key in sorted(eod_equity.keys()):
-        d_eq = eod_equity[d_key]
-        if prev_d_eq > 0:
-            daily_rets.append((d_eq - prev_d_eq) / prev_d_eq)
-        prev_d_eq = d_eq
-
-    rf_daily = rf_annual / 252.0
-    daily_sharpe = 0.0
-    if len(daily_rets) >= 2:
-        excess_d = [r - rf_daily for r in daily_rets]
-        mean_d = sum(excess_d) / float(len(excess_d))
-        var_d = sum((r - mean_d) ** 2 for r in excess_d) / float(len(excess_d) - 1)
-        std_d = math.sqrt(max(0.0, var_d))
-        if std_d > 1e-12:
-            daily_sharpe = (mean_d / std_d) * math.sqrt(252.0)
-
-    trading_days_count = len(eod_equity)
-    min_days = max(2, int(min_trading_days))
-    if trading_days_count < min_days:
-        return {
-            "sharpe_ratio": None,
-            "daily_sharpe_ratio": None,
-            "bar_sharpe_ratio": None,
-            "sharpe_suppressed": True,
-            "sharpe_warning": (
-                f"Backtest has {trading_days_count} trading days (< {min_days}); "
-                "Sharpe ratio is suppressed to avoid small-sample noise."
-            ),
-            "sharpe_method": f"suppressed_short_sample_lt_{min_days}d",
-            "sharpe_bars_per_year": round(bars_per_year, 2),
-            "trading_days_in_curve": trading_days_count,
-            "risk_free_rate_pct": round(rf_pct, 4),
-            "min_sharpe_trading_days": min_days,
-        }
-
-    headline = daily_sharpe if len(daily_rets) >= 2 else bar_sharpe
-    return {
-        "sharpe_ratio": round(headline, 2),
-        "daily_sharpe_ratio": round(daily_sharpe, 2),
-        "bar_sharpe_ratio": round(bar_sharpe, 2),
-        "sharpe_suppressed": False,
-        "sharpe_warning": None,
-        "sharpe_method": "daily_resampled_sqrt252" if len(daily_rets) >= 2 else "exact_session_bars",
-        "sharpe_bars_per_year": round(bars_per_year, 2),
-        "trading_days_in_curve": trading_days_count,
-        "risk_free_rate_pct": round(rf_pct, 4),
-        "min_sharpe_trading_days": min_days,
-    }
+# Canonical metrics helpers live in `backtest/metrics.py` and are re-exported above.
 
 
 def format_bar_timestamp(bar: Dict[str, Any], timeframe: str) -> str:
@@ -578,6 +296,13 @@ class BacktestEngine:
         enforce_min_warmup: bool = True,
         instrument_type: Optional[str] = None,
         instrument_key: Optional[str] = None,
+        futures_span_margin_pct: float = 15.0,
+        futures_exposure_margin_pct: float = 3.5,
+        futures_margin_pct: Optional[float] = None,
+        roll_rule: str = "none",
+        roll_days_before_expiry: int = 2,
+        roll_cost_bps: float = 5.0,
+        roll_dates: Optional[List[str]] = None,
         collect_export: bool = False,
         fetcher: Optional[Callable[..., List[Dict[str, Any]]]] = None,
         progress_cb: Optional[Callable[[int, int, str], None]] = None,
@@ -790,9 +515,22 @@ class BacktestEngine:
         raw_curve_gross: List[Dict[str, Any]] = []
         cum_charges_paid = 0.0
 
-        # Resolve instrument contract lot_size & tick_size once before simulation (N-04)
+        # Resolve instrument contract lot_size, tick_size, expiry & F&O margin (C-12 fail-closed)
         eff_lot_size = 1
         eff_tick_size = float(config.DEFAULT_TICK_SIZE)
+        eff_expiry: Optional[str] = None
+        is_derivative_req = (
+            eff_segment in {"equity_futures", "equity_options"}
+            or clean_exch in {"NFO", "BFO", "MCX", "NSE_FO", "BSE_FO", "MCX_FO"}
+            or str(instrument_type or "").strip().upper() in {"FUT", "FUTURES", "CE", "PE", "OPT", "OPTIONS"}
+            or dl_meta["symbol"].endswith("FUT")
+        )
+        is_futures_contract = (
+            eff_segment == "equity_futures"
+            or str(instrument_type or "").strip().upper() in {"FUT", "FUTURES"}
+            or dl_meta["symbol"].endswith("FUT")
+        )
+        _contract_spec = None
         try:
             from core.instruments import instrument_index
 
@@ -801,12 +539,55 @@ class BacktestEngine:
                 exchange=clean_exch,
                 instrument_type=instrument_type,
             )
-            if _contract_spec is not None:
-                eff_lot_size = max(1, int(_contract_spec.effective_lot_size or 1))
-                if float(_contract_spec.tick_size or 0.0) > 0:
-                    eff_tick_size = float(_contract_spec.tick_size)
         except Exception:
-            pass
+            _contract_spec = None
+
+        if _contract_spec is not None:
+            eff_lot_size = max(1, int(_contract_spec.effective_lot_size or 1))
+            if float(_contract_spec.tick_size or 0.0) > 0:
+                eff_tick_size = float(_contract_spec.tick_size)
+            if getattr(_contract_spec, "expiry", None):
+                eff_expiry = str(_contract_spec.expiry)[:10]
+            if str(getattr(_contract_spec, "segment", "") or "").upper() in {"FUT", "NSE_FO", "NFO"} and eff_lot_size > 1:
+                is_derivative_req = True
+                if str(getattr(_contract_spec, "instrument_type", "") or "").upper().startswith("FUT"):
+                    is_futures_contract = True
+        elif is_derivative_req:
+            raise ValueError(
+                f"C-12 fail-closed: Derivative contract '{clean_exch}:{dl_meta['symbol']}' is missing from the local "
+                "Instrument Master (lot size unknown). Sync the broker instrument master before backtesting F&O."
+            )
+
+        if is_derivative_req and eff_lot_size <= 1:
+            raise ValueError(
+                f"C-12 fail-closed: Derivative contract '{clean_exch}:{dl_meta['symbol']}' has invalid lot size "
+                f"({eff_lot_size} <= 1). Sync the official NSE/NFO instrument master."
+            )
+
+        # SPAN + Exposure margin model for futures (separate from notional)
+        span_pct = max(0.0, float(futures_span_margin_pct or 0.0))
+        exp_pct = max(0.0, float(futures_exposure_margin_pct or 0.0))
+        eff_futures_margin_pct = (
+            max(1.0, min(100.0, float(futures_margin_pct)))
+            if futures_margin_pct is not None and float(futures_margin_pct) > 0
+            else max(1.0, min(100.0, span_pct + exp_pct))
+        )
+        margin_rate = (eff_futures_margin_pct / 100.0) if is_futures_contract else 1.0
+        margin_blocked = 0.0
+
+        # Continuous futures roll schedule (explicit roll dates or days before expiry)
+        eff_roll_rule = str(roll_rule or "none").strip().lower()
+        eff_roll_days = max(0, int(roll_days_before_expiry or 0))
+        eff_roll_cost_bps = max(0.0, float(roll_cost_bps or 0.0))
+        roll_dates_set = {str(d)[:10] for d in (roll_dates or []) if str(d).strip()}
+        if eff_roll_rule == "days_before_expiry" and eff_expiry and not roll_dates_set:
+            try:
+                exp_d = date.fromisoformat(eff_expiry)
+                roll_dates_set.add((exp_d - timedelta(days=eff_roll_days)).isoformat())
+            except ValueError:
+                pass
+        roll_events: List[Dict[str, Any]] = []
+        rolled_days: set[str] = set()
 
         # Per-bar audit trail for OHLCV + Indicators CSV export
         bar_entry_sigs = [0] * len(rows)
@@ -824,13 +605,17 @@ class BacktestEngine:
         def _mark_equity(close_px: float) -> float:
             if shares <= 0:
                 return cash
+            if is_futures_contract:
+                unreal = (entry_price - close_px) * shares if pos_is_short else (close_px - entry_price) * shares
+                return cash + margin_blocked + unreal
             if pos_is_short:
                 return cash + (shares * entry_price) + ((entry_price - close_px) * shares)
             return cash + (shares * close_px)
 
         def _open_trade(fill_px_raw: float, bar_ts: str, bar_i: int, open_side: str, bar_vol: int = 0) -> bool:
             nonlocal cash, shares, pos_is_short, entry_price, entry_date, entry_bar_idx, entry_cost
-            nonlocal entry_leg_charges, extreme_since_entry, active_stop_lvl, trail_steps_armed, cum_charges_paid
+            nonlocal entry_leg_charges, extreme_since_entry, active_stop_lvl, trail_steps_armed
+            nonlocal cum_charges_paid, margin_blocked
             if fill_px_raw <= 0 or cash <= 0:
                 return False
             short_trade = open_side == "SELL"
@@ -862,7 +647,8 @@ class BacktestEngine:
                 from charges.calculator import charges_engine
 
                 est_rate = (charges_cfg.slippage_bps / 10000.0) + charges_cfg.stt_buy_pct + charges_cfg.stamp_duty_buy_pct + 0.001
-                qty = int(max(0.0, alloc_budget - charges_cfg.brokerage_flat_per_order * 1.2) // (fill_px * (1.0 + est_rate)))
+                unit_cash_req = fill_px * (margin_rate + est_rate)
+                qty = int(max(0.0, alloc_budget - charges_cfg.brokerage_flat_per_order * 1.2) // max(0.05, unit_cash_req))
                 if max_vol_qty > 0:
                     qty = min(qty, max_vol_qty)
                 if _lot_size > 1:
@@ -872,9 +658,11 @@ class BacktestEngine:
                 leg = charges_engine.calculate_leg(
                     side=entry_side, price=fill_px, quantity=qty, cfg=charges_cfg, include_slippage=True
                 )
-                total_outlay = (qty * fill_px) + leg.total_charges
+                req_margin = (qty * fill_px) * margin_rate
+                leg_total_cost = leg.total_cost_including_slippage
+                total_outlay = req_margin + leg_total_cost
                 if total_outlay > cash and qty > _lot_size:
-                    qty = int((cash - leg.total_charges) // fill_px)
+                    qty = int((cash - leg_total_cost) // max(0.05, fill_px * margin_rate))
                     if max_vol_qty > 0:
                         qty = min(qty, max_vol_qty)
                     if _lot_size > 1:
@@ -884,7 +672,9 @@ class BacktestEngine:
                     leg = charges_engine.calculate_leg(
                         side=entry_side, price=fill_px, quantity=qty, cfg=charges_cfg, include_slippage=True
                     )
-                    total_outlay = (qty * fill_px) + leg.total_charges
+                    req_margin = (qty * fill_px) * margin_rate
+                    leg_total_cost = leg.total_cost_including_slippage
+                    total_outlay = req_margin + leg_total_cost
                 if qty < _lot_size or total_outlay > cash:
                     return False
                 shares = qty
@@ -892,16 +682,17 @@ class BacktestEngine:
                 entry_price = fill_px
                 entry_date = bar_ts
                 entry_bar_idx = bar_i
-                entry_cost = leg.total_charges
+                entry_cost = leg_total_cost
                 entry_leg_charges = leg
                 extreme_since_entry = fill_px
                 active_stop_lvl = initial_stop_price(fill_px, short_trade, sl_pct, tick_size=eff_tick_size)
                 trail_steps_armed = -1
+                margin_blocked = req_margin
                 cash -= total_outlay
-                cum_charges_paid += leg.total_charges
+                cum_charges_paid += leg_total_cost
             else:
-                buy_eff = fill_px * (1.0 + cost_rate)
-                qty = int(cash // buy_eff)
+                buy_eff = fill_px * (margin_rate + cost_rate)
+                qty = int(alloc_budget // max(0.05, buy_eff))
                 if max_vol_qty > 0:
                     qty = min(qty, max_vol_qty)
                 if _lot_size > 1:
@@ -914,11 +705,13 @@ class BacktestEngine:
                 entry_date = bar_ts
                 entry_bar_idx = bar_i
                 gross = shares * fill_px
+                req_margin = gross * margin_rate
                 entry_cost = gross * cost_rate
                 extreme_since_entry = fill_px
                 active_stop_lvl = initial_stop_price(fill_px, short_trade, sl_pct, tick_size=eff_tick_size)
                 trail_steps_armed = -1
-                cash -= gross + entry_cost
+                margin_blocked = req_margin
+                cash -= req_margin + entry_cost
                 cum_charges_paid += entry_cost
             bar_order_action[bar_i] = entry_side
             bar_order_price[bar_i] = round(fill_px, 4)
@@ -933,7 +726,8 @@ class BacktestEngine:
             pre_slipped: bool = False,
         ) -> None:
             nonlocal cash, shares, pos_is_short, entry_price, entry_date, entry_bar_idx, entry_cost
-            nonlocal entry_leg_charges, extreme_since_entry, active_stop_lvl, trail_steps_armed, gross_pnl_total, cum_charges_paid
+            nonlocal entry_leg_charges, extreme_since_entry, active_stop_lvl, trail_steps_armed
+            nonlocal gross_pnl_total, cum_charges_paid, margin_blocked
             exit_side = "BUY" if pos_is_short else "SELL"
             if pre_slipped:
                 exit_px_eff = round_fill_price(exit_px_raw, exit_side, tick_size=eff_tick_size)
@@ -956,20 +750,24 @@ class BacktestEngine:
                 exit_leg = charges_engine.calculate_leg(
                     side=exit_side, price=exit_px_raw, quantity=shares, cfg=charges_cfg, include_slippage=True
                 )
-                cum_charges_paid += exit_leg.total_charges
+                exit_total_cost = exit_leg.total_cost_including_slippage
+                cum_charges_paid += exit_total_cost
                 trade_chg = ChargeBreakdown()
                 if entry_leg_charges is not None:
                     trade_chg.add(entry_leg_charges)
                 trade_chg.add(exit_leg)
                 if total_charges_acc is not None:
                     total_charges_acc.add(trade_chg)
-                net_trade_pnl = gross_trade_pnl - trade_chg.total_charges
-                if pos_is_short:
-                    proceeds = (shares * entry_price) + gross_trade_pnl - exit_leg.total_charges
+                net_trade_pnl = gross_trade_pnl - trade_chg.total_cost_including_slippage
+                if is_futures_contract:
+                    proceeds = margin_blocked + gross_trade_pnl - exit_total_cost
+                elif pos_is_short:
+                    proceeds = (shares * entry_price) + gross_trade_pnl - exit_total_cost
                 else:
-                    proceeds = (shares * exit_px_raw) - exit_leg.total_charges
+                    proceeds = (shares * exit_px_raw) - exit_total_cost
                 cash += proceeds
-                ret_pct = (net_trade_pnl / max(1.0, shares * entry_price)) * 100.0
+                denom = max(1.0, margin_blocked if is_futures_contract else (shares * entry_price))
+                ret_pct = (net_trade_pnl / denom) * 100.0
                 trades.append(
                     {
                         "symbol": dl_meta["symbol"],
@@ -981,8 +779,11 @@ class BacktestEngine:
                         "qty": shares,
                         "entry_price": round(entry_price, 2),
                         "exit_price": round(exit_px_raw, 2),
+                        "notional_value": round(shares * entry_price, 2),
+                        "margin_blocked": round(margin_blocked, 2),
                         "gross_pnl": round(gross_trade_pnl, 2),
-                        "charges": round(trade_chg.total_charges, 2),
+                        "charges": round(trade_chg.statutory_and_brokerage, 2),
+                        "slippage_cost": round(trade_chg.slippage_cost, 2),
                         "pnl": round(net_trade_pnl, 2),
                         "return_pct": round(ret_pct, 2),
                         "exit_reason": reason,
@@ -992,8 +793,9 @@ class BacktestEngine:
                 exit_cost = (shares * exit_px_raw) * cost_rate
                 cum_charges_paid += exit_cost
                 pnl = gross_trade_pnl - entry_cost - exit_cost
-                ret_pct = (pnl / max(1.0, shares * entry_price)) * 100.0
-                cash += (shares * entry_price) + gross_trade_pnl - exit_cost
+                denom = max(1.0, margin_blocked if is_futures_contract else (shares * entry_price))
+                ret_pct = (pnl / denom) * 100.0
+                cash += margin_blocked + gross_trade_pnl - exit_cost
                 trades.append(
                     {
                         "symbol": dl_meta["symbol"],
@@ -1005,8 +807,11 @@ class BacktestEngine:
                         "qty": shares,
                         "entry_price": round(entry_price, 2),
                         "exit_price": round(exit_px_raw, 2),
+                        "notional_value": round(shares * entry_price, 2),
+                        "margin_blocked": round(margin_blocked, 2),
                         "gross_pnl": round(gross_trade_pnl, 2),
                         "charges": round(entry_cost + exit_cost, 2),
+                        "slippage_cost": 0.0,
                         "pnl": round(pnl, 2),
                         "return_pct": round(ret_pct, 2),
                         "exit_reason": reason,
@@ -1025,6 +830,7 @@ class BacktestEngine:
             extreme_since_entry = 0.0
             active_stop_lvl = None
             trail_steps_armed = -1
+            margin_blocked = 0.0
 
         n_rows = len(rows)
         for i, bar in enumerate(rows):
@@ -1061,6 +867,7 @@ class BacktestEngine:
                 and in_window
                 and not is_session_last_bar
                 and not at_or_after_sq
+                and not (eff_expiry and cur_day >= eff_expiry)
             ):
                 bar_vol = int(float(bar.get("volume") or 0))
                 entered_this_bar = _open_trade(bar_open, bar_ts, i, pending_entry_side, bar_vol=bar_vol)
@@ -1115,8 +922,8 @@ class BacktestEngine:
                             active_stop_lvl = trail_st.active_stop
                             trail_steps_armed = trail_st.trail_steps
                     else:
-                        if not entered_this_bar and bar_high > extreme_since_entry:
-                            extreme_since_entry = bar_high
+                        # C-08 consistent intrabar ordering: test TSL against previous bar's extreme,
+                        # and update `extreme_since_entry` ONLY after bar exit checks pass.
                         stop_lvl = round_stop_price(entry_price * (1.0 - sl_pct / 100.0), is_short=False, tick_size=eff_tick_size)
                         tsl_lvl = round_stop_price(extreme_since_entry * (1.0 - tsl_pct / 100.0), is_short=False, tick_size=eff_tick_size)
                         if sl_pct > 0 and bar_low <= stop_lvl:
@@ -1159,7 +966,7 @@ class BacktestEngine:
                         elif is_session_last_bar:
                             exit_px = bar_close
                             exit_reason = "MIS_EOD_SQUAREOFF"
-                        elif entered_this_bar and bar_high > extreme_since_entry:
+                        elif bar_high > extreme_since_entry:
                             extreme_since_entry = bar_high
                 else:
                     tp_lvl = round_target_price(entry_price * (1.0 - tp_pct / 100.0), is_short=True, tick_size=eff_tick_size)
@@ -1205,8 +1012,8 @@ class BacktestEngine:
                             active_stop_lvl = trail_st.active_stop
                             trail_steps_armed = trail_st.trail_steps
                     else:
-                        if not entered_this_bar and bar_low < extreme_since_entry:
-                            extreme_since_entry = bar_low
+                        # C-08 consistent intrabar ordering: test TSL against previous bar's extreme,
+                        # and update `extreme_since_entry` ONLY after bar exit checks pass.
                         stop_lvl = round_stop_price(entry_price * (1.0 + sl_pct / 100.0), is_short=True, tick_size=eff_tick_size)
                         tsl_lvl = round_stop_price(extreme_since_entry * (1.0 + tsl_pct / 100.0), is_short=True, tick_size=eff_tick_size)
                         if sl_pct > 0 and bar_high >= stop_lvl:
@@ -1249,8 +1056,37 @@ class BacktestEngine:
                         elif is_session_last_bar:
                             exit_px = bar_close
                             exit_reason = "MIS_EOD_SQUAREOFF"
-                        elif entered_this_bar and bar_low < extreme_since_entry:
+                        elif bar_low < extreme_since_entry:
                             extreme_since_entry = bar_low
+
+                # C-12: Continuous futures roll or contract expiry settlement
+                bar_day_str = str(bar.get("trade_date") or bar_ts)[:10]
+                if not exit_reason and is_futures_contract and roll_dates_set and bar_day_str in roll_dates_set and bar_day_str not in rolled_days:
+                    rolled_days.add(bar_day_str)
+                    roll_dir = "SELL" if pos_is_short else "BUY"
+                    roll_qty = shares
+                    roll_cost_inr = round((roll_qty * bar_close) * (eff_roll_cost_bps / 10000.0), 2)
+                    _close_trade(bar_close, bar_ts, i, "CONTINUOUS_ROLL_EXIT")
+                    if roll_cost_inr > 0:
+                        cash -= roll_cost_inr
+                        cum_charges_paid += roll_cost_inr
+                        if total_charges_acc is not None:
+                            total_charges_acc.slippage_cost += roll_cost_inr
+                    reopened = _open_trade(bar_close, bar_ts, i, roll_dir, bar_vol=int(float(bar.get("volume") or 0)))
+                    roll_events.append(
+                        {
+                            "date": bar_day_str,
+                            "bar_idx": i,
+                            "price": round(bar_close, 2),
+                            "qty": roll_qty,
+                            "roll_cost_bps": eff_roll_cost_bps,
+                            "roll_cost_inr": roll_cost_inr,
+                            "reopened": reopened,
+                        }
+                    )
+                elif not exit_reason and eff_expiry and bar_day_str >= eff_expiry:
+                    exit_px = bar_close
+                    exit_reason = "EXPIRY_SETTLEMENT"
 
                 if exit_reason:
                     _close_trade(exit_px, bar_ts, i, exit_reason, pre_slipped=stop_triggered)
@@ -1312,48 +1148,27 @@ class BacktestEngine:
                 raw_curve_gross[-1]["equity"] = round(cash + cum_charges_paid, 2)
 
         final_equity = cash
-        net_pnl = final_equity - cap
-        total_return_pct = (net_pnl / cap) * 100.0
-
-        start_d = date.fromisoformat(str(rows[0]["trade_date"])[:10])
-        end_d = date.fromisoformat(str(rows[-1]["trade_date"])[:10])
-        span_days = max(1, (end_d - start_d).days)
-        years = max(span_days / 365.25, 1.0 / 252.0)
-        if span_days >= 90:
-            cagr_pct: Optional[float] = round(((max(final_equity, 1.0) / cap) ** (1.0 / years) - 1.0) * 100.0, 2)
-            cagr_methodology = "compound_annualized_365_25"
-            sample_warning: Optional[str] = (
-                f"Low trade sample ({len(trades)} trades < 10); metrics may lack statistical significance."
-                if len(trades) < 10
-                else None
-            )
-        else:
-            cagr_pct = None
-            cagr_methodology = "suppressed_short_window_lt_90d"
-            sample_warning = (
-                f"Backtest duration is {span_days} days (< 90 days); CAGR is suppressed to avoid misleading annualization."
-            )
-
-        sharpe_metrics = compute_sharpe_metrics(raw_curve, cap, tf, exchange=clean_exch)
-        sharpe: Optional[float] = sharpe_metrics["sharpe_ratio"]
-        trade_stats = compute_trade_summary_stats(trades, use_gross=False, raw_curve=raw_curve, initial_capital=cap)
-        trade_stats_gross = compute_trade_summary_stats(
-            trades, use_gross=True, raw_curve=raw_curve_gross, initial_capital=cap
+        canon = compute_canonical_backtest_metrics(
+            initial_capital=cap,
+            final_equity=final_equity,
+            raw_curve=raw_curve,
+            trades=trades,
+            timeframe=tf,
+            exchange=clean_exch,
+            raw_curve_gross=raw_curve_gross,
         )
-        monthly_returns = compute_monthly_returns(raw_curve, trades, cap)
-        monthly_returns_gross = compute_monthly_returns(raw_curve_gross, trades, cap)
+        net_pnl = canon["net_pnl"]
+        total_return_pct = canon["total_return_pct"]
+        cagr_pct = canon["cagr_pct"]
+        span_days = canon["duration_days"]
+        cagr_methodology = canon["cagr_methodology"]
+        sample_warning = canon["sample_warning"]
         if sample_warning:
             warnings.append(sample_warning)
-        if sharpe_metrics.get("sharpe_warning"):
-            warnings.append(str(sharpe_metrics["sharpe_warning"]))
+        if canon.get("sharpe_warning"):
+            warnings.append(str(canon["sharpe_warning"]))
 
-        curve = raw_curve
-        if len(raw_curve) > 160:
-            step = max(1, len(raw_curve) // 160)
-            sampled = [raw_curve[j] for j in range(0, len(raw_curve), step)]
-            if sampled[-1]["date"] != raw_curve[-1]["date"]:
-                sampled.append(raw_curve[-1])
-            curve = sampled
+        curve = downsample_curve_preserving_extrema(raw_curve, max_points=160, initial_capital=cap)
 
         if progress_cb:
             progress_cb(100, 100, f"Backtest finished ({len(trades)} trades, Net PnL ₹{net_pnl:,.2f}).")
@@ -1362,13 +1177,15 @@ class BacktestEngine:
         charges_breakdown = total_charges_acc.to_dict()
         statutory_charges_only = round(float(total_charges_acc.statutory_and_brokerage), 2)
         slippage_cost_total = round(float(total_charges_acc.slippage_cost), 2)
+        total_cost_incl_slippage = round(float(total_charges_acc.total_cost_including_slippage), 2)
         net_pnl_before_slippage = round(gross_pnl_total - statutory_charges_only, 2)
         pnl_breakdown = {
             "gross_pnl": round(gross_pnl_total, 2),
             "statutory_and_brokerage_charges": statutory_charges_only,
             "net_pnl_before_slippage": net_pnl_before_slippage,
             "slippage_cost": slippage_cost_total,
-            "total_charges": round(float(charges_breakdown["total_charges"]), 2),
+            "total_charges": statutory_charges_only,
+            "total_cost_including_slippage": total_cost_incl_slippage,
             "net_pnl_after_slippage": round(net_pnl, 2),
         }
         cost_model = {
@@ -1471,30 +1288,35 @@ class BacktestEngine:
             "slippage_cost": slippage_cost_total,
             "net_pnl_before_slippage": net_pnl_before_slippage,
             "pnl_breakdown": pnl_breakdown,
-            "total_charges": round(float(charges_breakdown["total_charges"]), 2),
+            "total_charges": statutory_charges_only,
+            "total_cost_including_slippage": total_cost_incl_slippage,
             "charges_profile": charges_cfg.profile,
             "execution_profile": exec_cfg.profile,
             "liquidity_tier": exec_cfg.liquidity_tier,
             "segment": charges_cfg.segment,
             "cost_model": cost_model,
             "charges_breakdown": charges_breakdown,
-            "net_pnl": round(net_pnl, 2),
-            "total_return_pct": round(total_return_pct, 2),
-            "cagr_pct": cagr_pct,
-            "annualized_return_pct": cagr_pct,
-            "duration_days": span_days,
-            "cagr_methodology": cagr_methodology,
-            "sample_warning": sample_warning,
             "warnings": warnings,
-            "max_drawdown_pct": round(max_drawdown_pct, 2),
-            "sharpe_ratio": sharpe,
-            "daily_sharpe_ratio": sharpe_metrics["daily_sharpe_ratio"],
-            "bar_sharpe_ratio": sharpe_metrics["bar_sharpe_ratio"],
-            "sharpe_method": sharpe_metrics["sharpe_method"],
-            "sharpe_suppressed": sharpe_metrics["sharpe_suppressed"],
-            "sharpe_warning": sharpe_metrics["sharpe_warning"],
-            "risk_free_rate_pct": sharpe_metrics["risk_free_rate_pct"],
             "tick_size": eff_tick_size,
+            "lot_size": eff_lot_size,
+            "contract_expiry": eff_expiry,
+            "is_futures_contract": is_futures_contract,
+            "fno_margin_model": {
+                "is_derivative": is_derivative_req,
+                "is_futures": is_futures_contract,
+                "lot_size": eff_lot_size,
+                "expiry": eff_expiry,
+                "span_margin_pct": span_pct if is_futures_contract else 0.0,
+                "exposure_margin_pct": exp_pct if is_futures_contract else 0.0,
+                "total_margin_pct": eff_futures_margin_pct if is_futures_contract else 100.0,
+                "roll_rule": eff_roll_rule,
+                "roll_days_before_expiry": eff_roll_days,
+                "roll_cost_bps": eff_roll_cost_bps,
+                "roll_events_count": len(roll_events),
+            },
+            "roll_events": roll_events,
+            "survivorship_status": "single_symbol",
+            "survivorship_label": f"Single Symbol ({dl_meta['symbol']})",
             "execution_assumptions": {
                 "execution_profile": exec_cfg.profile,
                 "liquidity_tier": exec_cfg.liquidity_tier,
@@ -1502,29 +1324,29 @@ class BacktestEngine:
                 "no_same_bar_strategy_exit": True,
                 "entry_bar_stop_checked": True,
                 "intrabar_tiebreak": "stop_before_target",
+                "trailing_stop_extreme_rule": "previous_bar_extreme_then_update",
                 "gap_through_stops": True,
                 "stop_slippage_applied": exec_cfg.min_stop_slippage_bps > 0.0 or exec_cfg.slippage_bps > 0.0,
                 "stop_slippage_multiplier": exec_cfg.stop_slippage_multiplier,
                 "min_stop_slippage_bps": exec_cfg.min_stop_slippage_bps,
                 "tick_size": eff_tick_size,
+                "lot_size": eff_lot_size,
+                "derivative_lot_size_fail_closed": True,
                 "tick_aligned_prices": True,
                 "slippage_bps": float(charges_cfg.slippage_bps),
                 "spread_bps": eff_spread_bps,
                 "max_volume_participation_pct": vol_cap_pct,
                 "capital_per_trade": eff_cap_per_trade,
                 "max_position_pct": eff_max_pos_pct,
-                "sharpe_method": sharpe_metrics["sharpe_method"],
-                "sharpe_bars_per_year": sharpe_metrics["sharpe_bars_per_year"],
-                "risk_free_rate_pct": sharpe_metrics["risk_free_rate_pct"],
+                "sharpe_method": canon["sharpe_method"],
+                "sharpe_bars_per_year": canon["sharpe_bars_per_year"],
+                "risk_free_rate_pct": canon["risk_free_rate_pct"],
+                "max_drawdown_method": canon["max_drawdown_method"],
                 "indicator_backend": resolved_backend,
                 "warmup_multiplier": MIN_RECURSIVE_WARMUP_MULTIPLIER,
                 "warmup_bars_enforced": warmup_bars_enforced,
             },
-            **trade_stats,
-            "stats_net": trade_stats,
-            "stats_gross": trade_stats_gross,
-            "monthly_returns": monthly_returns,
-            "monthly_returns_gross": monthly_returns_gross,
+            **canon,
             "equity_curve": curve,
             "trades": trades,
             "deploy_spec": {

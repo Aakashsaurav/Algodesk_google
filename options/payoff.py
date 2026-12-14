@@ -68,11 +68,12 @@ def resolve_option_lot_size(
     *,
     expiry: Optional[str] = None,
     exchange: Optional[str] = None,
+    require_instrument_master: bool = False,
 ) -> Dict[str, Any]:
     """
     Resolve option lot size for `(underlying, expiry)` from the synced instrument master first.
-    Falls back to 2026 SEBI index lot sizes only when the master has not been synced locally,
-    always tagging `lot_size_source` transparently.
+    Falls back to 2026 SEBI index lot sizes only when `require_instrument_master=False` and the
+    master has not been synced locally, always tagging `lot_size_source` transparently.
     """
     u = (underlying or "NIFTY").strip().upper()
     try:
@@ -91,6 +92,12 @@ def resolve_option_lot_size(
             }
     except Exception:
         pass
+
+    if require_instrument_master:
+        raise ValueError(
+            f"Option lot size for '{u}' (expiry={expiry or 'any'}) is missing from the local instrument master. "
+            "Sync the instrument master before running F&O backtests; refusing silent fallback."
+        )
 
     fallback_lot = SEBI_2026_FALLBACK_LOT_SIZES.get(u, 65)
     return {
@@ -202,6 +209,8 @@ class OptionLeg:
     pricing_source: str = "theoretical_bsm_fallback"
     instrument_key: str = ""
     trading_symbol: str = ""
+    bid: float = 0.0
+    ask: float = 0.0
 
     @property
     def quantity(self) -> int:
@@ -420,13 +429,22 @@ def analyze_options_strategy(
     charges_overrides: Optional[Dict[str, Any]] = None,
     exchange: str = "NSE",
     points: int = 81,
+    option_spread_bps: float = 30.0,
+    is_stock_option: Optional[bool] = None,
+    model_exercise_stt: bool = True,
 ) -> Dict[str, Any]:
     """
     Compute full multi-leg expiry & T+0 payoff curves, net Greeks, breakevens, POP,
-    SPAN+Exposure or heuristic margin, and exact 2026 Indian options charges.
+    SPAN+Exposure or hedged heuristic margin, bid-ask liquidity impact, ITM exercise
+    STT / physical settlement warnings, and exact 2026 Indian options charges.
     """
     s0 = max(1.0, float(spot))
     u = (underlying or "NIFTY").strip().upper()
+    stock_opt_flag = (
+        bool(is_stock_option)
+        if is_stock_option is not None
+        else (u not in INDEX_DIVIDEND_YIELD_PCT and u not in SEBI_2026_FALLBACK_LOT_SIZES)
+    )
     dte = max(0.25, float(dte_days or 7.0))
     t_yr = dte / 365.0
     if rate_pct is not None:
@@ -485,7 +503,9 @@ def analyze_options_strategy(
                 iv_pct=iv,
                 pricing_source=src,
                 instrument_key=str(raw.get("instrument_key") or ""),
-                trading_symbol=str(raw.get("trading_symbol") or ""),
+                trading_symbol=str(raw.get("trading_symbol") or raw.get("tradingsymbol") or ""),
+                bid=max(0.0, float(raw.get("bid") or 0.0)),
+                ask=max(0.0, float(raw.get("ask") or 0.0)),
             )
         )
 
@@ -520,6 +540,8 @@ def analyze_options_strategy(
     net_theta = 0.0
     net_vega = 0.0
     net_premium_flow = 0.0  # +ve = net credit received, -ve = net debit paid
+    est_spread_cost = 0.0
+    eff_spread_bps = max(0.0, float(option_spread_bps or 0.0)) if (charges_profile or "").lower() != "zero" else 0.0
     leg_details: List[Dict[str, Any]] = []
     resolved_fwd = None
 
@@ -541,6 +563,15 @@ def analyze_options_strategy(
         net_theta += sign * g["theta_day"] * lg.quantity
         net_vega += sign * g["vega"] * lg.quantity
         net_premium_flow += (-sign) * lg.premium * lg.quantity
+
+        # Bid-ask liquidity spread cost: use live quote half-spread when available, else option_spread_bps
+        if lg.bid > 0.0 and lg.ask > lg.bid:
+            leg_spread = ((lg.ask - lg.bid) * 0.5) * lg.quantity
+        elif eff_spread_bps > 0.0 and lg.premium > 0.0:
+            leg_spread = (lg.premium * (eff_spread_bps / 10000.0)) * lg.quantity
+        else:
+            leg_spread = 0.0
+        est_spread_cost += leg_spread
 
         open_leg = charges_engine.calculate_leg(
             side=lg.side, price=lg.premium, quantity=lg.quantity, cfg=chg_cfg, include_slippage=True
@@ -564,6 +595,8 @@ def analyze_options_strategy(
                 "qty": lg.quantity,
                 "quantity": lg.quantity,
                 "premium": lg.premium,
+                "bid": lg.bid,
+                "ask": lg.ask,
                 "iv_pct": lg.iv_pct,
                 "pricing_source": lg.pricing_source,
                 "instrument_key": lg.instrument_key,
@@ -576,11 +609,28 @@ def analyze_options_strategy(
                 "theta": round(sign * g["theta"], 4),
                 "theta_day": round(sign * g["theta_day"] * lg.quantity, 4),
                 "vega": round(sign * g["vega"] * lg.quantity, 4),
-                "estimated_charges": round(leg_chg.total_charges, 2),
+                "estimated_charges": round(leg_chg.statutory_and_brokerage, 2),
+                "estimated_spread_cost": round(leg_spread, 2),
             }
         )
 
-    charges_inr = round(total_chg.total_charges, 2)
+    charges_inr = round(total_chg.statutory_and_brokerage, 2)
+    spread_cost_inr = round(est_spread_cost, 2)
+    total_friction_inr = round(total_chg.total_cost_including_slippage + est_spread_cost, 2)
+
+    # ITM option exercise STT (0.15% on intrinsic value for exercised ITM long options)
+    def _expiry_exercise_stt(spot_exp: float) -> float:
+        if not model_exercise_stt or (charges_profile or "").lower() == "zero":
+            return 0.0
+        stt_ex = 0.0
+        for lg in parsed:
+            if lg.side != "BUY":
+                continue
+            intrinsic = max(0.0, spot_exp - lg.strike) if lg.option_type == "CE" else max(0.0, lg.strike - spot_exp)
+            if intrinsic > 0.0:
+                # 0.15% STT on intrinsic value on exercise (SEBI / Finance Act 2026)
+                stt_ex += intrinsic * lg.quantity * 0.0015
+        return stt_ex
 
     # Spot range spanning +/- 12% around spot & all strikes, ensuring all exact strikes are sampled
     strikes = [lg.strike for lg in parsed]
@@ -603,14 +653,15 @@ def analyze_options_strategy(
 
     for x in grid_spots:
         exp_gross = sum(_leg_expiry_pnl(lg, x) for lg in parsed)
-        exp_net = exp_gross - charges_inr
+        ex_stt = _expiry_exercise_stt(x)
+        exp_net = exp_gross - total_friction_inr - ex_stt
         # For T+0 curve, scale forward proportionally with hypothetical spot x if forward_price was supplied
         x_fwd = (forward_price * (x / s0)) if (forward_price is not None and forward_price > 0) else None
         t0_gross = sum(
             _leg_t0_pnl(lg, x, t_yr, r_pct, dividend_yield_pct=eff_div, forward_price=x_fwd)
             for lg in parsed
         )
-        t0_net = t0_gross - (charges_inr * 0.5)
+        t0_net = t0_gross - (total_friction_inr * 0.5)
         curve.append(
             {
                 "spot": round(x, 2),
@@ -619,6 +670,7 @@ def analyze_options_strategy(
                 "expiry_net_pnl": round(exp_net, 2),
                 "t0_pnl": round(t0_net, 2),
                 "t0_net_pnl": round(t0_net, 2),
+                "exercise_stt": round(ex_stt, 2),
             }
         )
         if prev_net is not None and prev_x is not None:
@@ -672,13 +724,35 @@ def analyze_options_strategy(
             profit_weight += w
     pop_pct = (profit_weight / total_weight) * 100.0 if total_weight > 0 else 0.0
 
-    # Margin: prefer authoritative broker SPAN + Exposure API; otherwise explicitly tag heuristic estimate
-    sell_notional = sum(lg.strike * lg.quantity for lg in parsed if lg.side == "SELL")
+    # Margin: prefer authoritative broker SPAN + Exposure API; otherwise hedged SPAN + Exposure heuristic (C-12)
+    short_ce_notional = sum(lg.strike * lg.quantity for lg in parsed if lg.side == "SELL" and lg.option_type == "CE")
+    short_pe_notional = sum(lg.strike * lg.quantity for lg in parsed if lg.side == "SELL" and lg.option_type == "PE")
     buy_debit = sum(lg.premium * lg.quantity for lg in parsed if lg.side == "BUY")
-    heuristic_margin = round(
-        max(abs(max_loss_net), sell_notional * (0.045 if not unlimited_loss else 0.11)) + buy_debit,
-        2,
-    )
+    net_debit_paid = max(0.0, -net_premium_flow)
+    has_short_legs = (short_ce_notional + short_pe_notional) > 0.0
+
+    if not has_short_legs:
+        est_span_heur = 0.0
+        est_exp_heur = 0.0
+        heuristic_margin = round(buy_debit, 2)
+    elif not unlimited_loss:
+        # Defined-risk hedged spread / Iron Condor / Iron Butterfly:
+        # Only one wing (CE or PE) can expire ITM at settlement, so SPAN ≈ max_loss
+        # and NSE Exposure margin (~2.0% index, ~3.5% stock) applies to the dominant short wing.
+        exp_rate = 0.035 if stock_opt_flag else 0.02
+        est_span_heur = abs(max_loss_net)
+        est_exp_heur = max(short_ce_notional, short_pe_notional) * exp_rate
+        heuristic_margin = round(est_span_heur + est_exp_heur + net_debit_paid, 2)
+    else:
+        # Naked short option / straddle / strangle:
+        # Full SPAN on dominant wing + partial calendar/cross-wing margin + exposure on both short wings.
+        span_rate = 0.16 if stock_opt_flag else 0.11
+        exp_rate = 0.035 if stock_opt_flag else 0.02
+        dom_short = max(short_ce_notional, short_pe_notional)
+        sec_short = min(short_ce_notional, short_pe_notional)
+        est_span_heur = (dom_short * span_rate) + (sec_short * 0.03)
+        est_exp_heur = (short_ce_notional + short_pe_notional) * exp_rate
+        heuristic_margin = round(est_span_heur + est_exp_heur + buy_debit, 2)
 
     if isinstance(broker_margin, dict) and float(broker_margin.get("total_margin") or 0.0) > 0:
         est_margin = round(float(broker_margin["total_margin"]), 2)
@@ -691,21 +765,48 @@ def analyze_options_strategy(
     else:
         est_margin = heuristic_margin
         final_margin = heuristic_margin
-        span_margin = 0.0
-        exposure_margin = 0.0
+        span_margin = round(est_span_heur, 2)
+        exposure_margin = round(est_exp_heur, 2)
         margin_source = "estimated_heuristic"
         margin_broker = ""
         margin_warning = (
-            "Margin is a rough heuristic estimate (no active broker SPAN/Exposure API connected). "
-            "Do not use for live position sizing."
+            "Margin is an estimated SPAN+Exposure heuristic (no active broker SPAN/Exposure API connected). "
+            "Verify exact broker basket margin before live position sizing."
         )
+
+    # Stock-option physical settlement & ITM exercise STT audit
+    spot_exercise_stt = round(_expiry_exercise_stt(s0), 2)
+    physical_delivery_notional = (
+        round(sum(lg.strike * lg.quantity for lg in parsed), 2) if stock_opt_flag else 0.0
+    )
+    physical_settlement_warning: Optional[str] = None
+    if stock_opt_flag:
+        physical_settlement_warning = (
+            f"Stock option '{u}' is physically settled on NSE/BSE expiry (notional exposure ₹{physical_delivery_notional:,.0f}). "
+            "ITM positions held into expiry incur physical delivery obligation and 0.15% exercise STT on intrinsic value for long ITM legs."
+        )
+    elif any(lg.side == "BUY" for lg in parsed) and model_exercise_stt:
+        # Index options are cash-settled, still subject to 0.15% exercise STT on intrinsic value if exercised ITM
+        pass
 
     charges_dict = total_chg.to_dict()
     net_prem_label = "Net Credit" if net_premium_flow >= 0 else "Net Debit"
 
+    warnings_list: List[str] = []
+    if pricing_warning:
+        warnings_list.append(pricing_warning)
+    if margin_warning:
+        warnings_list.append(margin_warning)
+    if physical_settlement_warning:
+        warnings_list.append(physical_settlement_warning)
+
     return {
         "ok": True,
         "underlying": u,
+        "is_stock_option": stock_opt_flag,
+        "physical_settlement_required": stock_opt_flag,
+        "physical_delivery_notional_inr": physical_delivery_notional,
+        "physical_settlement_warning": physical_settlement_warning,
         "expiry": expiry or lot_meta.get("expiry"),
         "spot": round(s0, 2),
         "forward_price": resolved_fwd,
@@ -723,6 +824,12 @@ def analyze_options_strategy(
         "exposure_margin_inr": exposure_margin,
         "final_margin_inr": final_margin,
         "charges_profile": chg_cfg.profile,
+        "estimated_charges_inr": charges_inr,
+        "estimated_spread_cost_inr": spread_cost_inr,
+        "estimated_itm_exercise_stt_at_spot_inr": spot_exercise_stt,
+        "total_friction_inr": total_friction_inr,
+        "option_spread_bps": eff_spread_bps,
+        "warnings": warnings_list,
         # Top-level fields consumed by OptionsStudio and API contracts
         "net_premium": round(net_premium_flow, 2),
         "net_premium_label": net_prem_label,
@@ -753,6 +860,8 @@ def analyze_options_strategy(
         "summary": {
             "net_premium_flow": round(net_premium_flow, 2),
             "estimated_charges": charges_inr,
+            "estimated_spread_cost": spread_cost_inr,
+            "total_friction_inr": total_friction_inr,
             "max_profit_net": None if unlimited_profit else round(max_profit_net, 2),
             "max_loss_net": None if unlimited_loss else round(max_loss_net, 2),
             "max_profit_gross": None if unlimited_profit else round(max_profit_gross, 2),
@@ -769,6 +878,7 @@ def analyze_options_strategy(
             "margin_source": margin_source,
             "pricing_source": overall_pricing_source,
             "risk_reward_ratio": rr_net,
+            "physical_settlement_required": stock_opt_flag,
         },
         "greeks": {
             "net_delta": round(net_delta, 4),

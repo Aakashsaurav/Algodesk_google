@@ -14,19 +14,20 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Set up Python 3.11
+      - name: Set up Python 3.13
         uses: actions/setup-python@v5
         with:
-          python-version: "3.11"
+          python-version: "3.13"
 
-      - name: Install Python dependencies (optional runtime stack)
+      - name: Install Python dependencies (web & analytics stack)
         run: |
           python -m pip install --upgrade pip
-          if [ -f requirements.txt ]; then pip install -r requirements.txt; fi
+          if [ -f requirements-web.txt ]; then pip install -r requirements-web.txt; fi
+          if [ -f requirements-analytics.txt ]; then pip install -r requirements-analytics.txt; fi
 
       - name: Compile all Python packages
         run: |
-          python -m compileall -q broker core risk execution deploy backtest screener strategies web config.py
+          python -m compileall -q broker core risk execution deploy backtest screener charges indicators options baskets discover notifications rules technicals web config.py
 
       - name: Run full unit & audit-gate test suite
         run: |

@@ -1043,8 +1043,21 @@ def score_backtest_result(
     ret_pct = _safe_float(res.get("total_return_pct"), 0.0)
     max_dd = abs(_safe_float(res.get("max_drawdown_pct"), 0.0))
     sharpe = _safe_float(res.get("sharpe_ratio"), 0.0)
-    raw_pf = _safe_float(res.get("profit_factor"), 0.0)
-    pf_capped = min(10.0, max(0.0, raw_pf))
+    pf_infinite = bool(res.get("profit_factor_infinite", False))
+    raw_pf_val = res.get("profit_factor")
+    if pf_infinite:
+        pf_capped = 10.0
+        pf_out: Optional[float] = None
+        pf_display = "∞"
+    elif raw_pf_val is None:
+        pf_capped = 0.0
+        pf_out = None
+        pf_display = "0.00"
+    else:
+        raw_pf = _safe_float(raw_pf_val, 0.0)
+        pf_capped = min(10.0, max(0.0, raw_pf))
+        pf_out = round(raw_pf, 2)
+        pf_display = f"{pf_out:.2f}"
     win_rate = _safe_float(res.get("win_rate_pct"), 0.0)
     trades = int(res.get("total_trades") or 0)
     initial_cap = _safe_float(res.get("initial_capital"), 100000.0)
@@ -1083,7 +1096,9 @@ def score_backtest_result(
         "total_return_pct": round(ret_pct, 2),
         "max_drawdown_pct": round(max_dd, 2),
         "sharpe_ratio": round(sharpe, 2),
-        "profit_factor": round(raw_pf, 2),
+        "profit_factor": pf_out,
+        "profit_factor_infinite": pf_infinite,
+        "profit_factor_display": pf_display,
         "calmar": round(calmar, 2),
         "win_rate_pct": round(win_rate, 2),
         "total_trades": trades,
@@ -1951,11 +1966,13 @@ class BacktestOptimizer:
             avg_ann_oos = sum(ann_oos_rates) / float(max(1, len(ann_oos_rates)))
             overall_wfe = round((avg_ann_oos / avg_ann_is) * 100.0, 1) if avg_ann_is > 1e-6 else (100.0 if avg_ann_oos > 0 else 0.0)
             overall_wfe = max(-200.0, min(300.0, overall_wfe))
-            stitched_pf = (
+            stitched_pf_infinite = total_oos_gross_loss == 0 and total_oos_gross_win > 0
+            stitched_pf: Optional[float] = (
                 round(total_oos_gross_win / total_oos_gross_loss, 2)
                 if total_oos_gross_loss > 0
-                else (round(total_oos_gross_win, 2) if total_oos_gross_win > 0 else 0.0)
+                else (None if stitched_pf_infinite else 0.0)
             )
+            stitched_pf_display = "∞" if stitched_pf_infinite else f"{(stitched_pf or 0.0):.2f}"
             stitched_wr = round((total_oos_wins / float(total_oos_trades)) * 100.0, 2) if total_oos_trades > 0 else 0.0
 
             recommended_params = wf_fold_results[-1]["best_params"] if wf_fold_results else agg_trials[0]["params"]
@@ -2007,6 +2024,8 @@ class BacktestOptimizer:
                     "stitched_return_pct": stitched_ret_pct,
                     "stitched_max_drawdown_pct": round(stitched_max_dd, 2),
                     "stitched_profit_factor": stitched_pf,
+                    "stitched_profit_factor_infinite": stitched_pf_infinite,
+                    "stitched_profit_factor_display": stitched_pf_display,
                     "stitched_win_rate_pct": stitched_wr,
                     "stitched_total_trades": total_oos_trades,
                     "stitched_total_charges": round(total_oos_charges, 2),

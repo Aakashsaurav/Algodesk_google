@@ -342,21 +342,21 @@ class TestAuditN05PortfolioEngine(unittest.TestCase):
 
     def test_sharpe_min_sample_guard_and_canonical_risk_free_rate(self) -> None:
         start = date(2026, 1, 5)
-        days_40 = _trading_days(start, 40)
+        days_65 = _trading_days(start, 65)
         eq = 500000.0
         curve = []
         pattern = [0.006, -0.002, 0.005, 0.001, -0.003, 0.007, 0.002, -0.001]
-        for i, d in enumerate(days_40):
+        for i, d in enumerate(days_65):
             eq *= 1.0 + pattern[i % len(pattern)]
             curve.append({"date": d.isoformat(), "equity": eq})
 
-        # < 30 days suppressed
+        # < 60 days suppressed (C-10)
         short_m = compute_sharpe_metrics(curve[:20], initial_capital=500000.0, timeframe="1day", exchange="NSE")
         self.assertIsNone(short_m["sharpe_ratio"])
         self.assertTrue(short_m["sharpe_suppressed"])
-        self.assertIn("30", short_m["sharpe_warning"])
+        self.assertIn("60", short_m["sharpe_warning"])
 
-        # >= 30 days computed using canonical 6.5% risk-free rate
+        # >= 60 days computed using canonical 6.5% risk-free rate
         rf65 = compute_sharpe_metrics(curve, initial_capital=500000.0, timeframe="1day", exchange="NSE")
         rf0 = compute_sharpe_metrics(curve, initial_capital=500000.0, timeframe="1day", exchange="NSE", risk_free_rate_pct=0.0)
         self.assertEqual(rf65["risk_free_rate_pct"], config.RISK_FREE_RATE_PCT)

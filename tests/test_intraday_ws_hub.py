@@ -315,7 +315,7 @@ class TestZeroApiCallConsumersWithActiveWSHub(unittest.TestCase):
             hist = HistoricalDataManager(db_path=Path(tmpdir) / "hist.db")
             feed = _FakeFeedForHub()
             hub = Nifty500IntradayWSHub(hist_manager=hist, feed_manager=feed, flush_interval_sec=60.0)
-            today_d = datetime.now(tz=IST_TZ).date()
+            today_d = date(2026, 4, 15)  # Deterministic NSE trading weekday (Wednesday, non-holiday)
             # Seed 100 1-minute bars (20 x 5-minute bars) for today in local store via hub upsert
             bars_1m = _make_1m_bars(today_d, "09:15", 100, base_price=150.0)
             hist.upsert_live_1m_bars(symbol="RELIANCE", exchange="NSE", bars=bars_1m, provider="upstox")
@@ -342,7 +342,9 @@ class TestZeroApiCallConsumersWithActiveWSHub(unittest.TestCase):
 
                 with (
                     patch("core.intraday_ws_hub.intraday_ws_hub", hub),
+                    patch("core.intraday_ws_hub.datetime", _FakeMiddayDt),
                     patch("screener.engine.datetime", _FakeMiddayDt),
+                    patch("screener.alerts.datetime", _FakeMiddayDt),
                     patch("screener.live_engine.datetime", _FakeMiddayDt),
                     patch.object(hist, "download", side_effect=AssertionError("REST download must NOT be called!")),
                 ):

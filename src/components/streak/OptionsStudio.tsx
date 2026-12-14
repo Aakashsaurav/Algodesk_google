@@ -63,6 +63,10 @@ interface OptionsAnalysis {
   pricing_warning?: string | null;
   lot_size_source?: string;
   warnings?: string[];
+  estimated_spread_cost_inr?: number;
+  estimated_itm_exercise_stt_at_spot_inr?: number;
+  physical_settlement_required?: boolean;
+  physical_settlement_warning?: string | null;
   charges: ChargeBreakdown;
   net_greeks: { delta: number; gamma: number; theta: number; vega: number };
   legs: Array<OptionLeg & { qty: number; bs_price: number; delta: number; gamma: number; theta: number; vega: number }>;
@@ -265,13 +269,15 @@ export function OptionsStudio({ templates, initialTemplate }: Props) {
     setSpot(defs.spot);
     setStep(defs.step);
     setLotSize(defs.lotSize);
-    void loadTemplate(activeTemplate, {
-      underlying: upper,
-      expiry: '',
-      spot: defs.spot,
-      step: defs.step,
-      liveChainRows: [],
-    });
+    void loadLiveChain(upper, '').catch(() =>
+      loadTemplate(activeTemplate, {
+        underlying: upper,
+        expiry: '',
+        spot: defs.spot,
+        step: defs.step,
+        liveChainRows: [],
+      })
+    );
   };
 
   useEffect(() => {
@@ -282,18 +288,34 @@ export function OptionsStudio({ templates, initialTemplate }: Props) {
     const st = initialTemplate?.step ?? defs.step;
     const ls = initialTemplate?.lotSize;
     setUnderlying(u);
+    setActiveTemplate(tid);
     setSpot(sp);
     setStep(st);
     if (ls) setLotSize(ls);
-    void loadTemplate(tid, {
-      underlying: u,
-      spot: sp,
-      step: st,
-      lotSize: ls,
-      dteDays: 7,
-      ivPct: 15,
-      chargesProfile: 'zerodha',
-    });
+    // C-12: Auto-sync live option chain & instrument-master lot size on mount instead of sitting on stale 24200 default
+    if (!initialTemplate?.spot) {
+      void loadLiveChain(u, '').catch(() =>
+        loadTemplate(tid, {
+          underlying: u,
+          spot: sp,
+          step: st,
+          lotSize: ls,
+          dteDays: 7,
+          ivPct: 15,
+          chargesProfile: 'zerodha',
+        })
+      );
+    } else {
+      void loadTemplate(tid, {
+        underlying: u,
+        spot: sp,
+        step: st,
+        lotSize: ls,
+        dteDays: 7,
+        ivPct: 15,
+        chargesProfile: 'zerodha',
+      });
+    }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [initialTemplate?.id, initialTemplate?.spot, initialTemplate?.underlying]);
 
@@ -447,15 +469,26 @@ export function OptionsStudio({ templates, initialTemplate }: Props) {
             Fwd {analysis.forward_price.toFixed(1)} · Div {analysis.dividend_yield_pct ?? 1.2}% · Rf {analysis.risk_free_rate_pct ?? 6.5}%
           </span>
         )}
+        {typeof analysis?.estimated_spread_cost_inr === 'number' && analysis.estimated_spread_cost_inr > 0 && (
+          <span className="rounded border border-slate-700 bg-[#111827] px-2 py-0.5 text-slate-300">
+            Bid-Ask Spread: {fmtInr(analysis.estimated_spread_cost_inr)}
+          </span>
+        )}
+        {typeof analysis?.span_margin_inr === 'number' && analysis.span_margin_inr > 0 && (
+          <span className="text-slate-400">
+            SPAN {fmtInr(analysis.span_margin_inr)} + Exp {fmtInr(analysis.exposure_margin_inr ?? 0)}
+          </span>
+        )}
       </div>
 
-      {(analysis?.pricing_warning || analysis?.margin_warning || chainStatus?.warning) && (
+      {(analysis?.pricing_warning || analysis?.margin_warning || analysis?.physical_settlement_warning || chainStatus?.warning) && (
         <div className="flex items-start gap-2.5 rounded-lg border border-amber-800/70 bg-amber-950/30 px-4 py-2.5 text-xs text-amber-200">
           <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-400" />
           <div className="space-y-0.5">
             {chainStatus?.warning && <p>{chainStatus.warning}</p>}
             {analysis?.pricing_warning && <p>{analysis.pricing_warning}</p>}
             {analysis?.margin_warning && <p>{analysis.margin_warning}</p>}
+            {analysis?.physical_settlement_warning && <p>{analysis.physical_settlement_warning}</p>}
           </div>
         </div>
       )}

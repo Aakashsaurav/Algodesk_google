@@ -302,7 +302,9 @@ interface BacktestResultPayload {
   sharpe_ratio: number | null;
   total_trades: number;
   win_rate_pct: number;
-  profit_factor: number;
+  profit_factor: number | null;
+  profit_factor_infinite?: boolean;
+  profit_factor_display?: string;
   equity_curve: EquityCurvePoint[];
   trades: BacktestTrade[];
 }
@@ -2988,7 +2990,7 @@ export function AnalyticsConsole({
                 <div>
                   <div className="text-slate-500">Sharpe</div>
                   <div className="mt-1 text-sm font-semibold text-slate-100">
-                    {btResult.sharpe_ratio !== null && btResult.sharpe_ratio !== undefined ? btResult.sharpe_ratio : 'N/A (<30d)'}
+                    {btResult.sharpe_ratio !== null && btResult.sharpe_ratio !== undefined ? btResult.sharpe_ratio : 'N/A (<60d/<30t)'}
                   </div>
                 </div>
                 <div>
@@ -3001,7 +3003,9 @@ export function AnalyticsConsole({
                 </div>
                 <div>
                   <div className="text-slate-500">Profit Factor</div>
-                  <div className="mt-1 text-sm font-semibold text-sky-400">{btResult.profit_factor}</div>
+                  <div className="mt-1 text-sm font-semibold text-sky-400">
+                    {btResult.profit_factor_display ?? (btResult.profit_factor_infinite ? '∞' : (btResult.profit_factor ?? 0))}
+                  </div>
                 </div>
               </div>
 

@@ -14,11 +14,41 @@ trading rehearses the exact same fill mechanics as Backtest and Live (C-06).
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
+from decimal import Decimal, ROUND_CEILING, ROUND_FLOOR, ROUND_HALF_UP
 from typing import Any, Dict, Optional, Set
 
 from config import config
-from backtest.risk_rules import round_fill_price
+
+
+def _round_to_tick(price: float, tick_size: Optional[float] = None, mode: str = "nearest") -> float:
+    px = float(price)
+    if not math.isfinite(px) or px <= 0.0:
+        return round(px, 2) if math.isfinite(px) else 0.0
+    tick = float(tick_size if tick_size is not None else config.DEFAULT_TICK_SIZE)
+    if tick <= 0.0 or not math.isfinite(tick):
+        return round(px, 2)
+    t = Decimal(str(tick))
+    p = Decimal(str(round(px, 8)))
+    ticks = p / t
+    nearest_int = ticks.to_integral_value(rounding=ROUND_HALF_UP)
+    if abs(ticks - nearest_int) <= Decimal("1e-6"):
+        snapped = nearest_int * t
+    elif mode == "floor":
+        snapped = ticks.to_integral_value(rounding=ROUND_FLOOR) * t
+    elif mode == "ceil":
+        snapped = ticks.to_integral_value(rounding=ROUND_CEILING) * t
+    else:
+        snapped = nearest_int * t
+    if snapped <= Decimal("0"):
+        snapped = t
+    return float(snapped)
+
+
+def round_fill_price(price: float, side: str, tick_size: Optional[float] = None) -> float:
+    s = str(side or "BUY").strip().upper()
+    return _round_to_tick(price, tick_size=tick_size, mode="ceil" if s == "BUY" else "floor")
 
 # Realistic NSE defaults (C-05 / C-06)
 DEFAULT_EXECUTION_PROFILE = "realistic_nse"

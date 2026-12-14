@@ -166,10 +166,11 @@ class TestChargesEngine2026(unittest.TestCase):
         self.assertAlmostEqual(itc_z["stt"], 29.83, places=2)
         self.assertAlmostEqual(itc_z["exchange_txn"], 7.09, places=2)
         self.assertAlmostEqual(itc_z["sebi_fee"], 0.24, places=2)
-        self.assertAlmostEqual(itc_z["gst"], 8.52, places=2)
+        self.assertAlmostEqual(itc_z["ipft"], 0.24, places=2)
+        self.assertAlmostEqual(itc_z["gst"], 8.56, places=2)
         self.assertAlmostEqual(itc_z["stamp_duty"], 3.58, places=2)
         self.assertAlmostEqual(itc_z["slippage_cost"], 0.00, places=2)
-        self.assertAlmostEqual(itc_z["total_charges"], 89.26, places=2)
+        self.assertAlmostEqual(itc_z["total_charges"], 89.54, places=2)
 
         # Small trade BAJAJHFL (Sell 1 @ 78.20, Buy 1 @ 78.02): Zerodha 0.03% vs Upstox 0.1%
         bajaj_z = self.engine.calculate_round_trip(
@@ -597,9 +598,9 @@ class TestDeploymentManagerLifecycle(unittest.TestCase):
         snap = self.mgr.list_deployments()
         rec = next(d for d in snap["deployments"] if d["id"] == dep_id)
         self.assertEqual(len(rec["trades"]), 1)
-        # Exact Zerodha NSE intraday charges for Sell 396 @ 301.35 / Buy 396 @ 301.20 = ₹89.26 (NO fake slippage!)
-        self.assertAlmostEqual(rec["trades"][0]["charges"], 89.26, places=2)
-        self.assertAlmostEqual(rec["total_charges"], 89.26, places=2)
+        # Exact Zerodha NSE intraday charges for Sell 396 @ 301.35 / Buy 396 @ 301.20 = ₹89.54 (includes NSE IPFT, NO fake slippage!)
+        self.assertAlmostEqual(rec["trades"][0]["charges"], 89.54, places=2)
+        self.assertAlmostEqual(rec["total_charges"], 89.54, places=2)
 
     def test_live_alert_queue_and_kill_switch_gating(self) -> None:
         res = self.mgr.deploy(

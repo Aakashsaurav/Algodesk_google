@@ -695,12 +695,12 @@ class SafeStrat(BacktestStrategy):
 
     # ── Test 10: Backtest Sharpe Consistency, Short Gap-Stop & Completed-Bar
     def test_10_backtest_sharpe_short_gap_stop_and_completed_bar_cache(self) -> None:
-        # Build identical daily equity trajectory sampled at 1day vs 5minute (>= 30 trading days for valid Sharpe)
+        # Build identical daily equity trajectory sampled at 1day vs 5minute (>= 60 trading days for valid Sharpe)
         daily_curve = []
         five_min_curve = []
         eq = 100000.0
         base_pattern = [0.008, -0.003, 0.011, -0.002, 0.009, 0.005, -0.004, 0.007, 0.006, 0.003]
-        daily_changes = (base_pattern * 4)[:35]
+        daily_changes = (base_pattern * 7)[:65]
         start_day = date(2026, 7, 6)
         for i, chg in enumerate(daily_changes):
             d_str = (start_day + timedelta(days=i)).isoformat()
@@ -720,7 +720,7 @@ class SafeStrat(BacktestStrategy):
         self.assertAlmostEqual(s_day["sharpe_ratio"], s_5m["sharpe_ratio"], places=2)
         self.assertEqual(s_5m["sharpe_method"], "daily_resampled_sqrt252")
 
-        # Short sample (< 30 trading days) must suppress Sharpe ratio
+        # Short sample (< 60 trading days) must suppress Sharpe ratio
         s_short = compute_sharpe_metrics(daily_curve[:10], initial_capital=100000.0, timeframe="1day", exchange="NSE")
         self.assertIsNone(s_short["sharpe_ratio"])
         self.assertTrue(s_short["sharpe_suppressed"])

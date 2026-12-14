@@ -341,6 +341,9 @@ export function BacktestResultsView({
 
   const handleDownloadCsv = () => {
     if (!activeTrades.length) return;
+    const survStatus =
+      result.survivorship_status ||
+      (result.universe_point_in_time ? 'point_in_time_verified' : 'survivor_biased');
     const headers = [
       'Symbol',
       'Side',
@@ -350,10 +353,12 @@ export function BacktestResultsView({
       'Entry Price',
       'Exit Price',
       'Gross P&L',
-      'Charges',
+      'Statutory & Brokerage Charges',
+      'Slippage Cost',
       'Net P&L',
       'Return %',
       'Exit Reason',
+      'Survivorship Status',
     ];
     const lines = [headers.join(',')];
     for (const t of activeTrades) {
@@ -368,9 +373,11 @@ export function BacktestResultsView({
           t.exit_price.toFixed(2),
           t.gross_pnl.toFixed(2),
           t.charges.toFixed(2),
+          Number(t.slippage_cost ?? 0).toFixed(2),
           t.pnl.toFixed(2),
           t.return_pct.toFixed(2),
           `"${(t.exit_reason || '').replace(/"/g, '""')}"`,
+          survStatus,
         ].join(',')
       );
     }
@@ -559,6 +566,29 @@ export function BacktestResultsView({
               <span className={`inline-flex items-center rounded border px-2 py-0.5 font-semibold ${adjToneClass}`}>
                 Data: {adjStatusLabel}
               </span>
+              {(() => {
+                const isPit =
+                  result.survivorship_status === 'point_in_time_verified' ||
+                  Boolean(result.universe_point_in_time);
+                const sLabel =
+                  result.survivorship_label || (isPit ? 'Point-in-Time Verified' : 'Survivor-Biased');
+                return (
+                  <span
+                    className={`inline-flex items-center rounded border px-2 py-0.5 font-semibold ${
+                      isPit
+                        ? 'border-emerald-700/60 bg-emerald-950/30 text-emerald-300'
+                        : 'border-amber-700/70 bg-amber-950/35 text-amber-300'
+                    }`}
+                    title={
+                      isPit
+                        ? 'Historical index constituents were enforced point-in-time on each rebalance date.'
+                        : 'No point-in-time historical constituent snapshot was used; results may reflect survivorship bias.'
+                    }
+                  >
+                    Universe: {sLabel}
+                  </span>
+                );
+              })()}
               <span className="inline-flex items-center rounded border border-sky-700/50 bg-sky-950/30 px-2 py-0.5 font-semibold text-sky-300">
                 Exec: {(result.execution_profile || result.execution_assumptions?.execution_profile || 'realistic_nse').toUpperCase()}
                 {result.liquidity_tier ? ` · ${result.liquidity_tier}` : ''}
@@ -761,7 +791,7 @@ export function BacktestResultsView({
                 </h3>
                 <span className="text-xs text-slate-500">{result.deploy_spec?.exchange || 'NSE'}</span>
                 <span className="font-mono text-xs text-slate-400">
-                  · {includeCharges ? 'Net (After Real Charges)' : 'Gross (Before Charges)'}
+                  · {includeCharges ? 'Net (After Statutory, Brokerage & Slippage)' : 'Gross (Before Costs)'}
                 </span>
                 {(result.from_date || result.to_date) && (
                   <span className="inline-flex items-center gap-1 rounded-md border border-slate-800 bg-[#0b1120] px-2 py-0.5 font-mono text-[11px] text-slate-300">
@@ -783,12 +813,23 @@ export function BacktestResultsView({
                   type="button"
                   onClick={() => setShowChargesBreakdown((v) => !v)}
                   className="inline-flex items-center gap-1 font-mono text-xs text-slate-400 hover:text-sky-300"
+                  title="Statutory + Brokerage charges (excluding modeled slippage)"
                 >
                   <Receipt className="h-3.5 w-3.5" />
-                  <span>Charges: ₹{(result.total_charges || 0).toLocaleString('en-IN', { maximumFractionDigits: 2 })}</span>
+                  <span>
+                    Statutory &amp; Brok: ₹
+                    {(result.statutory_and_brokerage_charges ?? cb?.statutory_and_brokerage ?? result.total_charges ?? 0).toLocaleString('en-IN', {
+                      maximumFractionDigits: 2,
+                    })}
+                    {(result.slippage_cost ?? cb?.slippage_cost ?? 0) > 0
+                      ? ` · Slip: ₹${Number(result.slippage_cost ?? cb?.slippage_cost ?? 0).toLocaleString('en-IN', {
+                          maximumFractionDigits: 2,
+                        })}`
+                      : ''}
+                  </span>
                 </button>
                 <div className="flex items-center gap-2">
-                  <span className="text-xs font-medium text-slate-300">Trading Charges</span>
+                  <span className="text-xs font-medium text-slate-300">Include Costs</span>
                   <button
                     type="button"
                     role="switch"
@@ -809,7 +850,7 @@ export function BacktestResultsView({
             </div>
 
             {showChargesBreakdown && cb && (
-              <div className="grid grid-cols-2 gap-3 border-b border-slate-800 bg-[#0b1120] px-5 py-3 font-mono text-[11px] sm:grid-cols-4 lg:grid-cols-7">
+              <div className="grid grid-cols-2 gap-3 border-b border-slate-800 bg-[#0b1120] px-5 py-3 font-mono text-[11px] sm:grid-cols-5 lg:grid-cols-9">
                 <div>
                   <span className="text-slate-500">Brokerage</span>
                   <div className="text-slate-200">₹{cb.brokerage.toFixed(2)}</div>
@@ -821,6 +862,14 @@ export function BacktestResultsView({
                 <div>
                   <span className="text-slate-500">Exchange Txn</span>
                   <div className="text-slate-200">₹{cb.exchange_txn.toFixed(2)}</div>
+                </div>
+                <div>
+                  <span className="text-slate-500">IPFT (NSE)</span>
+                  <div className="text-slate-200">₹{Number(cb.ipft ?? 0).toFixed(2)}</div>
+                </div>
+                <div>
+                  <span className="text-slate-500">Clearing</span>
+                  <div className="text-slate-200">₹{Number(cb.clearing_charges ?? 0).toFixed(2)}</div>
                 </div>
                 <div>
                   <span className="text-slate-500">SEBI Fee</span>
@@ -835,8 +884,8 @@ export function BacktestResultsView({
                   <div className="text-slate-200">₹{(cb.stamp_duty + cb.dp_charges).toFixed(2)}</div>
                 </div>
                 <div>
-                  <span className="text-slate-500">Slippage</span>
-                  <div className="text-slate-200">₹{cb.slippage_cost.toFixed(2)}</div>
+                  <span className="text-amber-400/90">Slippage (Est.)</span>
+                  <div className="text-amber-300">₹{cb.slippage_cost.toFixed(2)}</div>
                 </div>
               </div>
             )}
@@ -900,15 +949,21 @@ export function BacktestResultsView({
                   {activeStats.lossAvg.toFixed(2)}
                 </div>
               </div>
-              <div>
-                <div className="text-[11px] text-slate-400">Max DD</div>
+              <div
+                title={
+                  typeof result.realized_max_drawdown_pct === 'number'
+                    ? `MTM Max DD: ${maxDdPctDisplay.toFixed(2)}% · Closed-Trade Realized DD: ${result.realized_max_drawdown_pct.toFixed(2)}%`
+                    : 'Peak-to-trough mark-to-market equity drawdown'
+                }
+              >
+                <div className="text-[11px] text-slate-400">Max DD (MTM)</div>
                 <div className="mt-1 font-mono text-sm font-semibold text-amber-300 tabular-nums">
                   {maxDdPctDisplay.toFixed(2)}%
                 </div>
               </div>
             </div>
 
-            {/* Sharpe (Daily √252) & Execution Realism Footnote */}
+            {/* Sharpe / Sortino (Daily √252) & Execution Realism Footnote */}
             <div className="flex flex-wrap items-center justify-between gap-2 border-t border-slate-800/80 bg-[#0b1120]/70 px-5 py-2 font-mono text-[11px] text-slate-400">
               <div className="flex flex-wrap items-center gap-3">
                 <span title={result.sharpe_warning || `Excess Sharpe using Rf=${result.risk_free_rate_pct ?? 6.5}%`}>
@@ -918,8 +973,16 @@ export function BacktestResultsView({
                       const sh = result.daily_sharpe_ratio ?? result.sharpe_daily ?? result.sharpe_ratio;
                       return typeof sh === 'number' && !result.sharpe_suppressed
                         ? sh.toFixed(2)
-                        : 'N/A (<30d)';
+                        : 'N/A (<60d / <30t)';
                     })()}
+                  </strong>
+                </span>
+                <span title="Annualized Sortino ratio using downside deviation below daily Rf">
+                  Sortino:{' '}
+                  <strong className="text-slate-200">
+                    {typeof result.sortino_ratio === 'number' && !result.sortino_suppressed
+                      ? result.sortino_ratio.toFixed(2)
+                      : 'N/A'}
                   </strong>
                 </span>
                 {typeof (result.bar_sharpe_ratio ?? result.sharpe_bar) === 'number' && !result.sharpe_suppressed && (
@@ -931,7 +994,15 @@ export function BacktestResultsView({
                   </span>
                 )}
                 <span>
-                  Profit Factor: <strong className="text-slate-200">{Number(result.profit_factor ?? 0).toFixed(2)}</strong>
+                  Profit Factor:{' '}
+                  <strong className="text-slate-200">
+                    {result.profit_factor_display ??
+                      (result.profit_factor_infinite
+                        ? '∞'
+                        : result.profit_factor === null || result.profit_factor === undefined
+                          ? '—'
+                          : Number(result.profit_factor).toFixed(2))}
+                  </strong>
                 </span>
                 {((result.long_trades ?? 0) > 0 || (result.short_trades ?? 0) > 0) && (
                   <span>

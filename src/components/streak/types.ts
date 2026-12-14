@@ -3,6 +3,8 @@ export interface ChargeBreakdown {
   brokerage: number;
   stt: number;
   exchange_txn: number;
+  ipft?: number;
+  clearing_charges?: number;
   sebi_fee: number;
   gst: number;
   stamp_duty: number;
@@ -10,6 +12,7 @@ export interface ChargeBreakdown {
   slippage_cost: number;
   statutory_and_brokerage: number;
   total_charges: number;
+  total_cost_including_slippage?: number;
 }
 
 export interface ChargesConfigPreset {
@@ -375,6 +378,8 @@ export interface BacktestTradeRow {
   exit_price: number;
   gross_pnl: number;
   charges: number;
+  slippage_cost?: number;
+  total_cost_including_slippage?: number;
   pnl: number;
   return_pct: number;
   exit_reason: string;
@@ -387,7 +392,11 @@ export interface BackendTradeStats {
   losing_trades: number;
   breakeven_trades: number;
   win_rate_pct: number;
-  profit_factor: number;
+  profit_factor: number | null;
+  profit_factor_infinite?: boolean;
+  profit_factor_display?: string;
+  realized_max_drawdown_pct?: number;
+  realized_max_drawdown_inr?: number;
   max_winning_streak: number;
   max_losing_streak: number;
   max_gain: number;
@@ -478,7 +487,17 @@ export interface BacktestFullResult extends BacktestRunSummary {
   sharpe_bar?: number | null;
   sharpe_suppressed?: boolean;
   sharpe_warning?: string | null;
+  sortino_ratio?: number | null;
+  sortino_suppressed?: boolean;
   risk_free_rate_pct?: number;
+  realized_max_drawdown_pct?: number;
+  realized_max_drawdown_inr?: number;
+  max_drawdown_inr?: number;
+  max_drawdown_method?: string;
+  universe_point_in_time?: boolean;
+  survivorship_status?: 'point_in_time_verified' | 'survivor_biased' | string;
+  survivorship_label?: string;
+  survivorship_gated_entries?: number;
   futures_margin_pct?: number;
   risk_gate?: {
     enabled?: boolean;
@@ -492,6 +511,7 @@ export interface BacktestFullResult extends BacktestRunSummary {
   liquidity_tier?: string;
   statutory_and_brokerage_charges?: number;
   slippage_cost?: number;
+  total_cost_including_slippage?: number;
   net_pnl_before_slippage?: number;
   pnl_breakdown?: {
     gross_pnl: number;
@@ -499,6 +519,7 @@ export interface BacktestFullResult extends BacktestRunSummary {
     net_pnl_before_slippage: number;
     slippage_cost: number;
     total_charges: number;
+    total_cost_including_slippage?: number;
     net_pnl_after_slippage: number;
   };
   execution_assumptions?: {
@@ -510,6 +531,7 @@ export interface BacktestFullResult extends BacktestRunSummary {
     same_bar_exit?: boolean;
     entry_bar_stop_checked?: boolean;
     no_same_bar_strategy_exit?: boolean;
+    trailing_stop_extreme_rule?: string;
     sharpe_method?: string;
     risk_free_rate_pct?: number;
     slippage_bps?: number | null;
@@ -517,7 +539,9 @@ export interface BacktestFullResult extends BacktestRunSummary {
     max_volume_participation_pct?: number | null;
     tick_alignment?: string;
   };
-  profit_factor: number;
+  profit_factor: number | null;
+  profit_factor_infinite?: boolean;
+  profit_factor_display?: string;
   winning_trades?: number;
   losing_trades?: number;
   breakeven_trades?: number;
@@ -539,7 +563,9 @@ export interface BacktestFullResult extends BacktestRunSummary {
     win_rate_pct: number;
     max_win_streak?: number;
     max_loss_streak?: number;
-    profit_factor?: number;
+    profit_factor?: number | null;
+    profit_factor_infinite?: boolean;
+    profit_factor_display?: string;
     gross_pnl: number;
     charges: number;
     net_pnl: number;
@@ -850,8 +876,10 @@ export interface OptimizerScoreMetrics {
   total_charges: number;
   total_return_pct: number;
   max_drawdown_pct: number;
-  sharpe_ratio: number;
-  profit_factor: number;
+  sharpe_ratio: number | null;
+  profit_factor: number | null;
+  profit_factor_infinite?: boolean;
+  profit_factor_display?: string;
   calmar: number;
   win_rate_pct: number;
   total_trades: number;
@@ -976,7 +1004,9 @@ export interface OptimizerHeatmapPayload {
     y: number | string;
     score: number;
     total_return_pct: number;
-    profit_factor: number;
+    profit_factor: number | null;
+    profit_factor_infinite?: boolean;
+    profit_factor_display?: string;
     max_drawdown_pct: number;
     total_trades: number;
     feasible: boolean;
@@ -1006,7 +1036,9 @@ export interface WalkForwardSummary {
   stitched_net_pnl: number;
   stitched_return_pct: number;
   stitched_max_drawdown_pct: number;
-  stitched_profit_factor: number;
+  stitched_profit_factor: number | null;
+  stitched_profit_factor_infinite?: boolean;
+  stitched_profit_factor_display?: string;
   stitched_win_rate_pct: number;
   stitched_total_trades: number;
   stitched_total_charges: number;

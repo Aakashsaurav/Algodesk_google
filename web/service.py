@@ -2633,6 +2633,9 @@ class BrokerHubService:
             notes=str(payload.get("notes") or ""),
         )
 
+    def sync_universe_history(self, indices: Optional[List[str]] = None) -> Dict[str, Any]:
+        return universe_resolver.sync_historical_snapshots_from_niftyhistory(indices=indices)
+
     def create_db_backup(self, *, label: str = "", include: Optional[List[str]] = None) -> Dict[str, Any]:
         from core.backup import backup_manager
 

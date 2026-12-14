@@ -1538,6 +1538,15 @@ def create_app() -> FastAPI:
         except Exception as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
+    @app.post("/api/universes/snapshots/sync-history")
+    def api_universes_snapshots_sync_history(payload: Optional[Dict[str, Any]] = None) -> dict:
+        try:
+            body = payload or {}
+            indices = body.get("indices") if isinstance(body.get("indices"), list) else None
+            return hub_service.sync_universe_history(indices=indices)
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
     @app.get("/api/admin/backups")
     def api_admin_backups_list() -> dict:
         return hub_service.list_db_backups()

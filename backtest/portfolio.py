@@ -33,11 +33,15 @@ from backtest.engine import (
     BacktestEngine,
     backtest_engine,
     collect_strategy_indicators,
+    format_bar_timestamp,
+    within_time_window,
+)
+from backtest.metrics import (
+    compute_canonical_backtest_metrics,
     compute_monthly_returns,
     compute_sharpe_metrics,
     compute_trade_summary_stats,
-    format_bar_timestamp,
-    within_time_window,
+    downsample_curve_preserving_extrema,
 )
 from backtest.base import BacktestStrategy
 from backtest.registry import StrategyRegistry, strategy_registry
@@ -105,88 +109,19 @@ def _compute_metrics_from_curve_and_trades(
     exchange: str = "NSE",
     raw_curve_gross: Optional[List[Dict[str, Any]]] = None,
 ) -> Dict[str, Any]:
-    cap = max(1.0, float(initial_capital))
-    net_pnl = final_equity - cap
-    total_return_pct = (net_pnl / cap) * 100.0
-
-    span_days = 0
-    cagr_pct: Optional[float] = None
-    cagr_methodology = "suppressed_short_window_lt_90d"
-    sample_warning: Optional[str] = None
-    if len(raw_curve) >= 2:
-        try:
-            start_d = date.fromisoformat(str(raw_curve[0]["date"])[:10])
-            end_d = date.fromisoformat(str(raw_curve[-1]["date"])[:10])
-            span_days = max(1, (end_d - start_d).days)
-            years = max(span_days / 365.25, 1.0 / 252.0)
-            if span_days >= 90:
-                cagr_pct = round(((max(final_equity, 1.0) / cap) ** (1.0 / years) - 1.0) * 100.0, 2)
-                cagr_methodology = "compound_annualized_365_25"
-            else:
-                sample_warning = (
-                    f"Backtest duration is {span_days} days (< 90 days); CAGR is suppressed to avoid misleading annualization."
-                )
-        except Exception:
-            cagr_pct = None
-            sample_warning = "Could not determine backtest date span; CAGR suppressed."
-    else:
-        sample_warning = "Insufficient equity curve points to annualize CAGR."
-
-    if sample_warning is None and len(trades) < 10:
-        sample_warning = f"Low trade sample ({len(trades)} trades < 10); metrics may lack statistical significance."
-
-    peak = cap
-    max_dd = 0.0
-    for pt in raw_curve:
-        eq = float(pt["equity"])
-        if eq > peak:
-            peak = eq
-        dd = ((peak - eq) / peak) * 100.0 if peak > 0 else 0.0
-        if dd > max_dd:
-            max_dd = dd
-
-    gross_curve_eff = raw_curve_gross if raw_curve_gross is not None else raw_curve
-    sharpe_meta = compute_sharpe_metrics(raw_curve, cap, timeframe, exchange=exchange)
-    trade_stats = compute_trade_summary_stats(trades, use_gross=False, raw_curve=raw_curve, initial_capital=cap)
-    trade_stats_gross = compute_trade_summary_stats(
-        trades, use_gross=True, raw_curve=gross_curve_eff, initial_capital=cap
+    return compute_canonical_backtest_metrics(
+        initial_capital=initial_capital,
+        final_equity=final_equity,
+        raw_curve=raw_curve,
+        trades=trades,
+        timeframe=timeframe,
+        exchange=exchange,
+        raw_curve_gross=raw_curve_gross,
     )
-    monthly_returns = compute_monthly_returns(raw_curve, trades, cap)
-    monthly_returns_gross = compute_monthly_returns(gross_curve_eff, trades, cap)
-
-    return {
-        "final_equity": round(final_equity, 2),
-        "net_pnl": round(net_pnl, 2),
-        "total_return_pct": round(total_return_pct, 2),
-        "cagr_pct": cagr_pct,
-        "annualized_return_pct": cagr_pct,
-        "duration_days": span_days,
-        "cagr_methodology": cagr_methodology,
-        "sample_warning": sample_warning,
-        "max_drawdown_pct": round(max_dd, 2),
-        "sharpe_ratio": sharpe_meta["sharpe_ratio"],
-        "daily_sharpe_ratio": sharpe_meta["daily_sharpe_ratio"],
-        "bar_sharpe_ratio": sharpe_meta["bar_sharpe_ratio"],
-        "sharpe_method": sharpe_meta["sharpe_method"],
-        "sharpe_suppressed": sharpe_meta["sharpe_suppressed"],
-        "sharpe_warning": sharpe_meta["sharpe_warning"],
-        "risk_free_rate_pct": sharpe_meta["risk_free_rate_pct"],
-        **trade_stats,
-        "stats_net": trade_stats,
-        "stats_gross": trade_stats_gross,
-        "monthly_returns": monthly_returns,
-        "monthly_returns_gross": monthly_returns_gross,
-    }
 
 
 def _downsample_curve(raw_curve: List[Dict[str, Any]], max_points: int = 180) -> List[Dict[str, Any]]:
-    if len(raw_curve) <= max_points:
-        return raw_curve
-    step = max(1, len(raw_curve) // max_points)
-    sampled = [raw_curve[j] for j in range(0, len(raw_curve), step)]
-    if sampled[-1]["date"] != raw_curve[-1]["date"]:
-        sampled.append(raw_curve[-1])
-    return sampled
+    return downsample_curve_preserving_extrema(raw_curve, max_points=max_points)
 
 
 class PortfolioBacktestEngine:
@@ -201,7 +136,12 @@ class PortfolioBacktestEngine:
     ) -> None:
         self._hist = hist_manager or historical_data_manager
         self._registry = registry or strategy_registry
-        self._single = single_engine or backtest_engine
+        if single_engine is not None:
+            self._single = single_engine
+        elif registry is not None:
+            self._single = BacktestEngine(hist_manager=historical_data_manager, registry=self._registry)
+        else:
+            self._single = backtest_engine
         self._runs_file = runs_file or (config.DATA_DIR / "backtest_runs.json")
         self._exports_dir = self._runs_file.parent / "backtest_exports"
         self._export_cache: Dict[str, Dict[str, Any]] = {}
@@ -216,11 +156,18 @@ class PortfolioBacktestEngine:
         exchange: str = "NSE",
         timeframe: str = "1day",
         as_of_date: Optional[str] = None,
+        from_date: Optional[str] = None,
+        to_date: Optional[str] = None,
     ) -> Tuple[List[str], str, Dict[str, Any]]:
         if basket_id:
             basket = basket_store.get(basket_id)
             if basket and basket.get("symbols"):
-                return list(basket["symbols"]), f"Basket: {basket['name']}", {"point_in_time": False}
+                return list(basket["symbols"]), f"Basket: {basket['name']}", {
+                    "point_in_time": False,
+                    "survivorship_status": "survivor_biased",
+                    "survivorship_label": "Survivor-Biased",
+                    "survivorship_warning": "Custom basket constituents are evaluated statically without historical point-in-time membership snapshots (Survivor-Biased).",
+                }
         if symbols and len(symbols) > 0:
             cleaned: List[str] = []
             seen: set[str] = set()
@@ -230,8 +177,32 @@ class PortfolioBacktestEngine:
                     seen.add(s)
                     cleaned.append(s)
             if cleaned:
-                return cleaned, "Custom Symbols", {"point_in_time": False}
+                return cleaned, "Custom Symbols", {
+                    "point_in_time": False,
+                    "survivorship_status": "survivor_biased",
+                    "survivorship_label": "Survivor-Biased",
+                    "survivorship_warning": "Custom symbol list has no historical point-in-time index snapshot (Survivor-Biased).",
+                }
         if universe and universe.strip().upper() != "CUSTOM":
+            uid = universe.strip().upper()
+            if from_date and to_date and hasattr(universe_resolver, "get_universe_schedule"):
+                try:
+                    sched = universe_resolver.get_universe_schedule(uid, from_date, to_date)
+                    if sched.get("point_in_time") and sched.get("union_symbols"):
+                        snaps = sched.get("snapshots") or []
+                        eff_d = snaps[0]["effective_date"] if snaps else as_of_date
+                        return list(sched["union_symbols"]), f"{uid} (Point-in-Time {len(snaps)} snap)", {
+                            "point_in_time": True,
+                            "survivorship_status": "point_in_time_verified",
+                            "survivorship_label": "Point-in-Time Verified",
+                            "effective_date": eff_d,
+                            "as_of_date": as_of_date or from_date,
+                            "schedule": snaps,
+                            "rebalance_dates": sched.get("rebalance_dates") or [],
+                            "survivorship_warning": None,
+                        }
+                except Exception:
+                    pass
             bundle = universe_resolver.resolve(
                 universe=universe,
                 custom_symbols=None,
@@ -239,13 +210,25 @@ class PortfolioBacktestEngine:
                 timeframe=timeframe,
                 as_of_date=as_of_date,
             )
+            pit = bool(bundle.get("point_in_time", False))
             return list(bundle.get("symbols") or []), str(bundle.get("label") or universe), {
-                "point_in_time": bool(bundle.get("point_in_time", False)),
+                "point_in_time": pit,
+                "survivorship_status": "point_in_time_verified" if pit else "survivor_biased",
+                "survivorship_label": "Point-in-Time Verified" if pit else "Survivor-Biased",
                 "effective_date": bundle.get("effective_date"),
                 "as_of_date": bundle.get("as_of_date"),
-                "survivorship_warning": bundle.get("survivorship_warning"),
+                "survivorship_warning": bundle.get("survivorship_warning") or (
+                    None
+                    if pit
+                    else f"Universe '{uid}' is using current constituents without a point-in-time historical snapshot (Survivor-Biased)."
+                ),
             }
-        return ["RELIANCE", "TCS", "INFY", "HDFCBANK", "ICICIBANK"], "Default Watchlist", {"point_in_time": False}
+        return ["RELIANCE", "TCS", "INFY", "HDFCBANK", "ICICIBANK"], "Default Watchlist", {
+            "point_in_time": False,
+            "survivorship_status": "survivor_biased",
+            "survivorship_label": "Survivor-Biased",
+            "survivorship_warning": "Default Watchlist has no historical point-in-time snapshot (Survivor-Biased).",
+        }
 
     def _resolve_strategy(self, strategy: str, rule_def: Optional[Dict[str, Any]] = None):
         return self._single._resolve_strategy(strategy, rule_def=rule_def)
@@ -262,6 +245,8 @@ class PortfolioBacktestEngine:
         by_sym: Dict[str, List[Dict[str, Any]]] = bundle.get("by_symbol") or {}
         ind_cols: List[str] = list(bundle.get("indicator_columns") or [])
         strategy_name = str(bundle.get("strategy") or "strategy")
+        surv_status = str(bundle.get("survivorship_status") or "survivor_biased")
+        surv_label = str(bundle.get("survivorship_label") or ("Point-in-Time Verified" if surv_status == "point_in_time_verified" else "Survivor-Biased"))
         headers = [
             "trading_symbol",
             "exchange",
@@ -277,6 +262,7 @@ class PortfolioBacktestEngine:
             "order_action",
             "order_price",
             "exit_reason",
+            "survivorship_status",
         ]
 
         with self._lock:
@@ -291,7 +277,12 @@ class PortfolioBacktestEngine:
                         writer = csv.writer(fh)
                         writer.writerow(headers)
                         for r in by_sym[sym_k]:
-                            writer.writerow([r.get("symbol", "") if h == "trading_symbol" else r.get(h, "") for h in headers])
+                            writer.writerow([
+                                r.get("symbol", "")
+                                if h == "trading_symbol"
+                                else (surv_status if h == "survivorship_status" else r.get(h, ""))
+                                for h in headers
+                            ])
                     symbol_files[sym_k.upper()] = csv_path.name
 
                 sr_zones_by_sym = bundle.get("sr_zones_by_symbol") or {}
@@ -302,6 +293,8 @@ class PortfolioBacktestEngine:
                     "headers": headers,
                     "symbol_files": symbol_files,
                     "sr_zones_by_symbol": sr_zones_by_sym,
+                    "survivorship_status": surv_status,
+                    "survivorship_label": surv_label,
                 }
                 (run_dir / "meta.json").write_text(json.dumps(meta), encoding="utf-8")
                 self._export_cache[safe_id] = meta
@@ -849,6 +842,8 @@ class PortfolioBacktestEngine:
             exchange=clean_exch,
             timeframe=tf,
             as_of_date=eff_as_of,
+            from_date=start_str,
+            to_date=end_str,
         )
         if not resolved_syms:
             raise ValueError("At least one symbol is required to run a backtest.")
@@ -942,6 +937,7 @@ class PortfolioBacktestEngine:
                 spread_bps=spread_bps,
                 max_volume_participation_pct=max_volume_participation_pct,
                 execution_profile=base_exec_cfg.profile,
+                universe_meta=universe_meta,
                 adjustment_mode=adjustment_mode,
                 param_warnings=param_warnings,
                 provider=eff_provider,
@@ -1047,6 +1043,7 @@ class PortfolioBacktestEngine:
         spread_bps: Optional[float] = None,
         max_volume_participation_pct: Optional[float] = None,
         execution_profile: str = "realistic_nse",
+        universe_meta: Optional[Dict[str, Any]] = None,
         adjustment_mode: Optional[str] = None,
         param_warnings: Optional[List[str]] = None,
         provider: str = "yfinance",
@@ -1149,6 +1146,8 @@ class PortfolioBacktestEngine:
                         brokerage=float(cb.get("brokerage", 0.0)),
                         stt=float(cb.get("stt", 0.0)),
                         exchange_txn=float(cb.get("exchange_txn", 0.0)),
+                        ipft=float(cb.get("ipft", 0.0)),
+                        clearing_charges=float(cb.get("clearing_charges", 0.0)),
                         sebi_fee=float(cb.get("sebi_fee", 0.0)),
                         gst=float(cb.get("gst", 0.0)),
                         stamp_duty=float(cb.get("stamp_duty", 0.0)),
@@ -1197,6 +1196,14 @@ class PortfolioBacktestEngine:
             first_err = errors[0]["error"] if errors else "No symbols produced backtest bars."
             raise ValueError(f"Individual backtest failed for all symbols: {first_err}")
 
+        indiv_pit = bool((universe_meta or {}).get("point_in_time", False))
+        indiv_surv_status = str((universe_meta or {}).get("survivorship_status") or ("point_in_time_verified" if indiv_pit else "survivor_biased"))
+        indiv_surv_label = str((universe_meta or {}).get("survivorship_label") or ("Point-in-Time Verified" if indiv_pit else "Survivor-Biased"))
+        if universe_meta and universe_meta.get("survivorship_warning"):
+            sw = str(universe_meta["survivorship_warning"])
+            if sw not in indiv_warnings:
+                indiv_warnings.append(sw)
+
         if persist_run:
             self._store_export_bundle(
                 run_id,
@@ -1206,6 +1213,8 @@ class PortfolioBacktestEngine:
                     "indicator_columns": export_ind_cols,
                     "by_symbol": export_by_symbol,
                     "sr_zones_by_symbol": export_sr_zones,
+                    "survivorship_status": indiv_surv_status,
+                    "survivorship_label": indiv_surv_label,
                 },
             )
 
@@ -1353,7 +1362,7 @@ class PortfolioBacktestEngine:
             "initial_capital": round(total_cap, 2),
             "per_symbol_capital": round(initial_capital, 2),
             "gross_pnl": round(total_gross_pnl, 2),
-            "total_charges": round(agg_charges.total_charges, 2),
+            "total_charges": round(float(agg_charges.statutory_and_brokerage), 2),
             "charges_profile": charges_profile,
             "segment": segment,
             "cost_model": {
@@ -1367,21 +1376,27 @@ class PortfolioBacktestEngine:
             "execution_profile": execution_profile,
             "statutory_and_brokerage_charges": round(float(agg_charges.statutory_and_brokerage), 2),
             "slippage_cost": round(float(agg_charges.slippage_cost), 2),
+            "total_cost_including_slippage": round(float(agg_charges.total_cost_including_slippage), 2),
             "net_pnl_before_slippage": round(total_gross_pnl - float(agg_charges.statutory_and_brokerage), 2),
             "pnl_breakdown": {
                 "gross_pnl": round(total_gross_pnl, 2),
                 "statutory_and_brokerage_charges": round(float(agg_charges.statutory_and_brokerage), 2),
                 "net_pnl_before_slippage": round(total_gross_pnl - float(agg_charges.statutory_and_brokerage), 2),
                 "slippage_cost": round(float(agg_charges.slippage_cost), 2),
-                "total_charges": round(float(agg_charges.total_charges), 2),
+                "total_charges": round(float(agg_charges.statutory_and_brokerage), 2),
+                "total_cost_including_slippage": round(float(agg_charges.total_cost_including_slippage), 2),
                 "net_pnl_after_slippage": round(total_net_pnl, 2),
             },
+            "universe_point_in_time": indiv_pit,
+            "survivorship_status": indiv_surv_status,
+            "survivorship_label": indiv_surv_label,
             "execution_assumptions": {
                 "execution_profile": execution_profile,
                 "fill_model": "next_bar_open",
                 "no_same_bar_strategy_exit": True,
                 "entry_bar_stop_checked": True,
                 "intrabar_tiebreak": "stop_before_target",
+                "trailing_stop_extreme_rule": "previous_bar_extreme_then_update",
                 "gap_through_stops": True,
                 "stop_slippage_applied": execution_profile != "zero",
                 "slippage_bps": float(slippage_bps) if slippage_bps is not None else None,
@@ -1810,9 +1825,23 @@ class PortfolioBacktestEngine:
         cum_charges_paid = 0.0
         agg_charges = ChargeBreakdown()
         sym_stats: Dict[str, Dict[str, Any]] = {
-            s: {"symbol": s, "bars": sym_series[s]["bars_count"], "trades": 0, "wins": 0, "gross_pnl": 0.0, "charges": 0.0, "net_pnl": 0.0}
+            s: {"symbol": s, "bars": sym_series[s]["bars_count"], "trades": 0, "wins": 0, "gross_pnl": 0.0, "charges": 0.0, "slippage_cost": 0.0, "net_pnl": 0.0}
             for s in active_syms
         }
+        pit_schedule: List[Dict[str, Any]] = list((universe_meta or {}).get("schedule") or [])
+        pit_schedule.sort(key=lambda item: str(item.get("effective_date") or ""))
+        survivorship_gated_entries = 0
+
+        def _active_universe_for_day(day_str: str) -> Optional[set[str]]:
+            if not pit_schedule:
+                return None
+            chosen: Optional[set[str]] = None
+            for snap in pit_schedule:
+                if str(snap.get("effective_date") or "") <= day_str:
+                    chosen = set(snap.get("symbols") or [])
+                else:
+                    break
+            return chosen
 
         peak_equity = cash
         total_gross_pnl = 0.0
@@ -1884,21 +1913,21 @@ class PortfolioBacktestEngine:
             exit_leg = charges_engine.calculate_leg(
                 side=exit_side, price=exit_px_eff, quantity=qty, cfg=sym_ccfg, include_slippage=True
             )
-            cum_charges_paid += exit_leg.total_charges
+            cum_charges_paid += exit_leg.total_cost_including_slippage
             trade_chg = ChargeBreakdown()
             trade_chg.add(pos["entry_leg"])
             trade_chg.add(exit_leg)
             agg_charges.add(trade_chg)
 
-            net_pnl = gross_pnl - trade_chg.total_charges
+            net_pnl = gross_pnl - trade_chg.total_cost_including_slippage
             if pos.get("is_futures"):
-                cash += float(pos.get("margin_blocked", 0.0)) + gross_pnl - exit_leg.total_charges
+                cash += float(pos.get("margin_blocked", 0.0)) + gross_pnl - exit_leg.total_cost_including_slippage
                 denom = max(1.0, float(pos.get("margin_blocked", qty * entry_px)))
             elif pos_is_short:
-                cash += (qty * entry_px) + gross_pnl - exit_leg.total_charges
+                cash += (qty * entry_px) + gross_pnl - exit_leg.total_cost_including_slippage
                 denom = max(1.0, qty * entry_px)
             else:
-                cash += (qty * exit_px_eff) - exit_leg.total_charges
+                cash += (qty * exit_px_eff) - exit_leg.total_cost_including_slippage
                 denom = max(1.0, qty * entry_px)
             ret_pct = (net_pnl / denom) * 100.0
             exit_px = exit_px_eff
@@ -1914,7 +1943,9 @@ class PortfolioBacktestEngine:
                 "entry_price": round(entry_px, 2),
                 "exit_price": round(exit_px, 2),
                 "gross_pnl": round(gross_pnl, 2),
-                "charges": round(trade_chg.total_charges, 2),
+                "charges": round(trade_chg.statutory_and_brokerage, 2),
+                "slippage_cost": round(trade_chg.slippage_cost, 2),
+                "total_cost_including_slippage": round(trade_chg.total_cost_including_slippage, 2),
                 "pnl": round(net_pnl, 2),
                 "return_pct": round(ret_pct, 2),
                 "exit_reason": reason,
@@ -1934,7 +1965,8 @@ class PortfolioBacktestEngine:
             if net_pnl > 0:
                 st["wins"] += 1
             st["gross_pnl"] += gross_pnl
-            st["charges"] += trade_chg.total_charges
+            st["charges"] += trade_chg.statutory_and_brokerage
+            st["slippage_cost"] += trade_chg.slippage_cost
             st["net_pnl"] += net_pnl
 
         total_steps = len(ordered_ts)
@@ -1989,9 +2021,14 @@ class PortfolioBacktestEngine:
                         risk_rejections["max_open_positions"] += len(pending_entries)
                     pending_entries.clear()
                 else:
+                    active_day_members = _active_universe_for_day(cur_day)
                     ranked_candidates: List[Tuple[str, str, float, float, int, str]] = []
                     for sym, (entry_dir, mom_val) in list(pending_entries.items()):
                         if sym in positions:
+                            pending_entries.pop(sym, None)
+                            continue
+                        if active_day_members is not None and sym not in active_day_members:
+                            survivorship_gated_entries += 1
                             pending_entries.pop(sym, None)
                             continue
                         rec = sym_series[sym]["bar_by_ts"].get(ts_key)
@@ -2128,9 +2165,9 @@ class PortfolioBacktestEngine:
                             side=entry_side, price=entry_px, quantity=qty, cfg=sym_ccfg, include_slippage=True
                         )
                         margin_req = (qty * entry_px) * margin_rate
-                        total_outlay = margin_req + entry_leg.total_charges
+                        total_outlay = margin_req + entry_leg.total_cost_including_slippage
                         if total_outlay > cash and qty > lot_sz:
-                            qty = int((cash - entry_leg.total_charges) // max(0.05, entry_px * margin_rate))
+                            qty = int((cash - entry_leg.total_cost_including_slippage) // max(0.05, entry_px * margin_rate))
                             if lot_sz > 1:
                                 qty = (qty // lot_sz) * lot_sz
                             if qty < lot_sz:
@@ -2139,10 +2176,10 @@ class PortfolioBacktestEngine:
                                 side=entry_side, price=entry_px, quantity=qty, cfg=sym_ccfg, include_slippage=True
                             )
                             margin_req = (qty * entry_px) * margin_rate
-                            total_outlay = margin_req + entry_leg.total_charges
+                            total_outlay = margin_req + entry_leg.total_cost_including_slippage
                         if qty >= lot_sz and total_outlay <= cash:
                             cash -= total_outlay
-                            cum_charges_paid += entry_leg.total_charges
+                            cum_charges_paid += entry_leg.total_cost_including_slippage
                             positions[sym] = {
                                 "side": "SHORT" if pos_is_short else "LONG",
                                 "qty": qty,
@@ -2236,8 +2273,8 @@ class PortfolioBacktestEngine:
                                 pos["active_stop"] = trail_st.active_stop
                                 pos["trail_steps"] = trail_st.trail_steps
                         else:
-                            if not entered_here and b_high > pos["extreme"]:
-                                pos["extreme"] = b_high
+                            # C-08 consistent rule: evaluate stops against the PREVIOUS bar's extreme;
+                            # update `pos["extreme"]` only AFTER exit checks pass (matches step-trail).
                             stop_lvl = round_stop_price(pos["entry_price"] * (1.0 - sl_pct / 100.0), is_short=False, tick_size=pos_tick)
                             tsl_lvl = round_stop_price(pos["extreme"] * (1.0 - tsl_pct / 100.0), is_short=False, tick_size=pos_tick)
                             if sl_pct > 0 and b_low <= stop_lvl:
@@ -2280,7 +2317,7 @@ class PortfolioBacktestEngine:
                             elif is_session_last_bar:
                                 exit_px = b_close
                                 reason = "MIS_EOD_SQUAREOFF"
-                            elif entered_here and b_high > pos["extreme"]:
+                            elif b_high > pos["extreme"]:
                                 pos["extreme"] = b_high
                     else:
                         tp_lvl = round_target_price(pos["entry_price"] * (1.0 - tp_pct / 100.0), is_short=True, tick_size=pos_tick)
@@ -2326,8 +2363,8 @@ class PortfolioBacktestEngine:
                                 pos["active_stop"] = trail_st.active_stop
                                 pos["trail_steps"] = trail_st.trail_steps
                         else:
-                            if not entered_here and b_low < pos["extreme"]:
-                                pos["extreme"] = b_low
+                            # C-08 consistent rule: evaluate stops against the PREVIOUS bar's extreme;
+                            # update `pos["extreme"]` only AFTER exit checks pass (matches step-trail).
                             stop_lvl = round_stop_price(pos["entry_price"] * (1.0 + sl_pct / 100.0), is_short=True, tick_size=pos_tick)
                             tsl_lvl = round_stop_price(pos["extreme"] * (1.0 + tsl_pct / 100.0), is_short=True, tick_size=pos_tick)
                             if sl_pct > 0 and b_high >= stop_lvl:
@@ -2370,7 +2407,7 @@ class PortfolioBacktestEngine:
                             elif is_session_last_bar:
                                 exit_px = b_close
                                 reason = "MIS_EOD_SQUAREOFF"
-                            elif entered_here and b_low < pos["extreme"]:
+                            elif b_low < pos["extreme"]:
                                 pos["extreme"] = b_low
 
                     if not reason and pos.get("expiry") and cur_day >= str(pos["expiry"])[:10]:
@@ -2448,6 +2485,10 @@ class PortfolioBacktestEngine:
             raw_curve[-1]["equity"] = round(cash, 2)
             raw_curve_gross[-1]["equity"] = round(cash + cum_charges_paid, 2)
 
+        port_pit = bool((universe_meta or {}).get("point_in_time", False))
+        port_surv_status = str((universe_meta or {}).get("survivorship_status") or ("point_in_time_verified" if port_pit else "survivor_biased"))
+        port_surv_label = str((universe_meta or {}).get("survivorship_label") or ("Point-in-Time Verified" if port_pit else "Survivor-Biased"))
+
         # Persist complete-period OHLCV + Indicator rows directly to disk CSVs
         if persist_run:
             self._store_export_bundle(
@@ -2462,6 +2503,8 @@ class PortfolioBacktestEngine:
                         for s in active_syms
                         if sym_series[s].get("sr_zones")
                     },
+                    "survivorship_status": port_surv_status,
+                    "survivorship_label": port_surv_label,
                 },
             )
 
@@ -2701,8 +2744,12 @@ class PortfolioBacktestEngine:
             "risk_gate": risk_gate_summary,
             "futures_margin_pct": eff_futures_margin_pct,
             "risk_free_rate_pct": metrics.get("risk_free_rate_pct", config.RISK_FREE_RATE_PCT),
-            "universe_point_in_time": bool((universe_meta or {}).get("point_in_time", False)),
+            "universe_point_in_time": port_pit,
+            "survivorship_status": port_surv_status,
+            "survivorship_label": port_surv_label,
+            "survivorship_gated_entries": survivorship_gated_entries,
             "universe_effective_date": (universe_meta or {}).get("effective_date"),
+            "universe_rebalance_dates": list((universe_meta or {}).get("rebalance_dates") or []),
             "adjustment_consistency": adjustment_consistency or {"consistent": True},
             "warnings": manifest_warnings,
             "generated_at_ist": generated_at,
@@ -2756,16 +2803,22 @@ class PortfolioBacktestEngine:
             "gross_pnl": round(total_gross_pnl, 2),
             "statutory_and_brokerage_charges": round(float(agg_charges.statutory_and_brokerage), 2),
             "slippage_cost": round(float(agg_charges.slippage_cost), 2),
+            "total_cost_including_slippage": round(float(agg_charges.total_cost_including_slippage), 2),
             "net_pnl_before_slippage": round(total_gross_pnl - float(agg_charges.statutory_and_brokerage), 2),
             "pnl_breakdown": {
                 "gross_pnl": round(total_gross_pnl, 2),
                 "statutory_and_brokerage_charges": round(float(agg_charges.statutory_and_brokerage), 2),
                 "net_pnl_before_slippage": round(total_gross_pnl - float(agg_charges.statutory_and_brokerage), 2),
                 "slippage_cost": round(float(agg_charges.slippage_cost), 2),
-                "total_charges": round(float(agg_charges.total_charges), 2),
+                "total_charges": round(float(agg_charges.statutory_and_brokerage), 2),
+                "total_cost_including_slippage": round(float(agg_charges.total_cost_including_slippage), 2),
                 "net_pnl_after_slippage": round(metrics["net_pnl"], 2),
             },
-            "total_charges": round(agg_charges.total_charges, 2),
+            "total_charges": round(float(agg_charges.statutory_and_brokerage), 2),
+            "universe_point_in_time": port_pit,
+            "survivorship_status": port_surv_status,
+            "survivorship_label": port_surv_label,
+            "survivorship_gated_entries": survivorship_gated_entries,
             "charges_profile": charges_cfg.profile,
             "execution_profile": execution_profile,
             "liquidity_tiers_by_symbol": {
@@ -2791,6 +2844,7 @@ class PortfolioBacktestEngine:
                 "no_same_bar_strategy_exit": True,
                 "entry_bar_stop_checked": True,
                 "intrabar_tiebreak": "stop_before_target",
+                "trailing_stop_extreme_rule": "previous_bar_extreme_then_update",
                 "gap_through_stops": True,
                 "stop_slippage_applied": execution_profile != "zero" and (float(charges_cfg.slippage_bps or 0.0) > 0.0 or float(spread_bps or 0.0) > 0.0),
                 "tick_aligned_prices": True,

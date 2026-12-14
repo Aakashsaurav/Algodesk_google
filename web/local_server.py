@@ -1489,6 +1489,11 @@ class _StdlibBrokerHandler(BaseHTTPRequestHandler):
                 self._send_json(200, hub_service.save_universe_snapshot(body))
                 return
 
+            if path == "/api/universes/snapshots/sync-history":
+                indices = body.get("indices") if isinstance(body.get("indices"), list) else None
+                self._send_json(200, hub_service.sync_universe_history(indices=indices))
+                return
+
             if path == "/api/admin/backup":
                 self._send_json(
                     200,

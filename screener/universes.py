@@ -11,11 +11,13 @@ Zero hardcoded index constituent lists.
 from __future__ import annotations
 
 import json
+import re
 import sqlite3
 import threading
-from datetime import datetime
+import urllib.request
+from datetime import date, datetime, timedelta
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional, Sequence
 
 from config import IST_TZ, config
 from core.historical import HistoricalDataManager, historical_data_manager
@@ -25,6 +27,16 @@ from screener.nse_universe_sync import (
     NseUniverseSync,
     nse_universe_sync,
 )
+
+NIFTYHISTORY_ARCHIVE_URL = "https://niftyhistory.in/api/archive"
+NIFTYHISTORY_INDEX_MAP: Dict[str, str] = {
+    "Nifty50": "NIFTY_50",
+    "Nifty100": "NIFTY_100",
+    "Nifty200": "NIFTY_200",
+    "Nifty500": "NIFTY_500",
+}
+_UID_TO_NIFTYHISTORY: Dict[str, str] = {v: k for k, v in NIFTYHISTORY_INDEX_MAP.items()}
+
 
 # Small convenience starter symbols ONLY when the user runs CUSTOM with empty input
 DEFAULT_WATCHLIST: List[str] = [
@@ -265,6 +277,298 @@ class UniverseResolver:
             "Falling back to current constituent list, which may introduce survivorship bias."
         )
         return fallback
+
+    def get_universe_schedule(
+        self,
+        universe_id: str,
+        from_date: str,
+        to_date: str,
+    ) -> Dict[str, Any]:
+        """
+        Return the point-in-time constituent schedule covering `[from_date, to_date]`:
+        - Includes the latest snapshot effective on or before `from_date` (baseline)
+          plus every rebalance snapshot with `from_date < effective_date <= to_date`.
+        - `point_in_time` is True iff a baseline snapshot with `effective_date <= from_date`
+          exists in SQLite `universe_snapshots`.
+        """
+        uid = (universe_id or "CUSTOM").strip().upper()
+        f_date = str(from_date or "").strip()[:10]
+        t_date = str(to_date or "").strip()[:10]
+        datetime.strptime(f_date, "%Y-%m-%d")
+        datetime.strptime(t_date, "%Y-%m-%d")
+
+        with self._connect_snapshots() as conn:
+            base_row = conn.execute(
+                """
+                SELECT * FROM universe_snapshots
+                WHERE universe_id = ? AND effective_date <= ?
+                ORDER BY effective_date DESC
+                LIMIT 1
+                """,
+                (uid, f_date),
+            ).fetchone()
+            in_range_rows = conn.execute(
+                """
+                SELECT * FROM universe_snapshots
+                WHERE universe_id = ? AND effective_date > ? AND effective_date <= ?
+                ORDER BY effective_date ASC
+                """,
+                (uid, f_date, t_date),
+            ).fetchall()
+
+        if base_row is None:
+            return {
+                "universe_id": uid,
+                "from_date": f_date,
+                "to_date": t_date,
+                "point_in_time": False,
+                "snapshots": [],
+                "union_symbols": [],
+                "rebalance_dates": [],
+                "survivorship_warning": (
+                    f"No point-in-time constituent snapshot found for {uid} on or before {f_date} (Survivor-Biased)."
+                ),
+            }
+
+        snapshots: List[Dict[str, Any]] = []
+        union_set: List[str] = []
+        seen_union: set[str] = set()
+        rebalance_dates: List[str] = []
+
+        for idx_r, row in enumerate([base_row, *in_range_rows]):
+            syms = _dedup_symbols(json.loads(row["symbols_json"] or "[]"))
+            delisted = _dedup_symbols(json.loads(row["delisted_symbols_json"] or "[]"))
+            eff_d = str(row["effective_date"])
+            if idx_r > 0:
+                rebalance_dates.append(eff_d)
+            for s in syms:
+                if s not in seen_union:
+                    seen_union.add(s)
+                    union_set.append(s)
+            snapshots.append(
+                {
+                    "effective_date": eff_d,
+                    "symbols": syms,
+                    "symbol_count": len(syms),
+                    "delisted_symbols": delisted,
+                    "source": str(row["source"] or "manual"),
+                }
+            )
+
+        return {
+            "universe_id": uid,
+            "from_date": f_date,
+            "to_date": t_date,
+            "point_in_time": True,
+            "snapshots": snapshots,
+            "union_symbols": union_set,
+            "rebalance_dates": rebalance_dates,
+            "survivorship_warning": None,
+        }
+
+    @staticmethod
+    def _parse_symbol_csv_field(raw: Any) -> List[str]:
+        if raw is None:
+            return []
+        if isinstance(raw, list):
+            return _dedup_symbols([str(x) for x in raw])
+        parts = re.split(r"[,;\n]+", str(raw))
+        cleaned: List[str] = []
+        for p in parts:
+            sym = re.sub(r"\s+", "", p).strip().upper()
+            # Ignore placeholders like "-", "NONE", "N/A"
+            if sym and sym not in {"-", "NONE", "NA", "N/A", "NIL"}:
+                cleaned.append(sym)
+        return _dedup_symbols(cleaned)
+
+    def sync_historical_snapshots_from_niftyhistory(
+        self,
+        *,
+        indices: Optional[Sequence[str]] = None,
+        current_constituents_override: Optional[Dict[str, List[str]]] = None,
+        fetcher: Optional[Callable[[str], Dict[str, Any]]] = None,
+        timeout_sec: float = 20.0,
+    ) -> Dict[str, Any]:
+        """
+        Ingest historical NSE index constituent rebalance events from
+        `https://niftyhistory.in/api/archive` and reconstruct point-in-time
+        snapshots in SQLite `universe_snapshots`.
+
+        - For `NIFTY_500`: the archive starts with the full 1998-01-08 inception
+          list, so forward replay reconstructs every rebalance snapshot.
+        - For `NIFTY_50`, `NIFTY_100`, `NIFTY_200`: walks backwards from the
+          current NSE CSV constituent list (undoing inclusions, restoring
+          exclusions) to reconstruct exact historical snapshots.
+        """
+        if fetcher is not None:
+            payload = fetcher(NIFTYHISTORY_ARCHIVE_URL)
+        else:
+            req = urllib.request.Request(
+                NIFTYHISTORY_ARCHIVE_URL,
+                headers={"User-Agent": "AlgoDesk-UniverseSync/1.0", "Accept": "application/json"},
+            )
+            with urllib.request.urlopen(req, timeout=timeout_sec) as resp:
+                payload = json.loads(resp.read().decode("utf-8"))
+
+        events_raw = payload.get("events") if isinstance(payload, dict) else []
+        if not isinstance(events_raw, list) or not events_raw:
+            raise ValueError("Historical archive response contained no rebalance events.")
+
+        wanted_uids: Optional[set[str]] = None
+        if indices:
+            wanted_uids = set()
+            for idx_name in indices:
+                clean = str(idx_name or "").strip()
+                if clean in NIFTYHISTORY_INDEX_MAP:
+                    wanted_uids.add(NIFTYHISTORY_INDEX_MAP[clean])
+                else:
+                    wanted_uids.add(clean.upper())
+
+        by_uid: Dict[str, List[Dict[str, Any]]] = {}
+        for ev in events_raw:
+            if not isinstance(ev, dict):
+                continue
+            raw_idx = str(ev.get("index") or "").strip()
+            uid = NIFTYHISTORY_INDEX_MAP.get(raw_idx) or raw_idx.upper()
+            if uid not in _UID_TO_NIFTYHISTORY:
+                continue
+            if wanted_uids is not None and uid not in wanted_uids:
+                continue
+            ev_date = str(ev.get("date") or "").strip()[:10]
+            if len(ev_date) != 10:
+                continue
+            try:
+                datetime.strptime(ev_date, "%Y-%m-%d")
+            except ValueError:
+                continue
+            by_uid.setdefault(uid, []).append(
+                {
+                    "date": ev_date,
+                    "inclusions": self._parse_symbol_csv_field(ev.get("inclusions")),
+                    "exclusions": self._parse_symbol_csv_field(ev.get("exclusions")),
+                }
+            )
+
+        summary: Dict[str, Any] = {}
+        total_snapshots_saved = 0
+        overrides = {
+            str(k).strip().upper(): _dedup_symbols(v)
+            for k, v in (current_constituents_override or {}).items()
+        }
+
+        for uid, ev_list in sorted(by_uid.items()):
+            # Merge multiple events on the same date if any
+            merged_by_date: Dict[str, Dict[str, List[str]]] = {}
+            for ev in ev_list:
+                d = ev["date"]
+                bucket = merged_by_date.setdefault(d, {"inclusions": [], "exclusions": []})
+                bucket["inclusions"] = _dedup_symbols(bucket["inclusions"] + ev["inclusions"])
+                bucket["exclusions"] = _dedup_symbols(bucket["exclusions"] + ev["exclusions"])
+
+            ordered_dates = sorted(merged_by_date.keys())
+            if not ordered_dates:
+                continue
+
+            first_ev = merged_by_date[ordered_dates[0]]
+            is_inception_forward = (
+                len(first_ev["inclusions"]) >= 40 and len(first_ev["exclusions"]) == 0
+            )
+
+            reconstructed: List[tuple[str, List[str], List[str], str]] = []
+            if is_inception_forward:
+                cur_set: List[str] = []
+                delisted_seen: List[str] = []
+                for d in ordered_dates:
+                    ev = merged_by_date[d]
+                    excl_set = set(ev["exclusions"])
+                    cur_set = [s for s in cur_set if s not in excl_set]
+                    cur_set = _dedup_symbols(cur_set + ev["inclusions"])
+                    delisted_seen = _dedup_symbols(delisted_seen + ev["exclusions"])
+                    if cur_set:
+                        reconstructed.append(
+                            (
+                                d,
+                                list(cur_set),
+                                list(ev["exclusions"]),
+                                f"niftyhistory.in forward replay (+{len(ev['inclusions'])}/-{len(ev['exclusions'])})",
+                            )
+                        )
+            else:
+                # Backward reconstruction from current constituent list
+                cur_syms = overrides.get(uid)
+                if not cur_syms:
+                    cur_syms, _ = self._load_nse_csv_universe(uid)
+                if not cur_syms:
+                    summary[uid] = {
+                        "ok": False,
+                        "snapshots_saved": 0,
+                        "error": f"Current constituent CSV for {uid} is missing; cannot backward-reconstruct.",
+                    }
+                    continue
+
+                running = _dedup_symbols(cur_syms)
+                # Walk newest -> oldest: at event date `d`, `running` is the POST-rebalance membership
+                today_iso = datetime.now(tz=IST_TZ).date().isoformat()
+                for d in reversed(ordered_dates):
+                    ev = merged_by_date[d]
+                    if d > today_iso:
+                        # Future scheduled rebalance: only save if <= today, undo if already reflected? Skip future dates.
+                        continue
+                    reconstructed.append(
+                        (
+                            d,
+                            list(running),
+                            list(ev["exclusions"]),
+                            f"niftyhistory.in backward replay (+{len(ev['inclusions'])}/-{len(ev['exclusions'])})",
+                        )
+                    )
+                    # Undo event `d` to get membership immediately prior to `d`
+                    incl_set = set(ev["inclusions"])
+                    running = [s for s in running if s not in incl_set]
+                    running = _dedup_symbols(running + ev["exclusions"])
+
+                # Also persist pre-first-event baseline snapshot anchored back to index inception
+                if running and ordered_dates:
+                    first_past = next((d for d in ordered_dates if d <= today_iso), ordered_dates[0])
+                    pre_d = min("1998-01-01", (date.fromisoformat(first_past) - timedelta(days=1)).isoformat())
+                    reconstructed.append(
+                        (
+                            pre_d,
+                            list(running),
+                            [],
+                            "niftyhistory.in pre-first-event baseline",
+                        )
+                    )
+                reconstructed.sort(key=lambda item: item[0])
+
+            saved_cnt = 0
+            for eff_d, syms_at_d, excl_at_d, note_str in reconstructed:
+                if not syms_at_d:
+                    continue
+                self.save_universe_snapshot(
+                    uid,
+                    eff_d,
+                    syms_at_d,
+                    delisted_symbols=excl_at_d,
+                    source="niftyhistory.in",
+                    notes=note_str,
+                )
+                saved_cnt += 1
+            total_snapshots_saved += saved_cnt
+            summary[uid] = {
+                "ok": saved_cnt > 0,
+                "snapshots_saved": saved_cnt,
+                "earliest_date": reconstructed[0][0] if reconstructed else None,
+                "latest_date": reconstructed[-1][0] if reconstructed else None,
+                "latest_count": len(reconstructed[-1][1]) if reconstructed else 0,
+            }
+
+        return {
+            "ok": total_snapshots_saved > 0,
+            "source": NIFTYHISTORY_ARCHIVE_URL,
+            "total_snapshots_saved": total_snapshots_saved,
+            "universes": summary,
+        }
 
     def _fno_underlyings_from_sqlite(self) -> List[str]:
         path = self._instr.db_path

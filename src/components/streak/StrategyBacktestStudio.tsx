@@ -648,12 +648,12 @@ export function StrategyBacktestStudio({ meta, initialPreset, onRefreshMeta, onD
               <p className="text-[11px] uppercase tracking-wider text-slate-500">Gross P&amp;L</p>
               <p className="mt-1 font-mono text-lg font-semibold text-slate-100 tabular-nums">{fmtInr(result.gross_pnl)}</p>
               <p className="font-mono text-[11px] text-slate-500">
-                Before slip: {fmtInr(result.net_pnl_before_slippage ?? (result.gross_pnl - (result.total_charges - (result.charges_breakdown?.slippage_cost ?? 0))))}
+                Before slip: {fmtInr(result.net_pnl_before_slippage ?? (result.gross_pnl - (result.statutory_and_brokerage_charges ?? result.total_charges)))}
               </p>
             </div>
             <div className="rounded-xl border border-slate-800 bg-[#111827] p-4">
-              <p className="text-[11px] uppercase tracking-wider text-slate-500">Charges + Slip</p>
-              <p className="mt-1 font-mono text-lg font-semibold text-amber-300 tabular-nums">{fmtInr(result.total_charges)}</p>
+              <p className="text-[11px] uppercase tracking-wider text-slate-500">Statutory &amp; Brok</p>
+              <p className="mt-1 font-mono text-lg font-semibold text-amber-300 tabular-nums">{fmtInr(result.statutory_and_brokerage_charges ?? result.total_charges)}</p>
               <p className="font-mono text-[11px] text-slate-500">
                 Slip {fmtInr(result.slippage_cost ?? result.charges_breakdown?.slippage_cost ?? 0)} · {(result.execution_profile || 'realistic_nse').replace('_', ' ')}
               </p>
@@ -662,13 +662,15 @@ export function StrategyBacktestStudio({ meta, initialPreset, onRefreshMeta, onD
               <p className="text-[11px] uppercase tracking-wider text-slate-500">Max Drawdown</p>
               <p className="mt-1 font-mono text-lg font-semibold text-red-400 tabular-nums">-{result.max_drawdown_pct}%</p>
               <p className="font-mono text-[11px] text-slate-500">
-                Sharpe {result.sharpe_ratio !== null && result.sharpe_ratio !== undefined ? result.sharpe_ratio : 'N/A (<30d)'}
+                Sharpe {result.sharpe_ratio !== null && result.sharpe_ratio !== undefined ? result.sharpe_ratio : 'N/A (<60d/<30t)'}
               </p>
             </div>
             <div className="rounded-xl border border-slate-800 bg-[#111827] p-4">
               <p className="text-[11px] uppercase tracking-wider text-slate-500">Win Rate</p>
               <p className="mt-1 font-mono text-lg font-semibold text-slate-100 tabular-nums">{result.win_rate_pct}%</p>
-              <p className="font-mono text-[11px] text-slate-500">{result.total_trades} trades · PF {result.profit_factor}</p>
+              <p className="font-mono text-[11px] text-slate-500">
+                {result.total_trades} trades · PF {result.profit_factor_display ?? (result.profit_factor_infinite ? '∞' : (result.profit_factor ?? 0))}
+              </p>
             </div>
             <div className="rounded-xl border border-slate-800 bg-[#111827] p-4 flex flex-col justify-between">
               <p className="text-[11px] uppercase tracking-wider text-slate-500">Promote Artifact</p>
