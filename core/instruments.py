@@ -657,9 +657,7 @@ class InstrumentIndex:
 
         if not row:
             return None
-        if bid == "zerodha":
-            return row["instrument_token"] or row["instrument_key"]
-        return row["instrument_key"]
+        return self._extract_broker_identifier(dict(row), bid) or None
 
     def resolve_key(
         self,
@@ -1004,16 +1002,55 @@ class InstrumentIndex:
             return self.sync_zerodha_master(**kwargs)
         raise ValueError(f"Instrument master sync not supported for provider '{provider_id}'.")
 
+    _BROKER_IDENTIFIER_FIELDS: Dict[str, str] = {
+        "zerodha": "instrument_token",
+        "upstox": "instrument_key",
+    }
+
+    @classmethod
+    def _extract_broker_identifier(cls, row: Dict[str, Any], broker_id: str) -> str:
+        """
+        H-03: Select the broker-specific identifier strictly by the broker's declared
+        identifier type (e.g., numeric `instrument_token` for Zerodha, `instrument_key`
+        for Upstox) instead of a generic `instrument_key or instrument_token` fallback.
+        """
+        bid = (broker_id or "").strip().lower()
+        if not bid:
+            return ""
+        field_name = cls._BROKER_IDENTIFIER_FIELDS.get(bid)
+        if not field_name:
+            try:
+                from broker.registry import BrokerRegistry
+
+                if BrokerRegistry.has(bid):
+                    adapter = BrokerRegistry.get(bid)
+                    field_name = str(getattr(adapter, "INSTRUMENT_KEY_FIELD", "") or "").strip()
+            except Exception:
+                field_name = ""
+        if not field_name:
+            field_name = "instrument_key"
+        val = str(row.get(field_name) or "").strip()
+        if bid == "zerodha":
+            # Zerodha Kite tokens are numeric; never substitute exchange-symbol strings like "NSE:RELIANCE"
+            return val if val.isdigit() else ""
+        return val
+
     def get_contract(
         self,
         trading_symbol: str,
         exchange: str = "NSE",
         instrument_type: Optional[str] = None,
+        *,
+        require_verified_derivative: bool = False,
+        broker_id: Optional[str] = None,
     ) -> "InstrumentContract":
         """
         Resolve a canonical `InstrumentContract` (lot_size, tick_size, expiry, strike,
         option_type, segment, broker keys) for mandatory contract-aware order sizing
-        and OMS/risk validation (C-04 / Finding 1).
+        and OMS/risk validation (C-01 / H-03).
+
+        When `require_verified_derivative=True`, derivative contracts missing a verified
+        instrument-master record, expiry, lot_size, tick_size, or broker key raise ValueError.
         """
         from broker.base import InstrumentContract
 
@@ -1034,26 +1071,44 @@ class InstrumentIndex:
 
             broker_keys: Dict[str, str] = {}
             row_broker = str(row.get("broker_id") or "").strip().lower()
-            row_key = str(row.get("instrument_key") or row.get("instrument_token") or "").strip()
+            row_key = self._extract_broker_identifier(row, row_broker)
             if row_broker and row_key:
                 broker_keys[row_broker] = row_key
-            for bid in BrokerRegistry.list_trading_brokers():
+            candidate_brokers = list(BrokerRegistry.list_trading_brokers())
+            if broker_id and broker_id.strip().lower() not in candidate_brokers:
+                candidate_brokers.append(broker_id.strip().lower())
+            for bid in candidate_brokers:
                 if bid not in broker_keys:
                     resolved = self.resolve_key(sym, broker_id=bid, exchange=exch, instrument_type=instrument_type) or ""
                     if resolved:
                         broker_keys[bid] = resolved
-            return InstrumentContract(
+            raw_lot = int(row.get("lot_size") or 0)
+            raw_tick = float(row.get("tick_size") or 0.0)
+            contract = InstrumentContract(
                 symbol=str(row.get("trading_symbol") or sym).strip().upper(),
                 exchange=str(row.get("exchange") or exch).strip().upper(),
                 segment=seg,
-                lot_size=max(1, int(row.get("lot_size") or 1)),
-                tick_size=float(row.get("tick_size") or 0.05),
+                lot_size=raw_lot if raw_lot > 0 else 1,
+                tick_size=raw_tick if raw_tick > 0 else 0.05,
                 multiplier=1.0,
                 expiry=row.get("expiry") or None,
                 strike=float(row["strike"]) if row.get("strike") is not None else None,
                 option_type=opt_type,
                 broker_keys=broker_keys,
+                metadata_verified=True,
             )
+            if require_verified_derivative and contract.is_derivative:
+                errs = contract.validate_for_live_execution(broker_id=broker_id)
+                if raw_lot <= 0:
+                    errs.append(f"Derivative contract {exch}:{sym} has missing/invalid lot_size in instrument master.")
+                if raw_tick <= 0:
+                    errs.append(f"Derivative contract {exch}:{sym} has missing/invalid tick_size in instrument master.")
+                if errs:
+                    raise ValueError(
+                        f"Cannot use derivative {exch}:{sym} for live execution: {'; '.join(errs)} "
+                        "Sync the broker instrument master before deploying."
+                    )
+            return contract
 
         # Fallback contract when instrument master hasn't been synced locally yet
         seg = "EQUITY"
@@ -1065,7 +1120,7 @@ class InstrumentIndex:
                 seg, opt_type = "OPT", "PE"
             else:
                 seg = "FUT"
-        return InstrumentContract(
+        fallback = InstrumentContract(
             symbol=sym,
             exchange=exch,
             segment=seg,
@@ -1073,7 +1128,15 @@ class InstrumentIndex:
             tick_size=0.05,
             multiplier=1.0,
             option_type=opt_type,
+            metadata_verified=False,
         )
+        if require_verified_derivative and fallback.is_derivative:
+            errs = fallback.validate_for_live_execution(broker_id=broker_id)
+            raise ValueError(
+                f"Cannot deploy derivative {exch}:{sym} without verified instrument-master metadata: "
+                f"{'; '.join(errs)} Sync the broker instrument master first."
+            )
+        return fallback
 
     def get_option_expiries(
         self,

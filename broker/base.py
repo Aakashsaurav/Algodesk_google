@@ -427,6 +427,7 @@ class InstrumentContract:
     strike: Optional[float] = None
     option_type: Optional[str] = None  # CE | PE | None
     broker_keys: Dict[str, str] = field(default_factory=dict)
+    metadata_verified: bool = True
 
     def broker_key(self, broker_id: str) -> str:
         """Return the broker-specific instrument key/token for `broker_id`, if mapped."""
@@ -458,6 +459,37 @@ class InstrumentContract:
         if seg in {"FUT", "OPT", "FO", "FNO", "NSE_FO", "BSE_FO", "MCX_FO"}:
             return True
         return bool(self.expiry or self.option_type or self.effective_lot_size > 1)
+
+    def validate_for_live_execution(self, broker_id: Optional[str] = None) -> List[str]:
+        """
+        C-01: Enforce mandatory verified metadata on derivative contracts before live execution.
+        Returns a list of validation error strings (empty list == valid).
+        """
+        if not self.is_derivative:
+            return []
+        errors: List[str] = []
+        if not self.metadata_verified:
+            errors.append(
+                f"Unverified derivative contract {self.exchange}:{self.symbol}: "
+                "not found in synced instrument master (fallback lot_size=1 is forbidden for derivatives)."
+            )
+        if not (self.expiry and str(self.expiry).strip()):
+            errors.append(f"Derivative contract {self.exchange}:{self.symbol} is missing mandatory expiry date.")
+        if int(self.lot_size or 0) <= 0:
+            errors.append(f"Derivative contract {self.exchange}:{self.symbol} has invalid lot_size={self.lot_size}.")
+        if float(self.tick_size or 0.0) <= 0.0:
+            errors.append(f"Derivative contract {self.exchange}:{self.symbol} has invalid tick_size={self.tick_size}.")
+        if broker_id:
+            bid = broker_id.strip().lower()
+            if not self.broker_key(bid):
+                errors.append(
+                    f"Derivative contract {self.exchange}:{self.symbol} is missing a verified '{bid}' broker instrument key."
+                )
+        elif not self.primary_broker_key:
+            errors.append(
+                f"Derivative contract {self.exchange}:{self.symbol} is missing any verified broker instrument key."
+            )
+        return errors
 
     def identity_key(self, product: str = "") -> str:
         """Full canonical contract identity key avoiding cross-exchange/product/expiry collisions."""

@@ -107,17 +107,132 @@ def default_adjustment_mode(
     return "split_adjusted" if is_cash_equity else "raw"
 
 
+def _action_metadata(act: Dict[str, Any]) -> Dict[str, Any]:
+    """Merge top-level action attributes with optional parsed `metadata`/`metadata_json`."""
+    meta: Dict[str, Any] = {}
+    raw_json = act.get("metadata_json")
+    if isinstance(raw_json, str) and raw_json.strip():
+        try:
+            parsed = json.loads(raw_json)
+            if isinstance(parsed, dict):
+                meta.update(parsed)
+        except Exception:
+            pass
+    raw_meta = act.get("metadata")
+    if isinstance(raw_meta, dict):
+        meta.update(raw_meta)
+    for k in (
+        "subscription_price",
+        "rights_ratio",
+        "entitlement_ratio",
+        "new_shares",
+        "existing_shares",
+        "demerged_value",
+        "spin_off_value",
+        "retained_pct",
+        "cost_of_acquisition_pct",
+        "explicit_adjustment_factor",
+    ):
+        if act.get(k) not in (None, ""):
+            meta[k] = act.get(k)
+    return meta
+
+
+def _parse_optional_float(val: Any) -> Optional[float]:
+    if val in (None, ""):
+        return None
+    try:
+        f = float(val)
+        return f if f == f else None  # reject NaN
+    except (TypeError, ValueError):
+        return None
+
+
+def _has_verified_explicit_factor(act: Dict[str, Any], meta: Dict[str, Any]) -> Optional[float]:
+    """
+    Return an explicit adjustment_factor strictly in (0, 1) only when it was
+    explicitly supplied rather than blindly derived as `1 / split_ratio`.
+    """
+    adj_f = _parse_optional_float(act.get("adjustment_factor"))
+    if adj_f is None or not (0.0 < adj_f < 1.0):
+        return None
+    if bool(meta.get("explicit_adjustment_factor")):
+        return adj_f
+    ratio = _parse_optional_float(act.get("ratio"))
+    if ratio is None or abs(ratio - 1.0) < 1e-9:
+        return adj_f
+    # Reject factors that look like a blind `1 / ratio` split conversion
+    if abs(adj_f - (1.0 / ratio)) > 1e-5:
+        return adj_f
+    return None
+
+
+def _prev_close_before(ordered: List[Dict[str, Any]], ex_date: str) -> float:
+    prev_close = 0.0
+    for r in ordered:
+        td = str(r.get("trade_date") or r.get("ts_ist") or r.get("date") or "")[:10]
+        if td and td < ex_date:
+            prev_close = float(r["close"])
+    return prev_close
+
+
+def _action_has_effective_adjustment(act: Dict[str, Any]) -> bool:
+    act_type = str(act.get("action_type") or "").strip().lower()
+    ratio = _parse_optional_float(act.get("ratio")) or 1.0
+    if act_type in {"split", "bonus"}:
+        return ratio > 0 and abs(ratio - 1.0) > 1e-6
+    meta = _action_metadata(act)
+    if act_type == "rights":
+        if _parse_optional_float(meta.get("subscription_price")) is not None:
+            return True
+        return _has_verified_explicit_factor(act, meta) is not None
+    if act_type == "demerger":
+        if _parse_optional_float(meta.get("retained_pct") or meta.get("cost_of_acquisition_pct")) is not None:
+            return True
+        if _parse_optional_float(meta.get("demerged_value") or meta.get("spin_off_value")) is not None:
+            return True
+        return _has_verified_explicit_factor(act, meta) is not None
+    return False
+
+
 def apply_corporate_actions(
     rows: List[Dict[str, Any]],
     actions: List[Dict[str, Any]],
     adjustment_mode: str = "split_adjusted",
 ) -> List[Dict[str, Any]]:
-    """Apply backward-looking corporate action adjustments to chronological OHLCV bars."""
+    """
+    Apply backward-looking corporate action adjustments to chronological OHLCV bars.
+
+    Action-specific formulas (H-02):
+    - `split` / `bonus`: divide pre-ex OHLC by `ratio`, multiply volume by `ratio`.
+    - `rights`: compute Theoretical Ex-Rights Price (TERP) from `subscription_price`
+      and entitlement ratio (`rights_ratio` / `entitlement_ratio` or
+      `new_shares`/`existing_shares`), or apply an explicitly verified
+      `adjustment_factor` in `(0, 1)`. Scales pre-ex OHLC by `factor` and volume
+      by `1 / factor`. Rejects underspecified rights records (never applies raw
+      split-ratio scaling).
+    - `demerger`: apply valuation/cost-of-acquisition adjustment from `retained_pct`
+      (`cost_of_acquisition_pct`), `demerged_value` (`spin_off_value`), or an
+      explicitly verified `adjustment_factor` in `(0, 1)`. Scales pre-ex OHLC by
+      `factor` and NEVER scales volume. Rejects underspecified demerger records.
+    - `dividend`: applied only in `total_return` mode as
+      `(prev_close - dividend_amount) / prev_close` without volume scaling.
+    - Unsupported action types (e.g. `other` or unknown) raise `ValueError` in
+      adjusted modes rather than silently mutating prices.
+
+    Raw input rows are never mutated; callers always receive fresh dicts.
+    """
     mode = _normalize_adjustment_mode(adjustment_mode)
     if mode == "raw" or not rows or not actions:
         return [dict(r) for r in rows]
 
-    ordered = [dict(r) for r in sorted(rows, key=lambda r: str(r.get("ts_ist") or r.get("trade_date") or r.get("date") or ""))]
+    ordered = [
+        dict(r)
+        for r in sorted(
+            rows,
+            key=lambda r: str(r.get("ts_ist") or r.get("trade_date") or r.get("date") or ""),
+        )
+    ]
     sorted_actions = sorted(
         [a for a in actions if a.get("ex_date")],
         key=lambda a: str(a["ex_date"]),
@@ -128,40 +243,138 @@ def apply_corporate_actions(
         ex_date = str(act.get("ex_date") or "")[:10]
         if not ex_date:
             continue
+        has_pre_ex_bars = any(
+            (td := str(r.get("trade_date") or r.get("ts_ist") or r.get("date") or "")[:10])
+            and td < ex_date
+            for r in ordered
+        )
+        if not has_pre_ex_bars:
+            continue
+
         act_type = str(act.get("action_type") or "").strip().lower()
-        if act_type in {"split", "bonus", "rights", "demerger"}:
-            ratio = float(act.get("ratio") or 1.0)
-            if ratio <= 0 or abs(ratio - 1.0) < 1e-9:
+        meta = _action_metadata(act)
+
+        if act_type in {"split", "bonus"}:
+            ratio = _parse_optional_float(act.get("ratio"))
+            if ratio is None or ratio <= 0:
+                raise ValueError(
+                    f"Corporate action '{act_type}' on {ex_date} requires a positive ratio (got {act.get('ratio')!r})."
+                )
+            if abs(ratio - 1.0) < 1e-9:
                 continue
-            scale_vol = act_type in {"split", "bonus", "rights"}
-            for r in ordered:
-                td = str(r.get("trade_date") or r.get("ts_ist") or r.get("date") or "")[:10]
-                if td and td < ex_date:
-                    r["open"] = round(float(r["open"]) / ratio, 4)
-                    r["high"] = round(float(r["high"]) / ratio, 4)
-                    r["low"] = round(float(r["low"]) / ratio, 4)
-                    r["close"] = round(float(r["close"]) / ratio, 4)
-                    if scale_vol:
-                        r["volume"] = int(round(float(r.get("volume", 0) or 0) * ratio))
-        elif act_type == "dividend" and mode == "total_return":
+            price_factor = 1.0 / ratio
+            vol_factor = ratio
+        elif act_type == "rights":
+            sub_px = _parse_optional_float(meta.get("subscription_price"))
+            ent_ratio = _parse_optional_float(meta.get("rights_ratio"))
+            if ent_ratio is None:
+                ent_ratio = _parse_optional_float(meta.get("entitlement_ratio"))
+            if ent_ratio is None:
+                ns = _parse_optional_float(meta.get("new_shares"))
+                es = _parse_optional_float(meta.get("existing_shares"))
+                if ns is not None and es is not None and es > 0:
+                    ent_ratio = ns / es
+
+            explicit_factor = _has_verified_explicit_factor(act, meta)
+            if sub_px is not None and ent_ratio is not None and ent_ratio > 0:
+                if sub_px < 0:
+                    raise ValueError(
+                        f"Rights issue on {ex_date} has negative subscription_price ({sub_px})."
+                    )
+                prev_close = _prev_close_before(ordered, ex_date)
+                if prev_close <= 0:
+                    raise ValueError(
+                        f"Cannot compute TERP for rights issue on {ex_date}: missing positive pre-ex close."
+                    )
+                if sub_px >= prev_close:
+                    # Out-of-the-money rights issue has zero dilution; no adjustment.
+                    continue
+                terp = (prev_close + ent_ratio * sub_px) / (1.0 + ent_ratio)
+                price_factor = terp / prev_close
+                if not (0.0 < price_factor < 1.0):
+                    raise ValueError(
+                        f"Computed TERP price factor ({price_factor:.6f}) for rights issue on {ex_date} is out of (0, 1)."
+                    )
+                vol_factor = 1.0 / price_factor
+            elif explicit_factor is not None:
+                price_factor = explicit_factor
+                vol_factor = 1.0 / explicit_factor
+            else:
+                raise ValueError(
+                    f"Rights issue on {ex_date} cannot be adjusted using split-ratio math. "
+                    "Provide 'subscription_price' + 'rights_ratio' (for TERP calculation) "
+                    "or an explicitly verified 'adjustment_factor' in (0, 1)."
+                )
+        elif act_type == "demerger":
+            retained_pct = _parse_optional_float(
+                meta.get("retained_pct") if meta.get("retained_pct") not in (None, "") else meta.get("cost_of_acquisition_pct")
+            )
+            demerged_val = _parse_optional_float(
+                meta.get("demerged_value") if meta.get("demerged_value") not in (None, "") else meta.get("spin_off_value")
+            )
+            explicit_factor = _has_verified_explicit_factor(act, meta)
+
+            if retained_pct is not None:
+                if not (0.0 < retained_pct < 100.0):
+                    raise ValueError(
+                        f"Demerger on {ex_date} requires retained_pct in (0, 100), got {retained_pct}."
+                    )
+                price_factor = retained_pct / 100.0
+            elif demerged_val is not None:
+                prev_close = _prev_close_before(ordered, ex_date)
+                if prev_close <= 0 or not (0.0 < demerged_val < prev_close):
+                    raise ValueError(
+                        f"Demerger on {ex_date} requires 0 < demerged_value < pre-ex close "
+                        f"(got demerged_value={demerged_val}, prev_close={prev_close})."
+                    )
+                price_factor = (prev_close - demerged_val) / prev_close
+            elif explicit_factor is not None:
+                price_factor = explicit_factor
+            else:
+                raise ValueError(
+                    f"Demerger on {ex_date} cannot be adjusted using split-ratio math. "
+                    "Provide 'demerged_value', 'retained_pct', or an explicitly verified 'adjustment_factor' in (0, 1)."
+                )
+            # Parent share count does not multiply in a demerger -> NEVER scale volume.
+            vol_factor = 1.0
+        elif act_type == "dividend":
+            if mode != "total_return":
+                continue
             div_amt = float(act.get("dividend_amount") or act.get("cash_amount") or 0.0)
             if div_amt <= 0:
                 continue
-            prev_close = 0.0
-            for r in ordered:
-                td = str(r.get("trade_date") or r.get("ts_ist") or r.get("date") or "")[:10]
-                if td and td < ex_date:
-                    prev_close = float(r["close"])
+            prev_close = _prev_close_before(ordered, ex_date)
             if prev_close <= div_amt or prev_close <= 0:
                 continue
-            factor = max(0.01, (prev_close - div_amt) / prev_close)
-            for r in ordered:
-                td = str(r.get("trade_date") or r.get("ts_ist") or r.get("date") or "")[:10]
-                if td and td < ex_date:
-                    r["open"] = round(float(r["open"]) * factor, 4)
-                    r["high"] = round(float(r["high"]) * factor, 4)
-                    r["low"] = round(float(r["low"]) * factor, 4)
-                    r["close"] = round(float(r["close"]) * factor, 4)
+            price_factor = max(0.01, (prev_close - div_amt) / prev_close)
+            vol_factor = 1.0
+        elif act_type == "other":
+            ratio = _parse_optional_float(act.get("ratio"))
+            adj_f = _parse_optional_float(act.get("adjustment_factor"))
+            ratio_is_unity = ratio is None or abs(ratio - 1.0) < 1e-9
+            factor_is_unity = adj_f is None or abs(adj_f - 1.0) < 1e-9
+            if ratio_is_unity and factor_is_unity:
+                # Informational non-price corporate event (e.g. AGM, book closure, buyback)
+                continue
+            raise ValueError(
+                f"Unsupported corporate action type 'other' on {ex_date} "
+                f"in '{mode}' mode; cannot apply automatic price adjustment."
+            )
+        else:
+            raise ValueError(
+                f"Unsupported corporate action type '{act_type or 'unknown'}' on {ex_date} "
+                f"in '{mode}' mode; cannot apply automatic price adjustment."
+            )
+
+        for r in ordered:
+            td = str(r.get("trade_date") or r.get("ts_ist") or r.get("date") or "")[:10]
+            if td and td < ex_date:
+                r["open"] = round(float(r["open"]) * price_factor, 4)
+                r["high"] = round(float(r["high"]) * price_factor, 4)
+                r["low"] = round(float(r["low"]) * price_factor, 4)
+                r["close"] = round(float(r["close"]) * price_factor, 4)
+                if abs(vol_factor - 1.0) > 1e-9:
+                    r["volume"] = int(round(float(r.get("volume", 0) or 0) * vol_factor))
     return ordered
 
 
@@ -182,12 +395,10 @@ def detect_unadjusted_corporate_actions(
     )
     recorded_dates: Set[date] = set()
     for act in actions or []:
-        act_type = str(act.get("action_type") or "").strip().lower()
         ex_raw = str(act.get("ex_date") or "")[:10]
         if not ex_raw:
             continue
-        ratio = float(act.get("ratio") or 1.0)
-        if act_type in {"split", "bonus", "rights", "demerger"} and abs(ratio - 1.0) > 1e-6:
+        if _action_has_effective_adjustment(act):
             try:
                 recorded_dates.add(date.fromisoformat(ex_raw))
             except ValueError:
@@ -401,7 +612,7 @@ def build_data_adjustment_summary(
         if ex_d and from_d and to_d and (from_d <= ex_d <= to_d):
             in_range.append(item)
         if mode != "raw" and ex_d and from_d and ex_d > from_d:
-            if act_type in {"split", "bonus", "rights", "demerger"} and abs(ratio - 1.0) > 1e-9:
+            if _action_has_effective_adjustment(a):
                 applied.append(item)
             elif act_type == "dividend" and mode == "total_return" and div_amt > 0:
                 applied.append(item)
@@ -549,6 +760,11 @@ class HistoricalAdjustmentsMixin:
         dividend_amount: float = 0.0,
         purpose: str = "",
         source: str = "manual",
+        subscription_price: Optional[float] = None,
+        rights_ratio: Optional[float] = None,
+        demerged_value: Optional[float] = None,
+        retained_pct: Optional[float] = None,
+        metadata: Optional[Dict[str, Any]] = None,
         invalidate_cache: bool = True,
     ) -> Dict[str, Any]:
         clean_sym = _normalize_symbol(symbol)
@@ -563,7 +779,24 @@ class HistoricalAdjustmentsMixin:
         eff_ratio = float(ratio or 1.0)
         if eff_ratio <= 0:
             raise ValueError(f"Corporate action ratio must be > 0 (got {ratio}).")
-        if adjustment_factor is not None and float(adjustment_factor) > 0:
+
+        meta: Dict[str, Any] = dict(metadata or {})
+        if subscription_price is not None:
+            meta["subscription_price"] = float(subscription_price)
+        if rights_ratio is not None:
+            meta["rights_ratio"] = float(rights_ratio)
+        if demerged_value is not None:
+            meta["demerged_value"] = float(demerged_value)
+        if retained_pct is not None:
+            meta["retained_pct"] = float(retained_pct)
+
+        if act_type in {"rights", "demerger"}:
+            if adjustment_factor is not None and 0.0 < float(adjustment_factor) < 1.0:
+                eff_adj_factor = round(float(adjustment_factor), 6)
+                meta["explicit_adjustment_factor"] = True
+            else:
+                eff_adj_factor = round(float(adjustment_factor), 6) if adjustment_factor is not None else 1.0
+        elif adjustment_factor is not None and float(adjustment_factor) > 0:
             eff_adj_factor = round(float(adjustment_factor), 6)
             if abs(eff_ratio - 1.0) < 1e-9 and abs(eff_adj_factor - 1.0) > 1e-9:
                 eff_ratio = round(1.0 / eff_adj_factor, 6)
@@ -572,13 +805,14 @@ class HistoricalAdjustmentsMixin:
 
         eff_div = max(0.0, float(dividend_amount or 0.0))
         eff_purpose = str(purpose or "").strip()
+        meta_json = json.dumps(meta, sort_keys=True, separators=(",", ":"))
         now_ist = datetime.now(tz=IST_TZ).isoformat(timespec="seconds")
         with self._connect() as conn:
             conn.execute(
                 """
                 INSERT OR REPLACE INTO corporate_actions
-                (symbol, exchange, ex_date, action_type, ratio, adjustment_factor, dividend_amount, purpose, source, updated_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                (symbol, exchange, ex_date, action_type, ratio, adjustment_factor, dividend_amount, purpose, source, metadata_json, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     clean_sym,
@@ -590,13 +824,14 @@ class HistoricalAdjustmentsMixin:
                     eff_div,
                     eff_purpose,
                     source,
+                    meta_json,
                     now_ist,
                 ),
             )
             conn.commit()
         if invalidate_cache:
             self._invalidate_adjusted_cache(clean_sym, clean_exch)
-        return {
+        out: Dict[str, Any] = {
             "ok": True,
             "symbol": clean_sym,
             "exchange": clean_exch,
@@ -607,8 +842,11 @@ class HistoricalAdjustmentsMixin:
             "dividend_amount": eff_div,
             "purpose": eff_purpose,
             "source": source,
+            "metadata": meta,
             "updated_at": now_ist,
         }
+        out.update(meta)
+        return out
 
     def list_corporate_actions(self, symbol: str, exchange: str = "NSE") -> List[Dict[str, Any]]:
         clean_sym = _normalize_symbol(symbol)
@@ -617,14 +855,23 @@ class HistoricalAdjustmentsMixin:
             rows = conn.execute(
                 """
                 SELECT symbol, exchange, ex_date, action_type, ratio, adjustment_factor,
-                       dividend_amount, purpose, source, updated_at
+                       dividend_amount, purpose, source, metadata_json, updated_at
                 FROM corporate_actions
                 WHERE symbol = ? AND exchange = ?
                 ORDER BY ex_date ASC, action_type ASC
                 """,
                 (clean_sym, clean_exch),
             ).fetchall()
-        return [dict(r) for r in rows]
+        out: List[Dict[str, Any]] = []
+        for r in rows:
+            d = dict(r)
+            meta = _action_metadata(d)
+            d["metadata"] = meta
+            for k, v in meta.items():
+                if k not in d:
+                    d[k] = v
+            out.append(d)
+        return out
 
     def get_corporate_action_sync_status(self, symbol: str, exchange: str = "NSE") -> Optional[Dict[str, Any]]:
         clean_sym = _normalize_symbol(symbol)

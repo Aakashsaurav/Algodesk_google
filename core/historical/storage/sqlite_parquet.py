@@ -295,6 +295,7 @@ class HistoricalStorageMixin:
                 dividend_amount REAL NOT NULL DEFAULT 0.0,
                 purpose TEXT NOT NULL DEFAULT '',
                 source TEXT NOT NULL DEFAULT 'manual',
+                metadata_json TEXT NOT NULL DEFAULT '{}',
                 updated_at TEXT NOT NULL,
                 PRIMARY KEY (symbol, exchange, ex_date, action_type)
             );
@@ -309,6 +310,8 @@ class HistoricalStorageMixin:
             conn.execute("ALTER TABLE corporate_actions ADD COLUMN adjustment_factor REAL NOT NULL DEFAULT 1.0;")
         if "purpose" not in ca_cols:
             conn.execute("ALTER TABLE corporate_actions ADD COLUMN purpose TEXT NOT NULL DEFAULT '';")
+        if "metadata_json" not in ca_cols:
+            conn.execute("ALTER TABLE corporate_actions ADD COLUMN metadata_json TEXT NOT NULL DEFAULT '{}';")
 
         conn.execute(
             """

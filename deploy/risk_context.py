@@ -148,16 +148,45 @@ class RiskContext:
         pending_exposure = self._oms.get_pending_exposure_inr(exclude_paper=True)
         avail_margin: Optional[float] = None
 
-        # Resolve authoritative trading broker adapter
+        # Resolve authoritative trading broker adapter (C-02: NEVER proceed without an authenticated broker!)
+        trading_broker = str(self._selections.load().get("trading_broker") or "upstox").strip().lower()
         adapter = broker_adapter
+        broker_disconnected = False
         if adapter is None:
             try:
-                trading_broker = str(self._selections.load().get("trading_broker") or "upstox").strip().lower()
                 cand = self._broker_resolver(trading_broker)
-                if getattr(cand, "_connected", False) or (hasattr(cand, "is_authenticated") and cand.is_authenticated()):
+                if cand is None:
+                    broker_disconnected = True
+                    failures.append(
+                        f"Trading broker '{trading_broker}' adapter is unavailable (not configured); "
+                        "authoritative account snapshot cannot be loaded (fail-closed)."
+                    )
+                elif getattr(cand, "_connected", False) or (
+                    hasattr(cand, "is_authenticated") and cand.is_authenticated()
+                ):
                     adapter = cand
+                else:
+                    broker_disconnected = True
+                    failures.append(
+                        f"Trading broker '{trading_broker}' is not authenticated/connected; "
+                        "refusing to evaluate live entry without authoritative broker snapshot (fail-closed)."
+                    )
             except Exception as exc:
+                broker_disconnected = True
                 failures.append(f"Broker adapter lookup failed: {exc.__class__.__name__}: {exc}")
+        else:
+            # Even when explicitly passed, verify the adapter isn't explicitly unauthenticated/disconnected
+            if (
+                hasattr(adapter, "is_authenticated")
+                and not adapter.is_authenticated()
+                and not getattr(adapter, "_connected", False)
+            ):
+                broker_disconnected = True
+                failures.append(
+                    f"Trading broker '{getattr(adapter, 'name', trading_broker)}' is not authenticated/connected; "
+                    "refusing to evaluate live entry without authoritative broker snapshot (fail-closed)."
+                )
+                adapter = None
 
         if adapter is not None:
             try:
@@ -202,6 +231,14 @@ class RiskContext:
                 funds = adapter.get_funds()
                 if isinstance(funds, dict) and funds.get("available") is not None:
                     avail_margin = float(funds["available"])
+                elif hasattr(adapter, "get_balance"):
+                    bal = adapter.get_balance()
+                    if bal is not None and getattr(bal, "available_cash", None) is not None:
+                        avail_margin = float(bal.available_cash)
+                if avail_margin is None:
+                    msg = "Broker funds snapshot is missing authoritative 'available' margin (fail-closed)."
+                    logger.error("C-02 FAIL-CLOSED: %s", msg)
+                    failures.append(msg)
             except Exception as exc:
                 msg = f"Broker get_funds() failed ({exc.__class__.__name__}: {exc})"
                 logger.error("C-07 FAIL-CLOSED: %s", msg)
@@ -225,6 +262,38 @@ class RiskContext:
                 failures.append(msg)
 
         if failures:
+            if self._watchdog is not None:
+                try:
+                    self._watchdog.report_dimension(
+                        "broker_connectivity",
+                        healthy=False,
+                        error=failures[0],
+                        immediate_degrade=True,
+                    )
+                except Exception:
+                    pass
+            try:
+                self._audit.log(
+                    event_type="RISK_INPUT_UNAVAILABLE",
+                    actor="risk_context",
+                    payload={
+                        "deployment_id": rt.get("id"),
+                        "trading_broker": trading_broker,
+                        "broker_disconnected": broker_disconnected,
+                        "failures": list(failures),
+                    },
+                )
+            except Exception:
+                pass
+            if broker_disconnected:
+                try:
+                    self._notifier.notify_event(
+                        "RISK_INPUT_UNAVAILABLE",
+                        f"Broker Disconnected — Live Entries Blocked ({trading_broker.upper()})",
+                        list(failures),
+                    )
+                except Exception:
+                    pass
             raise RiskInputUnavailableError(
                 f"Risk inputs unavailable (fail-closed): {'; '.join(failures)}",
                 failures=failures,
@@ -232,15 +301,5 @@ class RiskContext:
 
         daily_loss = max(0.0, -total_day_pnl)
         wd_degraded = bool(self._watchdog.is_degraded) if self._watchdog is not None else False
-        if avail_margin is None and self._watchdog is not None:
-            try:
-                wd_st = self._watchdog.status()
-                last_eval = wd_st.get("last_evaluation") if isinstance(wd_st, dict) else None
-                if isinstance(last_eval, dict) and last_eval.get("broker_connected"):
-                    tel = last_eval.get("telemetry") or {}
-                    if "available_margin_inr" in tel and tel["available_margin_inr"] is not None:
-                        avail_margin = float(tel["available_margin_inr"])
-            except Exception:
-                avail_margin = None
         return open_positions, round(gross_exposure, 2), round(pending_exposure, 2), round(daily_loss, 2), wd_degraded, avail_margin
 

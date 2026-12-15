@@ -1101,11 +1101,25 @@ class TestBrokerHubArchitecture(unittest.TestCase):
             self.assertEqual(merged, sorted(merged, key=lambda r: r["ts_ist"]))
 
     def test_live_terminal_routes_and_health_phase5(self) -> None:
+        import contextlib
         import json as _json
         import threading
+        import web.spa as spa_mod
         from web.local_server import _AlgoDeskHTTPServer, _StdlibBrokerHandler
 
-        with patch.dict(os.environ, {"ALGODESK_REQUIRE_AUTH": "false"}, clear=False):
+        with contextlib.ExitStack() as stack:
+            stack.enter_context(patch.dict(os.environ, {"ALGODESK_REQUIRE_AUTH": "false"}, clear=False))
+            if spa_mod.resolve_spa_dir() is None:
+                tmp_spa = Path(stack.enter_context(tempfile.TemporaryDirectory()))
+                (tmp_spa / "assets").mkdir(parents=True, exist_ok=True)
+                (tmp_spa / "assets" / "app.js").write_text("console.log('spa');", encoding="utf-8")
+                (tmp_spa / "index.html").write_text(
+                    '<!doctype html><html><head><title>AlgoDesk</title>'
+                    '<script type="module" src="/assets/app.js"></script></head><body></body></html>',
+                    encoding="utf-8",
+                )
+                stack.enter_context(patch.object(spa_mod, "resolve_spa_dir", return_value=tmp_spa))
+
             srv = _AlgoDeskHTTPServer(("127.0.0.1", 0), _StdlibBrokerHandler)
             port = srv.server_address[1]
             thread = threading.Thread(target=srv.serve_forever, daemon=True)
@@ -2011,10 +2025,11 @@ class TestBrokerHubArchitecture(unittest.TestCase):
             self.assertTrue(rec_7m["resampled"])
 
             rec_3d = mgr.get_records(symbol="TCS", exchange="NSE", timeframe="3day", view="full")
-            # 10 trading days -> 4 three-day bars (3+3+3+1)
+            # 10 trading days -> 4 calendar-anchored 3-day buckets (total volume conserved, interior buckets = 3 days)
             self.assertEqual(rec_3d["total_rows"], 4)
-            self.assertEqual(rec_3d["rows"][0]["volume"], 30000)
-            self.assertEqual(rec_3d["rows"][-1]["volume"], 10000)
+            self.assertEqual(sum(r["volume"] for r in rec_3d["rows"]), 100000)
+            self.assertEqual(rec_3d["rows"][1]["volume"], 30000)
+            self.assertEqual(rec_3d["rows"][2]["volume"], 30000)
             self.assertEqual(rec_3d["base_timeframe"], "1day")
             self.assertTrue(rec_3d["resampled"])
 

@@ -189,6 +189,23 @@ class OrderRouter:
                 open_position_qty=open_abs,
             )
         else:
+            if contract.is_derivative:
+                trading_broker = str(self._selections.load().get("trading_broker") or "upstox").strip().lower()
+                deriv_errs = contract.validate_for_live_execution(broker_id=trading_broker)
+                if deriv_errs:
+                    rt["last_note"] = f"Live entry BLOCKED — invalid derivative contract ({'; '.join(deriv_errs)})."
+                    self._audit.log(
+                        event_type="DERIVATIVE_CONTRACT_INVALID",
+                        actor="deploy_engine",
+                        payload={
+                            "deployment_id": rt["id"],
+                            "symbol": symbol,
+                            "exchange": rt["exchange"],
+                            "side": side_u,
+                            "errors": deriv_errs,
+                        },
+                    )
+                    return {"kind": "blocked", "symbol": symbol, "side": side_u, "reasons": deriv_errs}
             try:
                 acct_open, acct_gross, pending_exp, daily_loss, wd_degraded, avail_margin = self._account_risk_context_locked(rt)
             except RiskInputUnavailableError as exc:

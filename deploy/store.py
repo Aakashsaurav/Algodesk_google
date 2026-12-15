@@ -172,6 +172,20 @@ class DeploymentStore:
                         "broker_stop_order_type": str(pr["broker_stop_order_type"] or "") if "broker_stop_order_type" in pr_keys else "",
                     }
                 spec = json.loads(str(r["spec_json"]))
+                restored_keys: Dict[str, str] = dict(spec.get("resolved_instrument_keys") or {})
+                try:
+                    trading_broker = str(self._selections.load().get("trading_broker") or "upstox").strip().lower()
+                    syms_to_resolve = list(
+                        dict.fromkeys(
+                            [str(s).strip().upper() for s in (spec.get("symbols") or []) if s]
+                            + [str(s).strip().upper() for s in positions.keys() if s]
+                        )
+                    )
+                    missing_syms = [s for s in syms_to_resolve if not restored_keys.get(s)]
+                    if missing_syms and hasattr(self, "_preresolve_keys"):
+                        restored_keys.update(self._preresolve_keys(missing_syms, str(r["exchange"]), trading_broker))
+                except Exception:
+                    pass
                 self._runtime[did] = {
                     "id": did,
                     "name": str(r["name"]),
@@ -189,7 +203,7 @@ class DeploymentStore:
                     "spec": spec,
                     "positions": positions,
                     "sym_state": {},
-                    "instrument_keys": {},
+                    "instrument_keys": restored_keys,
                     "last_note": "Restored from disk (paused on startup for safety)." if status == "PAUSED" else "",
                     "error_count": 0,
                     "last_error": "",

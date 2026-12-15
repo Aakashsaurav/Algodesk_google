@@ -1965,6 +1965,28 @@ export function BacktestOptimizerPanel({ meta, baseConfig, onBack, onApplyParams
                   </label>
                 </div>
 
+                {/* H-08: Explicit Monte Carlo Stress-Analysis Disclaimer */}
+                <div className="rounded-lg border border-amber-500/35 bg-amber-500/10 px-3.5 py-2.5 text-xs text-amber-100">
+                  <div className="font-semibold text-amber-300">
+                    Trade-Sequence Stress Analysis — Not a Performance Forecast
+                  </div>
+                  <p className="mt-1 text-[11px] leading-relaxed text-amber-100/90">
+                    {mcResult?.assumptions?.summary ||
+                      'Permutes or resamples realized per-trade PnLs independently to test sequence risk. It does not forecast future account performance or probability of profit.'}
+                  </p>
+                  <div className="mt-1.5 text-[11px] text-amber-200/80">
+                    <span className="font-medium text-amber-300">Not modeled:</span>{' '}
+                    {(
+                      mcResult?.assumptions?.not_modeled || [
+                        'Correlated/concurrent multi-symbol positions',
+                        'Dynamic capital utilization, leverage, and margin constraints',
+                        'Market regime shifts and volatility clustering',
+                        'Liquidity and gap-through execution risk',
+                      ]
+                    ).join(' · ')}
+                  </div>
+                </div>
+
                 {mcError && (
                   <div className="rounded-lg border border-red-900/70 bg-red-950/40 px-3.5 py-2.5 text-xs text-red-200">
                     {mcError}

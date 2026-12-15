@@ -19,18 +19,46 @@ jobs:
         with:
           python-version: "3.13"
 
-      - name: Install Python dependencies (web & analytics stack)
+      - name: Install Python dependencies (web, analytics & QA tools)
         run: |
           python -m pip install --upgrade pip
           if [ -f requirements-web.txt ]; then pip install -r requirements-web.txt; fi
           if [ -f requirements-analytics.txt ]; then pip install -r requirements-analytics.txt; fi
+          pip install ruff coverage
 
       - name: Compile all Python packages
         run: |
           python -m compileall -q broker core risk execution deploy backtest screener charges indicators options baskets discover notifications rules technicals web config.py
 
-      - name: Run full unit & audit-gate test suite
+      - name: Python static analysis (ruff fatal/undefined checks)
         run: |
+          ruff check --select E9,F63,F7,F82 broker core risk execution deploy backtest screener charges indicators options baskets discover notifications rules technicals web config.py
+
+      - name: Run full unit & audit-gate test suite with coverage
+        run: |
+          coverage run --source=broker,core,risk,execution,deploy,backtest,screener,charges,indicators,options,baskets,discover,notifications,rules,technicals,web -m unittest discover -s tests -v
+          coverage report --skip-empty --sort=cover
+
+  macos-compatibility:
+    name: macOS Python Compatibility Gate
+    runs-on: macos-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.13
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Install Python dependencies (web stack)
+        run: |
+          python -m pip install --upgrade pip
+          if [ -f requirements-web.txt ]; then pip install -r requirements-web.txt; fi
+
+      - name: Compile & run unit test suite on macOS
+        run: |
+          python -m compileall -q broker core risk execution deploy backtest screener charges indicators options baskets discover notifications rules technicals web config.py
           python -m unittest discover -s tests -v
 
   frontend-quality-gates:

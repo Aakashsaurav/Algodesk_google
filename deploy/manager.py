@@ -389,7 +389,16 @@ class DeploymentManager(
         now = _now_ist()
 
         trading_broker = str(self._selections.load().get("trading_broker") or "upstox").strip().lower()
+        if mode == "live_auto":
+            for sym in spec["symbols"]:
+                self._instruments.get_contract(
+                    sym,
+                    exchange=clean_exch,
+                    require_verified_derivative=True,
+                    broker_id=trading_broker,
+                )
         pre_keys = self._preresolve_keys(spec["symbols"], clean_exch, trading_broker)
+        spec["resolved_instrument_keys"] = dict(pre_keys)
 
         rt: Dict[str, Any] = {
             "id": did,
@@ -1019,19 +1028,32 @@ class DeploymentManager(
                     open_position_qty=open_abs,
                 )
             else:
-                acct_open, acct_gross, pending_exp, daily_loss, wd_degraded, avail_margin = self._account_risk_context_locked(rt)
-                check = self._risk.check_entry(
-                    symbol=alert_sym,
-                    quantity=int(alert["qty"]),
-                    price=float(alert["signal_price"]),
-                    transaction_type=alert_side,
-                    current_open_positions=acct_open,
-                    current_gross_exposure_inr=acct_gross,
-                    pending_exposure_inr=pending_exp,
-                    daily_loss_inr=daily_loss,
-                    watchdog_degraded=wd_degraded,
-                    available_margin_inr=avail_margin,
-                )
+                if self._kill_switch.is_engaged:
+                    ks_st = self._kill_switch.status()
+                    check = {
+                        "allowed": False,
+                        "reasons": [
+                            f"Kill Switch is ENGAGED ({ks_st.get('reason') or 'operator safety lock'}); new entries blocked."
+                        ],
+                    }
+                else:
+                    try:
+                        acct_open, acct_gross, pending_exp, daily_loss, wd_degraded, avail_margin = self._account_risk_context_locked(rt)
+                    except RiskInputUnavailableError as exc:
+                        check = {"allowed": False, "reasons": [str(exc)]}
+                    else:
+                        check = self._risk.check_entry(
+                            symbol=alert_sym,
+                            quantity=int(alert["qty"]),
+                            price=float(alert["signal_price"]),
+                            transaction_type=alert_side,
+                            current_open_positions=acct_open,
+                            current_gross_exposure_inr=acct_gross,
+                            pending_exposure_inr=pending_exp,
+                            daily_loss_inr=daily_loss,
+                            watchdog_degraded=wd_degraded,
+                            available_margin_inr=avail_margin,
+                        )
             if not check["allowed"]:
                 reason_txt = "; ".join(check["reasons"])
                 with self._connect() as conn:

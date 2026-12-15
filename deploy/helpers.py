@@ -110,6 +110,34 @@ def _quote_age_seconds(quote: Dict[str, Any], now_ist: Optional[datetime] = None
     return max(0.0, signed)
 
 
+def _resolve_execution_grade_broker_sources() -> set[str]:
+    """
+    H-04: Build the canonical allowlist of execution-grade broker feed IDs from
+    BrokerRegistry (brokers declaring `execution_grade_feed=True`).
+    Never infers execution-grade status from an unknown/empty source.
+    """
+    allowed: set[str] = set()
+    try:
+        from broker.registry import BrokerRegistry
+
+        for bid in BrokerRegistry.list_brokers():
+            try:
+                adapter = BrokerRegistry.get(bid)
+                caps = getattr(adapter, "capabilities", None)
+                if caps is not None and bool(getattr(caps, "execution_grade_feed", False)):
+                    allowed.add(str(bid).strip().lower())
+            except Exception:
+                continue
+    except Exception:
+        pass
+    if not allowed:
+        allowed = {"upstox", "zerodha"}
+    return allowed
+
+
+_NON_EXECUTION_QUALITIES = {"delayed", "delayed_daily", "unsupported", "stale", "synthetic", "mock"}
+
+
 def _evaluate_quote_freshness(
     quote: Dict[str, Any],
     *,
@@ -119,12 +147,13 @@ def _evaluate_quote_freshness(
     now_ist: Optional[datetime] = None,
     ws_feed_age_sec: Optional[float] = None,
     max_future_skew_sec: float = MAX_FUTURE_CLOCK_SKEW_SEC,
+    allowed_sources: Optional[set[str]] = None,
 ) -> Dict[str, Any]:
     """
-    Fail-closed market-data freshness, clock-skew & execution-grade gate (C-03 / Finding 4).
-    - Rejects Yahoo/delayed daily quotes (`execution_grade is False` or `source == 'yfinance'`)
-      for `live_auto` entries.
-    - Never treats missing/unparseable timestamps (`age is None`) as fresh.
+    Fail-closed market-data freshness, clock-skew & execution-grade allowlist gate (H-04 / H-05).
+    - Never treats missing/unparseable timestamps (`signed_age is None`) as fresh.
+    - Uses an explicit allowlist of registered execution-grade broker feeds for `live_auto`
+      (unknown, empty, Yahoo, delayed, or unauthenticated sources fail closed).
     - Fails closed on significant future clock skew (`quote_ts > now + max_future_skew_sec`).
     - Enforces timeframe-aware maximum permissible feed latency.
     """
@@ -132,26 +161,9 @@ def _evaluate_quote_freshness(
     default_limit = _TIMEFRAME_MAX_LATENCY_SEC.get(tf_key, 30.0)
     limit_sec = float(max_quote_age_sec) if max_quote_age_sec is not None else default_limit
     src = str(quote.get("source") or "").strip().lower()
-    quality = str(quote.get("feed_quality") or "").strip().lower()
+    quality = str(quote.get("feed_quality") or quote.get("quality") or "").strip().lower()
     transport = str(quote.get("transport") or "").strip().lower()
-    exec_grade = quote.get("execution_grade")
-    if exec_grade is None:
-        exec_grade = src not in {"yfinance", "yahoo"} and quality not in {"delayed_daily", "unsupported"}
-    else:
-        exec_grade = bool(exec_grade)
-
     is_live_auto = str(exec_mode or "").strip().lower() == "live_auto"
-    if is_live_auto and (not exec_grade or src in {"yfinance", "yahoo"}):
-        return {
-            "fresh": False,
-            "status": "delayed_non_execution_grade",
-            "age_sec": _quote_age_seconds(quote, now_ist=now_ist),
-            "max_age_sec": limit_sec,
-            "reason": (
-                f"Feed source '{src or 'unknown'}' ({quality or 'non-execution'}) is not execution-grade; "
-                f"live automated entries require an authenticated broker real-time feed."
-            ),
-        }
 
     signed_age = _quote_signed_age_seconds(quote, now_ist=now_ist)
     if signed_age is None:
@@ -163,6 +175,31 @@ def _evaluate_quote_freshness(
             "reason": (
                 "Quote is missing a verifiable exchange/source timestamp; "
                 f"blocking new {exec_mode} entry (fail-closed)."
+            ),
+        }
+
+    eff_allowed = (
+        {str(s).strip().lower() for s in allowed_sources if s}
+        if allowed_sources is not None
+        else _resolve_execution_grade_broker_sources()
+    )
+    raw_exec_grade = quote.get("execution_grade")
+    raw_auth = quote.get("authenticated")
+    is_allowlisted_source = bool(src) and (src in eff_allowed)
+    is_valid_quality = quality not in _NON_EXECUTION_QUALITIES
+    explicitly_blocked = (raw_exec_grade is False) or (raw_auth is False)
+    exec_grade_ok = is_allowlisted_source and is_valid_quality and (not explicitly_blocked)
+
+    if is_live_auto and not exec_grade_ok:
+        return {
+            "fresh": False,
+            "status": "delayed_non_execution_grade",
+            "age_sec": round(max(0.0, signed_age), 2),
+            "max_age_sec": limit_sec,
+            "reason": (
+                f"Feed source '{src or 'unknown'}' ({quality or 'unverified'}) is not in the execution-grade "
+                f"broker allowlist ({', '.join(sorted(eff_allowed))}); live automated entries require an "
+                "authenticated broker real-time feed."
             ),
         }
 

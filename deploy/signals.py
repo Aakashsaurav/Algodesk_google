@@ -99,6 +99,7 @@ class SignalEngine:
                 strike=contract.strike,
                 option_type=contract.option_type,
                 broker_keys=dict(contract.broker_keys),
+                metadata_verified=contract.metadata_verified,
             )
         elif spec.get("lot_size") and int(spec.get("lot_size") or 0) > 1 and contract.effective_lot_size == 1:
             contract = InstrumentContract(
@@ -112,6 +113,7 @@ class SignalEngine:
                 strike=contract.strike,
                 option_type=contract.option_type,
                 broker_keys=dict(contract.broker_keys),
+                metadata_verified=contract.metadata_verified,
             )
         cache[sym_u] = contract
         return contract

@@ -970,6 +970,14 @@ export interface MonteCarloResult {
   fan_curve: MonteCarloFanPoint[];
   dd_histogram: MonteCarloHistBin[];
   verdict: string;
+  assumptions?: {
+    is_forecast: boolean;
+    methodology: string;
+    sampling_mode: string;
+    summary: string;
+    modeled_stresses: string[];
+    not_modeled: string[];
+  };
 }
 
 export interface BayesianHistoryPoint {
@@ -1073,7 +1081,7 @@ export interface OptimizerResult {
   timeframe: string;
   from_date: string;
   to_date: string;
-  validation_mode: 'date_split' | 'symbol_split' | 'combined_split' | 'walk_forward';
+  validation_mode: 'date_split' | 'three_way_split' | 'symbol_split' | 'combined_split' | 'walk_forward';
   wf_mode?: 'rolling' | 'anchored';
   split_summary?: {
     is_from: string;
@@ -1086,6 +1094,11 @@ export interface OptimizerResult {
     oos_days: number;
     oos_symbols: string[];
     oos_symbol_source: string;
+    validation_role?: string;
+    final_test_from?: string;
+    final_test_to?: string;
+    final_test_days?: number;
+    final_test_role?: string;
   };
   search_method: string;
   objective: string;
@@ -1098,6 +1111,19 @@ export interface OptimizerResult {
   oos_symbols: string[];
   axes: OptimizerAxis[];
   recommended_params: Record<string, number | string>;
+  final_test_metrics?: OptimizerScoreMetrics | null;
+  final_test_selected_trial_id?: number | null;
+  overfitting_diagnostics?: {
+    evaluated_trials: number;
+    observed_sharpe: number;
+    trial_sharpe_std: number;
+    expected_max_sharpe_null: number;
+    deflated_sharpe_ratio: number;
+    pbo_estimate: number;
+    pbo_method: string;
+    multiple_testing_risk: 'low' | 'moderate' | 'high';
+    warning?: string | null;
+  };
   walk_forward?: WalkForwardSummary;
   monte_carlo?: MonteCarloResult;
   mc_trades?: MonteCarloTradeInput[];

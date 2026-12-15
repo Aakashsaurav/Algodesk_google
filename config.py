@@ -424,6 +424,14 @@ class AppConfig:
             counter += 1
         return bytes(out[:length])
 
+    @staticmethod
+    def _cryptography_available() -> bool:
+        try:
+            from cryptography.fernet import Fernet  # type: ignore  # noqa: F401
+            return True
+        except ImportError:
+            return False
+
     def _encrypt_vault_payload(self, plaintext_json: str) -> Dict[str, Any]:
         master = self._get_or_create_vault_secret()
         raw_bytes = plaintext_json.encode("utf-8")
@@ -436,7 +444,20 @@ class AppConfig:
         except ImportError:
             pass
 
-        # Stdlib Encrypt-then-MAC (HKDF-like domain-separated enc/mac keys + SHA-256 CTR + HMAC-SHA256)
+        strict_crypto = bool(self.ENABLE_LIVE_TRADING) or (
+            os.getenv("ALGODESK_STRICT_VAULT_CRYPTO", "false").strip().lower() in {"1", "true", "yes", "on"}
+        )
+        if strict_crypto:
+            raise RuntimeError(
+                "Audited 'cryptography' package is required for credential vault encryption in live/strict mode. "
+                "Install 'cryptography' (pip install -r requirements-web.txt) or use OS Keychain / environment variables."
+            )
+
+        logging.getLogger(__name__).warning(
+            "Package 'cryptography' is not installed; falling back to non-live stdlib vault encryption. "
+            "Install 'cryptography' before enabling live trading."
+        )
+        # Dev/test-only stdlib Encrypt-then-MAC fallback (disallowed in live/strict mode)
         nonce = secrets.token_bytes(16)
         enc_key = hmac.new(master, b"algodesk-enc-v1" + nonce, hashlib.sha256).digest()
         mac_key = hmac.new(master, b"algodesk-mac-v1" + nonce, hashlib.sha256).digest()
@@ -516,20 +537,34 @@ class AppConfig:
     def vault_status(self) -> Dict[str, Any]:
         """Return encryption status of the local credentials vault."""
         path = self.CREDENTIALS_VAULT_FILE
+        crypto_ok = self._cryptography_available()
+        base = {
+            "cryptography_installed": crypto_ok,
+            "keychain_enabled": bool(self.USE_KEYCHAIN),
+            "path": str(path),
+        }
         if not path.exists():
-            return {"exists": False, "encrypted": True, "cipher": "enc_v1_ready", "path": str(path)}
+            return {
+                **base,
+                "exists": False,
+                "encrypted": True,
+                "audited_crypto": crypto_ok,
+                "cipher": "fernet_ready" if crypto_ok else "enc_v1_ready",
+            }
         try:
             raw = json.loads(path.read_text(encoding="utf-8"))
             if isinstance(raw, dict) and raw.get("format") == "enc_v1":
+                cipher = str(raw.get("cipher") or "unknown")
                 return {
+                    **base,
                     "exists": True,
                     "encrypted": True,
-                    "cipher": str(raw.get("cipher") or "unknown"),
-                    "path": str(path),
+                    "audited_crypto": cipher == "fernet",
+                    "cipher": cipher,
                 }
-            return {"exists": True, "encrypted": False, "cipher": "legacy_plaintext", "path": str(path)}
+            return {**base, "exists": True, "encrypted": False, "audited_crypto": False, "cipher": "legacy_plaintext"}
         except Exception:
-            return {"exists": True, "encrypted": False, "cipher": "unreadable", "path": str(path)}
+            return {**base, "exists": True, "encrypted": False, "audited_crypto": False, "cipher": "unreadable"}
 
     def save_local_credential(
         self,

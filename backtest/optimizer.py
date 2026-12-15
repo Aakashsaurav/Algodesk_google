@@ -46,7 +46,7 @@ from core.jobs import JobCancelledError
 
 
 VALID_SEARCH_METHODS = ("grid", "random", "bayesian")
-VALID_VALIDATION_MODES = ("date_split", "symbol_split", "combined_split", "walk_forward")
+VALID_VALIDATION_MODES = ("date_split", "three_way_split", "symbol_split", "combined_split", "walk_forward")
 VALID_OBJECTIVES = ("calmar", "profit_factor", "sharpe", "net_return", "composite")
 VALID_WF_MODES = ("rolling", "anchored")
 VALID_MC_MODES = ("shuffle", "resample")
@@ -655,6 +655,237 @@ def _extract_mc_trades(
     return out
 
 
+def _monte_carlo_assumptions(mode: str, skip_pct: float, slip_bps: float) -> Dict[str, Any]:
+    """Explicit methodology metadata and unmodeled assumptions for Monte Carlo output (H-08)."""
+    return {
+        "is_forecast": False,
+        "methodology": "iid_trade_sequence_stress",
+        "sampling_mode": mode,
+        "summary": (
+            "Trade-sequence stress analysis only — NOT a probability forecast of future account performance. "
+            "Permutes or resamples realized trade PnLs independently and does not model portfolio-level constraints."
+        ),
+        "modeled_stresses": [
+            f"Trade-order randomization ({'bootstrap with replacement' if mode == 'resample' else 'permutation shuffle'})",
+            f"Random missed-fill dropout ({round(skip_pct, 2):.2f}%)",
+            f"Additional round-trip slippage friction ({round(slip_bps, 2):.2f} bps/leg)",
+        ],
+        "not_modeled": [
+            "Correlated or concurrent multi-symbol positions and simultaneous drawdown clustering",
+            "Dynamic capital utilization, leverage, margin constraints, and compounding size shifts",
+            "Market regime shifts, serial autocorrelation, and volatility clustering",
+            "Order-book liquidity constraints, circuit limits, and gap-through execution risk",
+        ],
+    }
+
+
+def _norm_cdf(x: float) -> float:
+    return 0.5 * (1.0 + math.erf(x / math.sqrt(2.0)))
+
+
+def _norm_ppf(p: float) -> float:
+    """Acklam's rational approximation to the inverse standard normal CDF (stdlib-only)."""
+    p = max(1e-12, min(1.0 - 1e-12, float(p)))
+    a = (
+        -3.969683028665376e01,
+        2.209460984245205e02,
+        -2.759285104469687e02,
+        1.383577518672690e02,
+        -3.066479806614716e01,
+        2.506628277459239e00,
+    )
+    b = (
+        -5.447609879822406e01,
+        1.615858368580409e02,
+        -1.556989798598866e02,
+        6.680131188771972e01,
+        -1.328068155288572e01,
+    )
+    c = (
+        -7.784894002430293e-03,
+        -3.223964580411365e-01,
+        -2.400758277161838e00,
+        -2.549732539343734e00,
+        4.374664141464968e00,
+        2.938163982698783e00,
+    )
+    d = (
+        7.784695709041462e-03,
+        3.224671290700398e-01,
+        2.445134137142996e00,
+        3.754408661907416e00,
+    )
+    plow = 0.02425
+    phigh = 1.0 - plow
+    if p < plow:
+        q = math.sqrt(-2.0 * math.log(p))
+        return (((((c[0] * q + c[1]) * q + c[2]) * q + c[3]) * q + c[4]) * q + c[5]) / (
+            ((((d[0] * q + d[1]) * q + d[2]) * q + d[3]) * q) + 1.0
+        )
+    if p <= phigh:
+        q = p - 0.5
+        r = q * q
+        return (
+            (((((a[0] * r + a[1]) * r + a[2]) * r + a[3]) * r + a[4]) * r + a[5]) * q
+        ) / (((((b[0] * r + b[1]) * r + b[2]) * r + b[3]) * r + b[4]) * r + 1.0)
+    q = math.sqrt(-2.0 * math.log(1.0 - p))
+    return -(((((c[0] * q + c[1]) * q + c[2]) * q + c[3]) * q + c[4]) * q + c[5]) / (
+        ((((d[0] * q + d[1]) * q + d[2]) * q + d[3]) * q) + 1.0
+    )
+
+
+def _split_dates_three_way(
+    sorted_dates: List[str],
+    train_ratio: float = 0.60,
+    final_test_pct: float = 0.20,
+) -> Tuple[str, str, str, str, str, str]:
+    """
+    Chronological 3-way split:
+      1. train      (parameter search)
+      2. validation (candidate selection among Top-K)
+      3. final_test (untouched one-time holdout for the single chosen winner)
+    """
+    n = len(sorted_dates)
+    if n < 12:
+        raise ValueError(
+            f"At least 12 trading dates are required for a 3-way train/validation/final_test split (got {n})."
+        )
+    ft_pct = max(0.10, min(0.35, float(final_test_pct or 0.20)))
+    tr_pct = max(0.35, min(0.80 - ft_pct, float(train_ratio or 0.60)))
+    if 1.0 - tr_pct - ft_pct < 0.10:
+        tr_pct = max(0.35, 1.0 - ft_pct - 0.15)
+
+    train_end = max(4, min(n - 6, int(round(n * tr_pct))))
+    val_end = max(train_end + 3, min(n - 3, int(round(n * (1.0 - ft_pct)))))
+    return (
+        sorted_dates[0],
+        sorted_dates[train_end - 1],
+        sorted_dates[train_end],
+        sorted_dates[val_end - 1],
+        sorted_dates[val_end],
+        sorted_dates[-1],
+    )
+
+
+def _compute_multiple_testing_diagnostics(
+    *,
+    trials: Sequence[Dict[str, Any]],
+    oos_trials: Sequence[Dict[str, Any]],
+    best_trial: Optional[Dict[str, Any]],
+    sample_days: int,
+    wf_folds: Optional[Sequence[Dict[str, Any]]] = None,
+) -> Dict[str, Any]:
+    """
+    Compute Deflated Sharpe Ratio (DSR) and Probability of Backtest Overfitting
+    (PBO) diagnostics to flag multiple-testing / data-snooping risk (H-06).
+    """
+    n_trials = max(1, len(trials))
+    sharpes = [_safe_float((t.get("is_metrics") or {}).get("sharpe_ratio"), 0.0) for t in trials]
+    mean_sr = sum(sharpes) / float(len(sharpes)) if sharpes else 0.0
+    if len(sharpes) > 1:
+        var_sr = sum((s - mean_sr) ** 2 for s in sharpes) / float(len(sharpes) - 1)
+        sr_std = math.sqrt(max(0.0, var_sr))
+    else:
+        sr_std = 0.0
+
+    # Expected maximum Sharpe under the null across N independent trials (Bailey & López de Prado 2014)
+    euler_gamma = 0.5772156649015329
+    if n_trials <= 1:
+        expected_max_sr_null = 0.0
+    else:
+        eff_std = max(sr_std, 0.25)
+        z1 = _norm_ppf(1.0 - 1.0 / float(n_trials))
+        z2 = _norm_ppf(1.0 - 1.0 / (float(n_trials) * math.e))
+        expected_max_sr_null = max(0.0, eff_std * ((1.0 - euler_gamma) * z1 + euler_gamma * z2))
+
+    # Observed Sharpe: prefer out-of-sample / validation Sharpe if available, else IS Sharpe
+    obs_sr = 0.0
+    if best_trial is not None:
+        oos_m = best_trial.get("oos_metrics") or {}
+        is_m = best_trial.get("is_metrics") or {}
+        if oos_m and oos_m.get("total_trades", 0) > 0:
+            obs_sr = _safe_float(oos_m.get("sharpe_ratio"), 0.0)
+        else:
+            obs_sr = _safe_float(is_m.get("sharpe_ratio"), 0.0)
+    elif wf_folds:
+        oos_srs = [_safe_float((f.get("oos_metrics") or {}).get("sharpe_ratio"), 0.0) for f in wf_folds]
+        obs_sr = sum(oos_srs) / float(len(oos_srs)) if oos_srs else 0.0
+
+    obs_n = max(2, int(sample_days or 2))
+    denom = math.sqrt(max(1e-6, 1.0 + 0.5 * obs_sr * obs_sr))
+    z_dsr = ((obs_sr - expected_max_sr_null) * math.sqrt(float(obs_n - 1))) / denom
+    dsr = round(max(0.0, min(1.0, _norm_cdf(z_dsr))), 4)
+
+    # PBO / rank-degradation estimate
+    pbo_method = "oos_rank_degradation"
+    if wf_folds:
+        pbo_method = "walk_forward_fold_degradation"
+        degraded = sum(
+            1
+            for f in wf_folds
+            if _safe_float((f.get("oos_metrics") or {}).get("total_return_pct"), 0.0) <= 0.0
+            or _safe_float(f.get("fold_wfe_pct"), 0.0) < 25.0
+        )
+        pbo = round(degraded / float(max(1, len(wf_folds))), 4)
+    else:
+        valid_oos = [t for t in oos_trials if isinstance(t.get("oos_metrics"), dict)]
+        if len(valid_oos) >= 2:
+            oos_scores = sorted(
+                _safe_float(t["oos_metrics"].get("score"), -999.0) for t in valid_oos
+            )
+            median_oos = oos_scores[len(oos_scores) // 2]
+            top_half_n = max(1, len(valid_oos) // 2)
+            top_half = valid_oos[:top_half_n]
+            underperforming = sum(
+                1
+                for t in top_half
+                if _safe_float(t["oos_metrics"].get("score"), -999.0) < median_oos
+                or (
+                    _safe_float((t.get("is_metrics") or {}).get("total_return_pct"), 0.0) > 0
+                    and _safe_float(t["oos_metrics"].get("total_return_pct"), 0.0) <= 0
+                )
+            )
+            pbo = round(underperforming / float(top_half_n), 4)
+        elif len(valid_oos) == 1:
+            t0 = valid_oos[0]
+            oos_ret = _safe_float(t0["oos_metrics"].get("total_return_pct"), 0.0)
+            pbo = 0.0 if oos_ret > 0 else 1.0
+        else:
+            pbo = 1.0 if n_trials > 1 else 0.5
+
+    if dsr < 0.50 or pbo >= 0.50 or (n_trials >= 50 and dsr < 0.70):
+        risk_level = "high"
+    elif dsr < 0.75 or pbo >= 0.30 or n_trials >= 25:
+        risk_level = "moderate"
+    else:
+        risk_level = "low"
+
+    warning: Optional[str] = None
+    if risk_level == "high":
+        warning = (
+            f"High multiple-testing / overfitting risk across {n_trials} trials "
+            f"(DSR={dsr:.2f}, PBO={pbo:.2f}, null max Sharpe={expected_max_sr_null:.2f}). "
+            "Validate on an untouched final holdout before trusting this parameter set."
+        )
+    elif risk_level == "moderate":
+        warning = (
+            f"Moderate selection-bias risk across {n_trials} trials "
+            f"(DSR={dsr:.2f}, PBO={pbo:.2f}). Prefer broader parameter plateaus and untouched holdout checks."
+        )
+
+    return {
+        "evaluated_trials": n_trials,
+        "observed_sharpe": round(obs_sr, 4),
+        "trial_sharpe_std": round(sr_std, 4),
+        "expected_max_sharpe_null": round(expected_max_sr_null, 4),
+        "deflated_sharpe_ratio": dsr,
+        "pbo_estimate": pbo,
+        "pbo_method": pbo_method,
+        "multiple_testing_risk": risk_level,
+        "warning": warning,
+    }
+
+
 def run_monte_carlo_stress_test(
     trades: Sequence[Dict[str, Any]],
     *,
@@ -760,6 +991,7 @@ def run_monte_carlo_stress_test(
             "fan_curve": [],
             "dd_histogram": [],
             "verdict": "Insufficient Trades",
+            "assumptions": _monte_carlo_assumptions(eff_mode, eff_skip, eff_slip_bps),
         }
 
     # Checkpoints for percentile fan chart (up to 36 evenly spaced points from 0..100% progress)
@@ -954,6 +1186,7 @@ def run_monte_carlo_stress_test(
         "fan_curve": fan_curve,
         "dd_histogram": dd_histogram,
         "verdict": verdict,
+        "assumptions": _monte_carlo_assumptions(eff_mode, eff_skip, eff_slip_bps),
     }
 
 
@@ -1478,6 +1711,7 @@ class BacktestOptimizer:
         seed: int = 42,
         validation_mode: str = "date_split",
         train_ratio: float = 0.70,
+        final_test_pct: float = 0.0,
         wf_folds: int = 4,
         wf_mode: str = "rolling",
         objective: str = "calmar",
@@ -1992,6 +2226,14 @@ class BacktestOptimizer:
             if progress_cb:
                 progress_cb(total_steps, total_steps, f"Walk-Forward complete ({len(wf_fold_results)} folds, WFE {overall_wfe}%).")
 
+            wf_overfit_diag = _compute_multiple_testing_diagnostics(
+                trials=agg_trials,
+                oos_trials=[],
+                best_trial=agg_trials[0] if agg_trials else None,
+                sample_days=len(sorted_dates),
+                wf_folds=wf_fold_results,
+            )
+
             return {
                 "ok": True,
                 "optimization_id": opt_id,
@@ -2014,6 +2256,7 @@ class BacktestOptimizer:
                 "oos_symbols": active_oos_syms,
                 "axes": axes,
                 "recommended_params": recommended_params,
+                "overfitting_diagnostics": wf_overfit_diag,
                 "walk_forward": {
                     "folds": wf_fold_results,
                     "wf_mode": eff_wf_mode,
@@ -2047,8 +2290,25 @@ class BacktestOptimizer:
                 "generated_at_ist": datetime.now(tz=IST_TZ).isoformat(timespec="seconds"),
             }
 
-        # ── BRANCH B: Date Split / Symbol Split / Combined Split ─────────────
-        if eff_val_mode in {"date_split", "combined_split"}:
+        # ── BRANCH B: Date Split / 3-Way Split / Symbol Split / Combined Split ──
+        eff_final_test_pct = float(final_test_pct or 0.0)
+        if eff_val_mode == "three_way_split" and eff_final_test_pct <= 0.0:
+            eff_final_test_pct = 0.20
+
+        final_test_from: Optional[str] = None
+        final_test_to: Optional[str] = None
+        final_test_days = 0
+
+        if eff_val_mode == "three_way_split" or (
+            eff_val_mode in {"date_split", "combined_split"} and eff_final_test_pct > 0.0
+        ):
+            is_from, is_to, oos_from, oos_to, final_test_from, final_test_to = _split_dates_three_way(
+                sorted_dates,
+                train_ratio=0.60 if (eff_val_mode == "three_way_split" and abs(train_ratio - 0.70) < 1e-6) else train_ratio,
+                final_test_pct=eff_final_test_pct,
+            )
+            final_test_days = sum(1 for d in sorted_dates if final_test_from <= d <= final_test_to)
+        elif eff_val_mode in {"date_split", "combined_split"}:
             is_from, is_to, oos_from, oos_to = _split_dates_chronological(sorted_dates, train_ratio)
         else:
             # symbol_split: same full date range, different symbol baskets
@@ -2060,7 +2320,7 @@ class BacktestOptimizer:
 
         is_bayes = effective_method == "bayesian"
         n_is_trials = eff_trial_budget if is_bayes else len(candidates)
-        total_steps = n_is_trials + eff_top_k
+        total_steps = n_is_trials + eff_top_k + (1 if final_test_from else 0)
         trials: List[Dict[str, Any]] = []
         is_trades_by_trial_id: Dict[int, List[Dict[str, Any]]] = {}
         bayesian_history: List[Dict[str, Any]] = []
@@ -2272,7 +2532,73 @@ class BacktestOptimizer:
                 tr["mc_source"] = "is"
                 tr["mc_initial_capital"] = float(tr["is_metrics"].get("initial_capital") or base_cfg["initial_capital"])
 
-        best_trial = trials[0]
+        # When a 3-way untouched final_test holdout is active (H-06), select the single
+        # winning candidate on the validation slice and evaluate ONLY that winner once
+        # on the untouched final_test period so candidate selection never peeks at final_test.
+        final_test_metrics: Optional[Dict[str, Any]] = None
+        final_test_selected_trial_id: Optional[int] = None
+        if final_test_from and final_test_to and top_slice:
+            best_trial = max(
+                top_slice,
+                key=lambda t: (
+                    1 if (t.get("oos_metrics") or {}).get("feasible") else 0,
+                    _safe_float((t.get("oos_metrics") or {}).get("score"), -999.0),
+                    _safe_float((t.get("oos_metrics") or {}).get("total_return_pct"), -999.0),
+                ),
+            )
+            final_test_selected_trial_id = int(best_trial["trial_id"])
+            if progress_cb:
+                progress_cb(
+                    total_steps,
+                    total_steps,
+                    "Evaluating single selected winner on untouched final holdout...",
+                )
+            try:
+                ft_res = self._eval_once(
+                    candidate=best_trial["params"],
+                    symbols=active_oos_syms,
+                    from_date=final_test_from,
+                    to_date=final_test_to,
+                    base_cfg=base_cfg,
+                    mem_fetcher=mem_fetcher,
+                    cancel_event=cancel_event,
+                )
+                final_test_metrics = score_backtest_result(
+                    ft_res,
+                    objective=eff_obj,
+                    min_trades=0,
+                    max_drawdown_cap=None,
+                )
+                ft_mc_trades = _extract_mc_trades(ft_res.get("trades"), max_items=500)
+                if len(ft_mc_trades) >= 3:
+                    best_trial["mc_trades"] = ft_mc_trades
+                    best_trial["mc_source"] = "final_test"
+                    best_trial["mc_initial_capital"] = float(
+                        final_test_metrics.get("initial_capital") or base_cfg["initial_capital"]
+                    )
+            except JobCancelledError:
+                raise
+            except Exception as exc:
+                final_test_metrics = {
+                    "score": -999.0,
+                    "net_pnl": 0.0,
+                    "gross_pnl": 0.0,
+                    "total_charges": 0.0,
+                    "total_return_pct": 0.0,
+                    "max_drawdown_pct": 0.0,
+                    "sharpe_ratio": 0.0,
+                    "profit_factor": 0.0,
+                    "calmar": 0.0,
+                    "win_rate_pct": 0.0,
+                    "total_trades": 0,
+                    "initial_capital": float(base_cfg["initial_capital"]),
+                    "final_equity": float(base_cfg["initial_capital"]),
+                    "feasible": False,
+                    "constraint_reason": str(exc)[:120],
+                }
+        else:
+            best_trial = trials[0]
+
         best_mc_trades = best_trial.get("mc_trades") or is_trades_by_trial_id.get(best_trial["trial_id"], [])
         best_mc_cap = float(best_trial.get("mc_initial_capital") or best_trial["is_metrics"].get("initial_capital") or base_cfg["initial_capital"])
         best_mc_source = str(best_trial.get("mc_source") or "is")
@@ -2287,11 +2613,41 @@ class BacktestOptimizer:
             seed=seed,
         )
 
+        overfitting_diag = _compute_multiple_testing_diagnostics(
+            trials=trials,
+            oos_trials=top_slice,
+            best_trial=best_trial,
+            sample_days=oos_days if oos_days > 1 else is_days,
+        )
+
         heatmap = _build_heatmap(trials, axes, best_trial["params"])
         elapsed_ms = int(round((time.monotonic() - t_start) * 1000.0))
 
         if progress_cb:
             progress_cb(total_steps, total_steps, f"Optimization complete ({len(trials)} IS trials + {len(top_slice)} OOS checks).")
+
+        split_summary: Dict[str, Any] = {
+            "is_from": is_from,
+            "is_to": is_to,
+            "is_days": is_days,
+            "is_symbols": active_is_syms,
+            "is_symbol_source": is_sym_source,
+            "oos_from": oos_from,
+            "oos_to": oos_to,
+            "oos_days": oos_days,
+            "oos_symbols": active_oos_syms,
+            "oos_symbol_source": oos_sym_source,
+        }
+        if final_test_from and final_test_to:
+            split_summary.update(
+                {
+                    "validation_role": "candidate_selection",
+                    "final_test_from": final_test_from,
+                    "final_test_to": final_test_to,
+                    "final_test_days": final_test_days,
+                    "final_test_role": "untouched_holdout_single_eval",
+                }
+            )
 
         return {
             "ok": True,
@@ -2304,18 +2660,7 @@ class BacktestOptimizer:
             "from_date": sorted_dates[0],
             "to_date": sorted_dates[-1],
             "validation_mode": eff_val_mode,
-            "split_summary": {
-                "is_from": is_from,
-                "is_to": is_to,
-                "is_days": is_days,
-                "is_symbols": active_is_syms,
-                "is_symbol_source": is_sym_source,
-                "oos_from": oos_from,
-                "oos_to": oos_to,
-                "oos_days": oos_days,
-                "oos_symbols": active_oos_syms,
-                "oos_symbol_source": oos_sym_source,
-            },
+            "split_summary": split_summary,
             "search_method": effective_method,
             "objective": eff_obj,
             "min_trades": eff_min_trades,
@@ -2327,6 +2672,9 @@ class BacktestOptimizer:
             "oos_symbols": active_oos_syms,
             "axes": axes,
             "recommended_params": best_trial["params"],
+            "final_test_metrics": final_test_metrics,
+            "final_test_selected_trial_id": final_test_selected_trial_id,
+            "overfitting_diagnostics": overfitting_diag,
             "monte_carlo": mc_summary,
             "mc_trades": best_mc_trades,
             "mc_initial_capital": round(best_mc_cap, 2),

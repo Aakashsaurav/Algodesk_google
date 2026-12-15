@@ -160,6 +160,20 @@ def resolve_base_timeframe(raw_timeframe: Optional[str]) -> str:
     return "1minute" if unit == "minute" else "1day"
 
 
+_MULTIDAY_ANCHOR_MONDAY = date(2000, 1, 3)
+
+
+def _trading_weekday_index(d: date) -> int:
+    """
+    Deterministic trading-weekday index anchored to a fixed Monday epoch
+    (2000-01-03). Mon–Fri advance by 1 per weekday; weekend bars (if any) clamp
+    to Friday of their ISO week so multi-day resampling boundaries never shift
+    when the query start date changes.
+    """
+    weeks, dow = divmod((d - _MULTIDAY_ANCHOR_MONDAY).days, 7)
+    return weeks * 5 + min(dow, 4)
+
+
 def resample_ohlcv_rows(
     rows: List[Dict[str, Any]],
     timeframe: str,
@@ -172,7 +186,9 @@ def resample_ohlcv_rows(
     Rules:
     - Intraday (`<N>minute` for any N >= 2): Anchored to Indian market open
       (09:15 IST for NSE/BSE/NFO/BFO; 09:00 IST for MCX).
-    - Multi-day (`<N>day` for any N >= 2): Grouped into consecutive N-trading-day candles.
+    - Multi-day (`<N>day` for any N >= 2): Deterministically anchored to the
+      fixed Monday trading-weekday epoch (`2000-01-03`) so overlapping candles
+      remain identical regardless of the requested `from_date`.
     - Calendar (`1week`, `1month`): Grouped by ISO week (Mon-Fri) or calendar month.
     - Aggregation: open=first, high=max, low=min, close=last, volume=sum, oi=last.
     """
@@ -189,7 +205,7 @@ def resample_ohlcv_rows(
     buckets: Dict[Any, Dict[str, Any]] = {}
     bucket_order: List[Any] = []
 
-    for row_idx, row in enumerate(ordered):
+    for row in ordered:
         ts_raw = str(row.get("ts_ist") or "")
         if not ts_raw:
             continue
@@ -213,7 +229,7 @@ def resample_ohlcv_rows(
             b_ts_ist = str(b_key)
             b_trade_date = dt.date().isoformat()
         elif unit == "day":
-            b_key = row_idx // count
+            b_key = _trading_weekday_index(dt.date()) // count
             b_ts_ist = ts_raw
             b_trade_date = dt.date().isoformat()
         elif tf == "1week":
