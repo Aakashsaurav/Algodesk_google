@@ -300,6 +300,7 @@ class OrderRouter:
         *,
         broker_adapter: Optional[BrokerBase] = None,
         reason: str = "AUTO_PROTECTIVE_STOP",
+        force_new_order: bool = False,
     ) -> Optional[Dict[str, Any]]:
         """
         C-03: Place or modify a broker-side protective SL / SL-M order for an open position.
@@ -403,9 +404,19 @@ class OrderRouter:
                 self._oms.cancel_order(existing_ident, adapter, reason=f"REPLACE_STOP:{reason}", actor="deploy_engine")
             except Exception as exc:
                 logger.warning("Failed cancelling old protective stop %s during replace: %s", existing_ident, exc)
+            force_new_order = True
 
+        stop_rev = int(pos.get("broker_stop_revision") or 0)
+        if force_new_order:
+            stop_rev += 1
+            pos["broker_stop_revision"] = stop_rev
+        rev_suffix = f":rev{stop_rev}" if stop_rev > 0 else ""
         stop_coid = _deterministic_client_order_id(
-            rt["id"], symbol, close_side, "PROT_SL", f"{pos.get('entry_at_ist') or _now_ist()}:{stop_px:.2f}:{abs_q}"
+            rt["id"],
+            symbol,
+            close_side,
+            "PROT_SL",
+            f"{pos.get('entry_at_ist') or _now_ist()}:{stop_px:.2f}:{abs_q}{rev_suffix}",
         )
         req = OrderRequest(
             symbol=symbol,

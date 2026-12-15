@@ -203,6 +203,7 @@ def reconcile_protective_stops_on_startup(
                         pos,
                         broker_adapter=adapter,
                         reason="STARTUP_RECONCILE_STOP",
+                        force_new_order=True,
                     )
                     if placed and placed.get("action") in {"placed", "modified"}:
                         stops_placed.append({"deployment_id": did, "symbol": sym, **placed})

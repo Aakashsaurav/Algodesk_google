@@ -55,12 +55,14 @@ _TIMEFRAME_MAX_LATENCY_SEC: Dict[str, float] = {
 }
 
 
-def _quote_age_seconds(quote: Dict[str, Any], now_ist: Optional[datetime] = None) -> Optional[float]:
+MAX_FUTURE_CLOCK_SKEW_SEC: float = 10.0
+
+
+def _quote_signed_age_seconds(quote: Dict[str, Any], now_ist: Optional[datetime] = None) -> Optional[float]:
     """
-    Return age in seconds of a live quote using its authentic exchange/provider
-    source timestamp (`source_timestamp_ist`, `exchange_timestamp`, `ts_ist`,
-    `timestamp`, `epoch_ms`, `ltt_ms`). Returns None when no valid source
-    timestamp is present (callers MUST treat None as unknown/fail-closed).
+    Return signed `(now - quote_ts).total_seconds()` using authentic exchange/provider
+    source timestamps. Positive = quote in the past; negative = quote timestamped in the future.
+    Returns None when no valid source timestamp is present.
     """
     now = now_ist or datetime.now(tz=IST_TZ)
     for key in ("source_timestamp_ist", "exchange_timestamp", "ts_ist", "timestamp", "quote_ts", "updated_at_ist"):
@@ -72,7 +74,7 @@ def _quote_age_seconds(quote: Dict[str, Any], now_ist: Optional[datetime] = None
             if val > 1e12:
                 val /= 1000.0
             dt = datetime.fromtimestamp(val, tz=timezone.utc).astimezone(IST_TZ)
-            return max(0.0, (now - dt).total_seconds())
+            return (now - dt).total_seconds()
         text = str(raw).strip()
         if not text:
             continue
@@ -80,7 +82,7 @@ def _quote_age_seconds(quote: Dict[str, Any], now_ist: Optional[datetime] = None
             dt = datetime.fromisoformat(text.replace("Z", "+00:00"))
             if dt.tzinfo is None:
                 dt = dt.replace(tzinfo=IST_TZ)
-            return max(0.0, (now - dt.astimezone(IST_TZ)).total_seconds())
+            return (now - dt.astimezone(IST_TZ)).total_seconds()
         except Exception:
             continue
     for key in ("epoch_ms", "ltt_ms"):
@@ -91,10 +93,21 @@ def _quote_age_seconds(quote: Dict[str, Any], now_ist: Optional[datetime] = None
                 if val > 1e12:
                     val /= 1000.0
                 dt = datetime.fromtimestamp(val, tz=timezone.utc).astimezone(IST_TZ)
-                return max(0.0, (now - dt).total_seconds())
+                return (now - dt).total_seconds()
             except Exception:
                 continue
     return None
+
+
+def _quote_age_seconds(quote: Dict[str, Any], now_ist: Optional[datetime] = None) -> Optional[float]:
+    """
+    Return non-negative age in seconds of a live quote using its authentic exchange/provider
+    source timestamp. Returns None when no valid source timestamp is present.
+    """
+    signed = _quote_signed_age_seconds(quote, now_ist=now_ist)
+    if signed is None:
+        return None
+    return max(0.0, signed)
 
 
 def _evaluate_quote_freshness(
@@ -105,12 +118,14 @@ def _evaluate_quote_freshness(
     max_quote_age_sec: Optional[float] = None,
     now_ist: Optional[datetime] = None,
     ws_feed_age_sec: Optional[float] = None,
+    max_future_skew_sec: float = MAX_FUTURE_CLOCK_SKEW_SEC,
 ) -> Dict[str, Any]:
     """
-    Fail-closed market-data freshness & execution-grade gate (C-03 / Finding 4).
+    Fail-closed market-data freshness, clock-skew & execution-grade gate (C-03 / Finding 4).
     - Rejects Yahoo/delayed daily quotes (`execution_grade is False` or `source == 'yfinance'`)
       for `live_auto` entries.
-    - Never treats missing/unparseable timestamps (`age is None`) as fresh for live entries.
+    - Never treats missing/unparseable timestamps (`age is None`) as fresh.
+    - Fails closed on significant future clock skew (`quote_ts > now + max_future_skew_sec`).
     - Enforces timeframe-aware maximum permissible feed latency.
     """
     tf_key = normalize_timeframe(timeframe or "5minute")
@@ -138,8 +153,8 @@ def _evaluate_quote_freshness(
             ),
         }
 
-    age = _quote_age_seconds(quote, now_ist=now_ist)
-    if age is None:
+    signed_age = _quote_signed_age_seconds(quote, now_ist=now_ist)
+    if signed_age is None:
         return {
             "fresh": False,
             "status": "unknown",
@@ -151,6 +166,21 @@ def _evaluate_quote_freshness(
             ),
         }
 
+    skew_limit = max(1.0, float(max_future_skew_sec))
+    if signed_age < -skew_limit:
+        ahead_sec = abs(signed_age)
+        return {
+            "fresh": False,
+            "status": "clock_skew",
+            "age_sec": round(signed_age, 2),
+            "max_age_sec": limit_sec,
+            "reason": (
+                f"Clock skew detected: quote timestamp is {int(ahead_sec)}s ahead of local IST clock "
+                f"(max {int(skew_limit)}s); blocking new {exec_mode} entry (fail-closed)."
+            ),
+        }
+
+    age = max(0.0, signed_age)
     if age > limit_sec:
         ws_live_healthy = (
             transport == "broker_websocket"
