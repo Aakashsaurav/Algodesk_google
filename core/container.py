@@ -172,11 +172,15 @@ class AppContainer:
 
         def _make_portfolio_backtest():
             from backtest.portfolio import PortfolioBacktestEngine
-            return PortfolioBacktestEngine(
-                hist_manager=self.get("historical_data_manager"),
-                registry=self.get("strategy_registry"),
-                charges=self.get("charges_engine"),
-            )
+            kwargs = {
+                "hist_manager": self.get("historical_data_manager"),
+                "registry": self.get("strategy_registry"),
+                "single_engine": self.get("backtest_engine"),
+            }
+            if not self.is_default_tenant:
+                tc.ensure_dirs()
+                kwargs["runs_file"] = tc.db_path("portfolio_backtests.json")
+            return PortfolioBacktestEngine(**kwargs)
 
         def _make_optimizer():
             from backtest.optimizer import BacktestOptimizer
@@ -225,7 +229,7 @@ class AppContainer:
                 db_path=tc.db_path("deployments.db"),
                 hist_manager=self.get("historical_data_manager"),
                 oms=self.get("oms_manager"),
-                risk_manager=self.get("risk_limit_manager"),
+                risk_mgr=self.get("risk_limit_manager"),
                 kill_switch=self.get("kill_switch_controller"),
                 audit=self.get("audit_trail"),
             )
@@ -235,7 +239,10 @@ class AppContainer:
             if self.is_default_tenant:
                 return SecurityManager()
             tc.ensure_dirs()
-            return SecurityManager(state_file=tc.db_path("security_auth.json"))
+            return SecurityManager(
+                auth_file=tc.db_path(".admin_auth.json"),
+                bootstrap_file=tc.db_path(".bootstrap_code"),
+            )
 
         def _make_hub_service():
             from web.service import BrokerHubService

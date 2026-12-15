@@ -109,6 +109,28 @@ class TestFastAPIAuthAndDispatchContract(unittest.TestCase):
         self.assertIn("OperatorAuthGate", app_tsx)
         self.assertIn("required", auth_modal_tsx)
 
+    def test_all_container_factories_instantiate_cleanly(self) -> None:
+        from core.container import AppContainer, TenantConfig
+
+        default_container = AppContainer()
+        for name in sorted(default_container._factories.keys()):
+            self.assertIsNotNone(default_container.get(name), f"Default factory failed: {name}")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tenant_container = AppContainer(TenantConfig(tenant_id="tenant_test", data_dir=Path(tmp)))
+            for name in sorted(tenant_container._factories.keys()):
+                self.assertIsNotNone(tenant_container.get(name), f"Tenant factory failed: {name}")
+
+    def test_streak_meta_endpoint_returns_catalog(self) -> None:
+        from web.service import hub_service
+
+        dispatched = api_dispatch.dispatch_api_get("/api/streak/meta", {}, hub_service)
+        self.assertIsNotNone(dispatched)
+        status, body = dispatched
+        self.assertEqual(status, 200)
+        for key in ("visual_rules", "strategy_specs", "discover", "recent_backtests"):
+            self.assertIn(key, body)
+
 
 if __name__ == "__main__":
     unittest.main()

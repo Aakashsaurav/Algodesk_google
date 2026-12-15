@@ -113,6 +113,7 @@ export default function App() {
   const [activeNav, setActiveNav] = useState<PlatformNavId>('dashboard');
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const [streakMeta, setStreakMeta] = useState<StreakMetaPayload | null>(null);
+  const [streakMetaError, setStreakMetaError] = useState<string | null>(null);
   const [scannerDraft, setScannerDraft] = useState<ScannerDraftPreset | null>(null);
   const [strategyDraft, setStrategyDraft] = useState<StrategyDraftPreset | null>(null);
   const [technicalsSymbol, setTechnicalsSymbol] = useState<string | undefined>(undefined);
@@ -191,14 +192,17 @@ export default function App() {
   }, [refreshSecurityStatus]);
 
   const fetchStreakMeta = useCallback(async () => {
+    setStreakMetaError(null);
     try {
       const res = await apiFetch('/api/streak/meta');
-      if (res.ok) {
-        const data = (await res.json()) as StreakMetaPayload;
-        setStreakMeta(data);
+      if (!res.ok) {
+        const body = await res.json().catch(() => ({}));
+        setStreakMetaError(body.detail || `Unable to load strategy & scanner catalog (${res.status}).`);
+        return;
       }
-    } catch {
-      // keep existing snapshot
+      setStreakMeta((await res.json()) as StreakMetaPayload);
+    } catch (err) {
+      setStreakMetaError(err instanceof Error ? err.message : 'Unable to reach /api/streak/meta.');
     }
   }, []);
 
@@ -688,6 +692,18 @@ export default function App() {
                   onOpenDiscoverItem={handleOpenDiscoverItem}
                 />
               )}
+
+              {!streakMeta &&
+                ['discover_strategies', 'create_strategy', 'discover_scanners', 'create_scanner'].includes(activeNav) && (
+                  <div className="flex min-h-[260px] flex-col items-center justify-center gap-3 rounded-xl border border-slate-800 bg-[#111827] p-8 text-center text-xs text-slate-400">
+                    <p>{streakMetaError || 'Loading strategy & scanner catalog...'}</p>
+                    {streakMetaError && (
+                      <button type="button" onClick={() => void fetchStreakMeta()} className="rounded-lg bg-sky-400 px-3.5 py-2 font-semibold text-sky-950 hover:bg-sky-300">
+                        Retry
+                      </button>
+                    )}
+                  </div>
+                )}
 
               {activeNav === 'discover_strategies' && streakMeta && (
                 <DiscoverStrategiesView
