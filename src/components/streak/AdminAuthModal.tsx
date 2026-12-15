@@ -13,6 +13,7 @@ interface AdminAuthModalProps {
   open: boolean;
   securityStatus: SecurityStatus | null;
   promptReason?: string;
+  required?: boolean;
   onClose: () => void;
   onAuthenticated: (nextStatus: SecurityStatus | null) => void;
 }
@@ -21,6 +22,7 @@ export function AdminAuthModal({
   open,
   securityStatus,
   promptReason,
+  required = false,
   onClose,
   onAuthenticated,
 }: AdminAuthModalProps) {
@@ -99,7 +101,7 @@ export function AdminAuthModal({
         window.setTimeout(() => {
           setSuccess('');
           onClose();
-        }, 450);
+        }, 350);
       } finally {
         setBusy(false);
       }
@@ -125,7 +127,7 @@ export function AdminAuthModal({
       window.setTimeout(() => {
         setSuccess('');
         onClose();
-      }, 350);
+      }, 250);
     } finally {
       setBusy(false);
     }
@@ -138,7 +140,21 @@ export function AdminAuthModal({
   };
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/80 p-4 backdrop-blur-sm">
+    <div
+      className={
+        required
+          ? 'flex min-h-screen flex-col items-center justify-center bg-[#0b1120] p-4 text-slate-100'
+          : 'fixed inset-0 z-50 flex items-center justify-center bg-slate-950/80 p-4 backdrop-blur-sm'
+      }
+    >
+      {required && (
+        <div className="mb-5 flex items-center gap-2">
+          <span className="text-xl font-bold tracking-tight text-slate-100">AlgoDesk</span>
+          <span className="font-mono text-xs font-semibold uppercase tracking-wider text-sky-400">
+            PRO
+          </span>
+        </div>
+      )}
       <div className="w-full max-w-md rounded-xl border border-slate-700 bg-[#111827] shadow-2xl">
         <div className="flex items-center justify-between border-b border-slate-800 px-5 py-4">
           <div className="flex items-center gap-2">
@@ -148,17 +164,23 @@ export function AdminAuthModal({
               <Lock className="h-4 w-4 text-sky-400" />
             )}
             <h3 className="text-sm font-semibold text-slate-100">
-              {needsClaim ? 'Set Operator Admin Passcode' : 'Operator Session & Safety Lock'}
+              {needsClaim
+                ? 'Set Operator Admin Passcode'
+                : required
+                  ? 'Operator Sign In'
+                  : 'Operator Session & Safety Lock'}
             </h3>
           </div>
-          <button
-            type="button"
-            onClick={onClose}
-            className="text-slate-400 hover:text-slate-100"
-            aria-label="Close security modal"
-          >
-            <X className="h-4 w-4" />
-          </button>
+          {!required && (
+            <button
+              type="button"
+              onClick={onClose}
+              className="text-slate-400 hover:text-slate-100"
+              aria-label="Close security modal"
+            >
+              <X className="h-4 w-4" />
+            </button>
+          )}
         </div>
 
         <form onSubmit={(e) => void handleSubmit(e)} className="space-y-4 p-5 text-xs">
@@ -274,13 +296,15 @@ export function AdminAuthModal({
               <span className="text-[11px] text-slate-500">Token held in memory only</span>
             )}
             <div className="flex items-center gap-2">
-              <button
-                type="button"
-                onClick={onClose}
-                className="min-h-[36px] rounded-lg border border-slate-700 px-4 font-semibold text-slate-300 hover:text-slate-100"
-              >
-                Close
-              </button>
+              {!required && (
+                <button
+                  type="button"
+                  onClick={onClose}
+                  className="min-h-[36px] rounded-lg border border-slate-700 px-4 font-semibold text-slate-300 hover:text-slate-100"
+                >
+                  Close
+                </button>
+              )}
               <button
                 type="submit"
                 disabled={busy}
@@ -293,5 +317,85 @@ export function AdminAuthModal({
         </form>
       </div>
     </div>
+  );
+}
+
+interface OperatorAuthGateProps {
+  authReady: boolean;
+  securityStatus: SecurityStatus | null;
+  securityStatusError: string | null;
+  promptReason: string;
+  onRetry: () => void;
+  onAuthenticated: (nextStatus: SecurityStatus | null) => void;
+}
+
+export function OperatorAuthGate({
+  authReady,
+  securityStatus,
+  securityStatusError,
+  promptReason,
+  onRetry,
+  onAuthenticated,
+}: OperatorAuthGateProps) {
+  if (!authReady) {
+    return (
+      <div className="flex min-h-screen flex-col items-center justify-center gap-3 bg-[#0b1120] p-6 text-slate-100">
+        <div className="flex items-center gap-2">
+          <span className="text-xl font-bold tracking-tight">AlgoDesk</span>
+          <span className="font-mono text-xs font-semibold uppercase tracking-wider text-sky-400">
+            PRO
+          </span>
+        </div>
+        <p className="text-xs text-slate-400">Checking operator session...</p>
+      </div>
+    );
+  }
+
+  if (!securityStatus) {
+    return (
+      <div className="flex min-h-screen flex-col items-center justify-center bg-[#0b1120] p-6 text-slate-100">
+        <div className="mb-5 flex items-center gap-2">
+          <span className="text-xl font-bold tracking-tight">AlgoDesk</span>
+          <span className="font-mono text-xs font-semibold uppercase tracking-wider text-sky-400">
+            PRO
+          </span>
+        </div>
+        <div className="w-full max-w-md space-y-4 rounded-xl border border-red-900/70 bg-[#111827] p-6 shadow-2xl">
+          <div className="flex items-center gap-2 text-red-300">
+            <ShieldAlert className="h-4 w-4 shrink-0" />
+            <h2 className="text-sm font-semibold">Server Security Handshake Failed</h2>
+          </div>
+          <p className="text-xs leading-relaxed text-slate-300">
+            {securityStatusError ||
+              'Unable to reach /api/security/status. Access stays locked until the server responds cleanly.'}
+          </p>
+          <button
+            type="button"
+            onClick={onRetry}
+            className="inline-flex min-h-[36px] items-center gap-2 rounded-lg bg-sky-500 px-4 text-xs font-semibold text-slate-950 hover:bg-sky-400"
+          >
+            Retry Connection
+          </button>
+        </div>
+      </div>
+    );
+  }
+
+  return (
+    <AdminAuthModal
+      open
+      required
+      securityStatus={securityStatus}
+      promptReason={
+        promptReason ||
+        (securityStatus.needs_claim
+          ? 'Set your operator admin passcode to unlock AlgoDesk.'
+          : 'Sign in with your admin passcode or ALGODESK_API_TOKEN to open AlgoDesk.')
+      }
+      onClose={() => {
+        // Required sign-in gate stays open until authenticated
+      }}
+      onAuthenticated={onAuthenticated}
+    />
   );
 }

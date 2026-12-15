@@ -590,6 +590,10 @@ class SecurityManager:
             return False
         return True
 
+    def is_public_path(self, path: str, method: str = "GET") -> bool:
+        """Return True when the given (method, path) is publicly accessible without Bearer auth."""
+        return not self.is_protected_request(method, path)
+
 
 from core.container import lazy_singleton as _lazy_singleton
 

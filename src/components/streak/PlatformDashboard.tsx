@@ -6,16 +6,24 @@ import type { DeploymentSummary, DiscoverItem, PlatformNavId, StreakMetaPayload 
 interface Props {
   meta: StreakMetaPayload | null;
   brokerSummary: { trading: string; data: string; connectedCount: number; totalCount: number };
+  enabled?: boolean;
   onNavigate: (tab: PlatformNavId) => void;
   onOpenDiscoverItem: (item: DiscoverItem) => void;
 }
 
 const fmtInr = (v: number) => `₹${v.toLocaleString('en-IN', { maximumFractionDigits: 2 })}`;
 
-export function PlatformDashboard({ meta, brokerSummary, onNavigate, onOpenDiscoverItem }: Props) {
+export function PlatformDashboard({
+  meta,
+  brokerSummary,
+  enabled = true,
+  onNavigate,
+  onOpenDiscoverItem,
+}: Props) {
   const [liveDepSum, setLiveDepSum] = useState<DeploymentSummary | null>(null);
 
   useEffect(() => {
+    if (!enabled) return;
     let active = true;
     const loadCanonicalSummary = async () => {
       try {
@@ -51,7 +59,7 @@ export function PlatformDashboard({ meta, brokerSummary, onNavigate, onOpenDisco
         // ignore
       }
     };
-  }, []);
+  }, [enabled]);
 
   const depSum = liveDepSum ?? meta?.deployments_summary;
   const recent = meta?.recent_backtests || [];

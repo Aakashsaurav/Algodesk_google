@@ -27,7 +27,7 @@ from risk.schema import RiskLimitsUpdateRequest  # noqa: F401
 from web.api_dispatch import dispatch_api_delete, dispatch_api_get, dispatch_api_post
 from web.security import security_manager, validate_oauth_redirect_origin
 from web.service import hub_service
-from web.spa import ensure_spa_bundle, render_spa_html, resolve_spa_asset
+from web.spa import ensure_spa_bundle, has_spa_bundle, render_spa_html, resolve_spa_asset
 
 _SHUTDOWN_EVENT = threading.Event()
 
@@ -147,7 +147,7 @@ def create_app() -> FastAPI:
     async def _bearer_auth_middleware(request: Request, call_next):
         path = request.url.path
         if path.startswith("/api/") and security_manager.is_auth_enforced():
-            if not security_manager.is_public_path(path):
+            if security_manager.is_protected_request(request.method, path):
                 auth_hdr = request.headers.get("authorization")
                 q_tok = request.query_params.get("token") if path == "/api/live/stream" else None
                 authorized = security_manager.verify_bearer(auth_hdr) or (
@@ -160,6 +160,7 @@ def create_app() -> FastAPI:
                             "detail": "Operator authentication required. Unlock AlgoDesk with your admin passcode.",
                             "auth_required": True,
                         },
+                        headers={"Cache-Control": "no-store"},
                     )
                 hub_service.on_operator_authenticated()
         elif path.startswith("/api/") and not security_manager.is_auth_enforced():
@@ -182,13 +183,27 @@ def create_app() -> FastAPI:
     @app.get("/auth/{broker_id}/callback", response_class=HTMLResponse)
     def auth_callback(broker_id: str, request: Request) -> HTMLResponse:
         params = dict(request.query_params)
+        req_origin = f"{request.url.scheme}://{request.url.netloc}" if request.url.netloc else None
+        err_param = params.get("error")
+        status_param = params.get("status")
+        if err_param or (status_param and status_param.lower() not in {"success", "ok"}):
+            err_text = err_param or f"Broker returned status={status_param}"
+            return HTMLResponse(
+                _render_callback_page(
+                    f"{broker_id.title()} Authorization Declined",
+                    err_text,
+                    broker_id,
+                    success=False,
+                    target_origin=req_origin,
+                ),
+                status_code=400,
+            )
         code_or_token = (
-            params.get("code")
-            or params.get("request_token")
+            params.get("request_token")
+            or params.get("code")
             or params.get("auth_code")
             or params.get("token")
         )
-        req_origin = f"{request.url.scheme}://{request.url.netloc}" if request.url.netloc else None
         if not code_or_token:
             return HTMLResponse(
                 _render_callback_page(
@@ -201,14 +216,14 @@ def create_app() -> FastAPI:
                 status_code=400,
             )
         try:
-            res = hub_service.exchange_callback(
-                broker_id,
-                code_or_url=str(request.url),
-                redirect_uri=str(request.url).split("?")[0],
+            res = hub_service.complete_reconnect(
+                broker_id=broker_id,
+                code_or_url=code_or_token,
             )
+            state = res.get("broker", {}).get("state") or "CONNECTED"
             detail = (
                 f"{broker_id.title()} session verified and saved to secure local keychain. "
-                f"Account: {res.get('details', {}).get('user_name') or 'Connected'}."
+                f"State: {state}."
             )
             return HTMLResponse(
                 _render_callback_page(
@@ -258,22 +273,55 @@ def create_app() -> FastAPI:
             headers={"Content-Disposition": f'attachment; filename="{fname}"'},
         )
 
+    @app.get("/api/streak/backtest/{run_id}/ohlcv.csv")
+    def api_backtest_ohlcv_csv(
+        run_id: str,
+        symbol: Optional[str] = Query(default=None),
+    ) -> Response:
+        try:
+            filename, csv_body = hub_service.export_backtest_ohlcv_csv(run_id=run_id, symbol=symbol)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return Response(
+            content=csv_body,
+            media_type="text/csv; charset=utf-8",
+            headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+        )
+
     @app.get("/api/live/stream")
     async def api_live_stream(request: Request) -> StreamingResponse:
         async def _event_gen():
-            yield "retry: 3000\n\n"
-            while not is_shutting_down():
-                if await request.is_disconnected():
-                    break
+            listener_q = hub_service.register_live_listener()
+            try:
+                yield "retry: 3000\n\n"
                 try:
-                    snap = hub_service.get_live_stream_snapshot()
-                    yield f"data: {json.dumps(snap)}\n\n"
+                    initial = hub_service.get_live_status()["feeds"]
+                    yield f"data: {json.dumps({'type': 'tick_snapshot', **initial})}\n\n"
                 except Exception as exc:
-                    yield f"data: {json.dumps({'ok': False, 'error': str(exc)})}\n\n"
-                for _ in range(10):
-                    if is_shutting_down() or await request.is_disconnected():
-                        return
-                    await asyncio.sleep(0.15)
+                    yield f"data: {json.dumps({'type': 'error', 'detail': str(exc)})}\n\n"
+                idle_ticks = 0
+                while not is_shutting_down():
+                    if await request.is_disconnected():
+                        break
+                    sent_any = False
+                    while True:
+                        try:
+                            ev = listener_q.get_nowait()
+                        except queue.Empty:
+                            break
+                        yield f"data: {json.dumps(ev)}\n\n"
+                        sent_any = True
+                        idle_ticks = 0
+                    if not sent_any:
+                        idle_ticks += 1
+                        if idle_ticks >= 30:
+                            yield ": ping\n\n"
+                            idle_ticks = 0
+                        await asyncio.sleep(0.15)
+            finally:
+                hub_service.unregister_live_listener(listener_q)
 
         return StreamingResponse(
             _event_gen(),
@@ -290,8 +338,16 @@ def create_app() -> FastAPI:
     @app.get("/api/{api_path:path}")
     def api_get_dispatch(api_path: str, request: Request) -> JSONResponse:
         full_path = f"/api/{api_path}"
-        status_code, body = dispatch_api_get(full_path, _query_dict(request), hub_service)
-        return JSONResponse(status_code=status_code, content=body)
+        dispatched = dispatch_api_get(
+            full_path,
+            _query_dict(request),
+            hub_service,
+            spa_available=has_spa_bundle(),
+        )
+        if dispatched is None:
+            raise HTTPException(status_code=404, detail="Not Found")
+        status_code, body = dispatched
+        return JSONResponse(status_code=status_code, content=body, headers={"Cache-Control": "no-store"})
 
     @app.post("/api/{api_path:path}")
     async def api_post_dispatch(api_path: str, request: Request) -> JSONResponse:
@@ -307,74 +363,66 @@ def create_app() -> FastAPI:
         else:
             payload = {}
         client_ip = request.client.host if request.client else "local"
-        host_header = request.headers.get("host") or ""
-        status_code, body, extra_headers = dispatch_api_post(
+        dispatched = dispatch_api_post(
             full_path,
             _query_dict(request),
             payload,
             hub_service,
             client_ip=client_ip,
-            host_header=host_header,
+            server_port=request.url.port,
         )
-        return JSONResponse(status_code=status_code, content=body, headers=extra_headers or None)
+        if dispatched is None:
+            raise HTTPException(status_code=404, detail="Not Found")
+        status_code, body = dispatched
+        return JSONResponse(status_code=status_code, content=body, headers={"Cache-Control": "no-store"})
 
     @app.delete("/api/{api_path:path}")
     def api_delete_dispatch(api_path: str) -> JSONResponse:
         full_path = f"/api/{api_path}"
-        status_code, body = dispatch_api_delete(full_path, hub_service)
-        return JSONResponse(status_code=status_code, content=body)
+        dispatched = dispatch_api_delete(full_path, hub_service)
+        if dispatched is None:
+            raise HTTPException(status_code=404, detail="Not Found")
+        status_code, body = dispatched
+        return JSONResponse(status_code=status_code, content=body, headers={"Cache-Control": "no-store"})
 
     # ── Real-time WebSocket channels ────────────────────────────────────────
 
-    @app.websocket("/ws/live")
-    async def ws_live(websocket: WebSocket) -> None:
+    async def _run_ws_channel(
+        websocket: WebSocket,
+        *,
+        register_fn,
+        unregister_fn,
+        initial_payload_fn,
+        poll_sleep: float,
+        on_message=None,
+    ) -> None:
         if not _ws_authorized(websocket):
             await websocket.close(code=4401)
             return
         await websocket.accept(subprotocol=_ws_subprotocol(websocket))
-        listener_q = hub_service.register_ws_listener()
+        listener_q = register_fn()
 
         async def _sender() -> None:
-            initial = hub_service.get_live_stream_snapshot()
-            await websocket.send_text(json.dumps({"type": "snapshot", **initial}))
+            await websocket.send_text(json.dumps(initial_payload_fn()))
             while not is_shutting_down():
-                event = None
                 try:
                     event = listener_q.get_nowait()
                 except queue.Empty:
-                    pass
-                if event is not None:
-                    await websocket.send_text(json.dumps(event))
-                else:
-                    await asyncio.sleep(0.05)
+                    await asyncio.sleep(poll_sleep)
+                    continue
+                await websocket.send_text(json.dumps(event))
 
         async def _receiver() -> None:
             while not is_shutting_down():
                 raw = await websocket.receive_text()
+                if on_message is None:
+                    continue
                 try:
                     msg = json.loads(raw)
                 except json.JSONDecodeError:
                     continue
-                action = str(msg.get("action") or "").strip().lower()
-                if action == "subscribe" and msg.get("symbol"):
-                    try:
-                        res = hub_service.subscribe_live_symbol(
-                            symbol=str(msg["symbol"]),
-                            exchange=str(msg.get("exchange") or "NSE"),
-                            instrument_type=msg.get("instrument_type"),
-                            instrument_key=msg.get("instrument_key"),
-                        )
-                        await websocket.send_text(json.dumps({"type": "ack", "action": "subscribe", **res}))
-                    except Exception as exc:
-                        await websocket.send_text(json.dumps({"type": "error", "detail": str(exc)}))
-                elif action == "unsubscribe" and msg.get("symbol"):
-                    res = hub_service.unsubscribe_live_symbol(
-                        symbol=str(msg["symbol"]),
-                        exchange=str(msg.get("exchange") or "NSE"),
-                    )
-                    await websocket.send_text(json.dumps({"type": "ack", "action": "unsubscribe", **res}))
-                elif action == "ping":
-                    await websocket.send_text(json.dumps({"type": "pong"}))
+                if isinstance(msg, dict):
+                    await on_message(msg)
 
         sender_task = asyncio.create_task(_sender())
         receiver_task = asyncio.create_task(_receiver())
@@ -387,110 +435,98 @@ def create_app() -> FastAPI:
                 if not task.done():
                     task.cancel()
             await asyncio.gather(sender_task, receiver_task, return_exceptions=True)
-            hub_service.unregister_ws_listener(listener_q)
+            unregister_fn(listener_q)
             if is_shutting_down():
                 try:
                     await websocket.close(code=1001)
                 except Exception:
                     pass
+
+    @app.websocket("/ws/live")
+    async def ws_live(websocket: WebSocket) -> None:
+        async def _handle(msg: Dict[str, Any]) -> None:
+            action = str(msg.get("action") or "").strip().lower()
+            try:
+                if action == "subscribe" and msg.get("symbol"):
+                    res = hub_service.subscribe_asset(
+                        symbol=str(msg["symbol"]),
+                        exchange=str(msg.get("exchange") or "NSE"),
+                        instrument_type=msg.get("instrument_type"),
+                        instrument_key=msg.get("instrument_key"),
+                    )
+                    await websocket.send_text(json.dumps({"type": "ack", "action": "subscribe", **res}))
+                elif action == "unsubscribe" and msg.get("symbol"):
+                    res = hub_service.unsubscribe_asset(
+                        symbol=str(msg["symbol"]),
+                        exchange=msg.get("exchange"),
+                    )
+                    await websocket.send_text(json.dumps({"type": "ack", "action": "unsubscribe", **res}))
+                elif action == "poll":
+                    res = hub_service.poll_live_feeds()
+                    await websocket.send_text(json.dumps({"type": "tick_snapshot", **res}))
+                elif action == "ping":
+                    await websocket.send_text(json.dumps({"type": "pong"}))
+            except Exception as exc:
+                await websocket.send_text(json.dumps({"type": "error", "detail": str(exc)}))
+
+        await _run_ws_channel(
+            websocket,
+            register_fn=hub_service.register_live_listener,
+            unregister_fn=hub_service.unregister_live_listener,
+            initial_payload_fn=lambda: {"type": "tick_snapshot", **hub_service.get_live_status()["feeds"]},
+            poll_sleep=0.05,
+            on_message=_handle,
+        )
 
     @app.websocket("/ws/live-screener")
     async def ws_live_screener(websocket: WebSocket) -> None:
-        if not _ws_authorized(websocket):
-            await websocket.close(code=4401)
-            return
-        await websocket.accept(subprotocol=_ws_subprotocol(websocket))
-        listener_q = hub_service.register_live_screener_listener()
-
-        async def _sender() -> None:
-            initial = hub_service.get_live_screener_status()
-            await websocket.send_text(json.dumps({"type": "live_screener:state", **initial}))
-            while not is_shutting_down():
-                event = None
-                try:
-                    event = listener_q.get_nowait()
-                except queue.Empty:
-                    pass
-                if event is not None:
-                    await websocket.send_text(json.dumps(event))
-                else:
-                    await asyncio.sleep(0.08)
-
-        async def _receiver() -> None:
-            while not is_shutting_down():
-                raw = await websocket.receive_text()
-                try:
-                    msg = json.loads(raw)
-                except json.JSONDecodeError:
-                    continue
-                action = str(msg.get("action") or "").strip().lower()
-                if action == "stop":
+        async def _handle(msg: Dict[str, Any]) -> None:
+            action = str(msg.get("action") or "").strip().lower()
+            try:
+                if action == "start":
+                    res = hub_service.start_live_screener(
+                        symbols=msg.get("symbols") if isinstance(msg.get("symbols"), list) else None,
+                        universe=str(msg.get("universe", "CUSTOM")),
+                        exchange=str(msg.get("exchange", "NSE")),
+                        timeframe=str(msg.get("timeframe", "1day")),
+                        screen_id=msg.get("screen_id"),
+                        preset=str(msg.get("preset", "all_metrics")),
+                        params=msg.get("params") if isinstance(msg.get("params"), dict) else None,
+                        provider=msg.get("provider"),
+                        backend=str(msg.get("backend", "builtin")),
+                        poll_interval_sec=float(msg.get("poll_interval_sec", 2.0) or 2.0),
+                        closed_bars_only=bool(msg.get("closed_bars_only", True)),
+                    )
+                    await websocket.send_text(json.dumps({"type": "live_screen:state", **res}))
+                elif action == "stop":
                     res = hub_service.stop_live_screener()
-                    await websocket.send_text(json.dumps({"type": "ack", "action": "stop", **res}))
+                    await websocket.send_text(json.dumps({"type": "live_screen:stopped", **res}))
+                elif action == "status":
+                    res = hub_service.get_live_screener_status()
+                    await websocket.send_text(json.dumps({"type": "live_screen:state", **res}))
                 elif action == "ping":
                     await websocket.send_text(json.dumps({"type": "pong"}))
+            except Exception as exc:
+                await websocket.send_text(json.dumps({"type": "error", "detail": str(exc)}))
 
-        sender_task = asyncio.create_task(_sender())
-        receiver_task = asyncio.create_task(_receiver())
-        try:
-            await asyncio.wait({sender_task, receiver_task}, return_when=asyncio.FIRST_COMPLETED)
-        except (WebSocketDisconnect, asyncio.CancelledError):
-            pass
-        finally:
-            for task in (sender_task, receiver_task):
-                if not task.done():
-                    task.cancel()
-            await asyncio.gather(sender_task, receiver_task, return_exceptions=True)
-            hub_service.unregister_live_screener_listener(listener_q)
-            if is_shutting_down():
-                try:
-                    await websocket.close(code=1001)
-                except Exception:
-                    pass
+        await _run_ws_channel(
+            websocket,
+            register_fn=hub_service.register_live_screener_listener,
+            unregister_fn=hub_service.unregister_live_screener_listener,
+            initial_payload_fn=lambda: {"type": "live_screen:state", **hub_service.get_live_screener_status()},
+            poll_sleep=0.08,
+            on_message=_handle,
+        )
 
     @app.websocket("/ws/deployments")
     async def ws_deployments(websocket: WebSocket) -> None:
-        if not _ws_authorized(websocket):
-            await websocket.close(code=4401)
-            return
-        await websocket.accept(subprotocol=_ws_subprotocol(websocket))
-        listener_q = hub_service.register_deployments_listener()
-
-        async def _sender() -> None:
-            initial = hub_service.list_deployments()
-            await websocket.send_text(json.dumps({"type": "deployments:state", **initial}))
-            while not is_shutting_down():
-                event = None
-                try:
-                    event = listener_q.get_nowait()
-                except queue.Empty:
-                    pass
-                if event is not None:
-                    await websocket.send_text(json.dumps(event))
-                else:
-                    await asyncio.sleep(0.2)
-
-        async def _receiver() -> None:
-            while not is_shutting_down():
-                await websocket.receive_text()
-
-        sender_task = asyncio.create_task(_sender())
-        receiver_task = asyncio.create_task(_receiver())
-        try:
-            await asyncio.wait({sender_task, receiver_task}, return_when=asyncio.FIRST_COMPLETED)
-        except (WebSocketDisconnect, asyncio.CancelledError):
-            pass
-        finally:
-            for task in (sender_task, receiver_task):
-                if not task.done():
-                    task.cancel()
-            await asyncio.gather(sender_task, receiver_task, return_exceptions=True)
-            hub_service.unregister_deployments_listener(listener_q)
-            if is_shutting_down():
-                try:
-                    await websocket.close(code=1001)
-                except Exception:
-                    pass
+        await _run_ws_channel(
+            websocket,
+            register_fn=hub_service.register_deployments_listener,
+            unregister_fn=hub_service.unregister_deployments_listener,
+            initial_payload_fn=lambda: {"type": "deployments:state", **hub_service.list_deployments()},
+            poll_sleep=0.2,
+        )
 
     # ── Static React SPA assets & client-side route fallback ────────────────
 

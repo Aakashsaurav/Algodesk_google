@@ -22,7 +22,7 @@ import {
 } from 'lucide-react';
 import { PlatformDashboard } from './components/streak/PlatformDashboard';
 import { QuickOrderModal, type QuickOrderTarget } from './components/streak/QuickOrderModal';
-import { AdminAuthModal } from './components/streak/AdminAuthModal';
+import { AdminAuthModal, OperatorAuthGate } from './components/streak/AdminAuthModal';
 import {
   ApiUsageHeaderPopover,
   useOutboundApiUsage,
@@ -130,19 +130,29 @@ export default function App() {
 
   // Operator session & security modal state
   const [securityStatus, setSecurityStatus] = useState<SecurityStatus | null>(null);
+  const [securityStatusError, setSecurityStatusError] = useState<string | null>(null);
   const [authReady, setAuthReady] = useState(false);
   const [authModalOpen, setAuthModalOpen] = useState(false);
   const [authPromptReason, setAuthPromptReason] = useState('');
   const [hasAuthSession, setHasAuthSession] = useState(() => hasSessionToken());
 
+  // Fail-closed: protected APIs and WebSockets stay blocked until securityStatus is fetched
+  // and either auth is explicitly disabled or the operator holds a valid in-memory session token.
   const canQueryProtectedApi =
-    authReady && (!securityStatus?.auth_enforced || hasAuthSession);
+    authReady && securityStatus !== null && (!securityStatus.auth_enforced || hasAuthSession);
 
   const apiUsage = useOutboundApiUsage(Boolean(canQueryProtectedApi), 5000);
 
   const refreshSecurityStatus = useCallback(async (): Promise<SecurityStatus | null> => {
     const st = await fetchSecurityStatus();
-    if (st) setSecurityStatus(st);
+    if (st) {
+      setSecurityStatus(st);
+      setSecurityStatusError(null);
+    } else {
+      setSecurityStatusError(
+        'Unable to verify server security status (/api/security/status). Confirm the AlgoDesk Python server is running cleanly and retry.'
+      );
+    }
     setAuthReady(true);
     return st;
   }, []);
@@ -317,6 +327,59 @@ export default function App() {
   const activeNavMeta = PLATFORM_NAV_ITEMS.find((n) => n.id === activeNav) || PLATFORM_NAV_ITEMS[0];
   const connectedBrokerCount = brokers.filter((b) => b.is_connected).length;
   const pendingAlertsCount = streakMeta?.deployments_summary?.pending_alerts_count ?? 0;
+
+  const handleAuthenticated = useCallback(
+    (next: SecurityStatus | null) => {
+      const wasUnlocked = hasAuthSession;
+      const hadProtectedAccess =
+        authReady && securityStatus !== null && (!securityStatus.auth_enforced || wasUnlocked);
+      if (next) {
+        setSecurityStatus(next);
+        setSecurityStatusError(null);
+      } else {
+        void refreshSecurityStatus();
+      }
+      const unlockedNow = hasSessionToken();
+      setHasAuthSession(unlockedNow);
+      if (unlockedNow) {
+        setAuthPromptReason('');
+        setLoadError(null);
+        setAuthModalOpen(false);
+        if (hadProtectedAccess && !overview) {
+          void fetchOverview(true);
+          void fetchStreakMeta();
+          void fetchLiveStatus();
+        }
+      }
+    },
+    [
+      authReady,
+      fetchLiveStatus,
+      fetchOverview,
+      fetchStreakMeta,
+      hasAuthSession,
+      overview,
+      refreshSecurityStatus,
+      securityStatus,
+    ]
+  );
+
+  // Fail-closed gate: block workspace and terminal until security status is verified and unlocked.
+  if (!canQueryProtectedApi) {
+    return (
+      <OperatorAuthGate
+        authReady={authReady}
+        securityStatus={securityStatus}
+        securityStatusError={securityStatusError}
+        promptReason={authPromptReason}
+        onRetry={() => {
+          setAuthReady(false);
+          void refreshSecurityStatus();
+        }}
+        onAuthenticated={handleAuthenticated}
+      />
+    );
+  }
 
   if (routePath === '/terminal') {
     return (
@@ -614,6 +677,7 @@ export default function App() {
               {activeNav === 'dashboard' && (
                 <PlatformDashboard
                   meta={streakMeta}
+                  enabled={canQueryProtectedApi}
                   brokerSummary={{
                     trading: tradingSelection,
                     data: dataSelection,
@@ -756,27 +820,7 @@ export default function App() {
         securityStatus={securityStatus}
         promptReason={authPromptReason}
         onClose={() => setAuthModalOpen(false)}
-        onAuthenticated={(next) => {
-          const wasUnlocked = hasAuthSession;
-          const hadProtectedAccess =
-            authReady && (!securityStatus?.auth_enforced || wasUnlocked);
-          if (next) {
-            setSecurityStatus(next);
-          } else {
-            void refreshSecurityStatus();
-          }
-          const unlockedNow = hasSessionToken();
-          setHasAuthSession(unlockedNow);
-          if (unlockedNow) {
-            setAuthPromptReason('');
-            setLoadError(null);
-            if (hadProtectedAccess && !overview) {
-              void fetchOverview(true);
-              void fetchStreakMeta();
-              void fetchLiveStatus();
-            }
-          }
-        }}
+        onAuthenticated={handleAuthenticated}
       />
     </div>
   );
