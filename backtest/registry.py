@@ -15,9 +15,12 @@ import sys
 import threading
 import traceback
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Type
+from typing import TYPE_CHECKING, Any, Dict, List, Optional, Type
 
 import backtest.base as _backtest_base_mod
+
+if TYPE_CHECKING:
+    from backtest.base import BacktestStrategy
 
 logger = logging.getLogger(__name__)
 

@@ -30,10 +30,12 @@ from broker.base import (
     BrokerPosition,
     ConnectionState,
     DepthLevel,
+    ExecutionFill,
     MarketDepth,
     OrderRequest,
     OrderStatus,
     TokenBucketRateLimiter,
+    _ist_iso_now,
     make_broker_tag,
 )
 from broker.upstox.auth import auth_manager, current_upstox_session_bounds
@@ -121,6 +123,11 @@ class UpstoxBroker(BrokerBase):
         self._balance = AccountBalance(cash=starting_cash)
         self._orders: List[BrokerOrder] = []
         self._positions: Dict[str, BrokerPosition] = {}
+        self._last_verified_at_mono: Optional[float] = None
+        self._last_verified_at_ist: Optional[str] = None
+        self._verified_user_id: str = ""
+        self._session_invalidated: bool = False
+        self._snapshot_meta: Dict[str, Dict[str, Any]] = {}
 
         self._api_client = None
         self._order_api = None
@@ -128,6 +135,19 @@ class UpstoxBroker(BrokerBase):
         self._funds_api = None
         self._last_read_err_ts: Dict[str, float] = {}
         self._rate_limiter = TokenBucketRateLimiter(rate_per_sec=10.0, capacity=15.0)
+
+    def _mark_session_expired(self, *, reason: str = "") -> None:
+        self._connected = False
+        self._session_invalidated = True
+        self._last_verified_at_mono = None
+        self._verified_user_id = ""
+        self.access_token = None
+        try:
+            auth_manager.invalidate_local()
+        except Exception:
+            pass
+        if reason:
+            logger.warning("Upstox session marked expired/invalid: %s", reason)
 
     def _probe_profile(self, token: str, timeout: float = 3.5) -> tuple[bool, int, Dict[str, Any], str]:
         """Verify token against Upstox /v2/user/profile with strict timeout."""
@@ -304,9 +324,13 @@ class UpstoxBroker(BrokerBase):
         if ok:
             self._connected = True
             self.access_token = token
+            self._session_invalidated = False
+            self._last_verified_at_mono = time.monotonic()
+            self._last_verified_at_ist = _ist_iso_now()
             token_info = auth_manager.get_token_info()
             user_name = str(profile.get("user_name") or token_info.get("user_name") or "Authenticated User")
             user_id = str(profile.get("user_id") or token_info.get("user_id") or "")
+            self._verified_user_id = user_id
             return BrokerHealthSnapshot(
                 broker_id=self.name,
                 display_name=self.display_name,
@@ -329,7 +353,7 @@ class UpstoxBroker(BrokerBase):
 
         self._connected = False
         if status_code in (401, 403):
-            auth_manager.invalidate_local()
+            self._mark_session_expired(reason=f"profile probe returned HTTP {status_code}")
             if has_analytics:
                 return self._analytics_token_snapshot(
                     has_creds=has_creds,
@@ -370,6 +394,8 @@ class UpstoxBroker(BrokerBase):
     def complete_auth(self, code_or_url: str, redirect_uri: Optional[str] = None) -> BrokerHealthSnapshot:
         token_data = auth_manager.generate_token_from_url(code_or_url, redirect_uri=redirect_uri)
         self.access_token = token_data.get("access_token")
+        self._session_invalidated = False
+        self._last_verified_at_mono = None
         return self.health_check()
 
     def connect(self) -> bool:
@@ -536,6 +562,8 @@ class UpstoxBroker(BrokerBase):
                     if method_u == "GET" and resp.status_code in {429, 500, 502, 503, 504} and attempt < max_attempts - 1:
                         time.sleep(0.15 * (2 ** attempt))
                         continue
+                    if (not use_data_token) and resp.status_code in (401, 403):
+                        self._mark_session_expired(reason=detail)
                     raise BrokerHttpError(resp.status_code, detail)
                 return resp.json() if resp.content else {}
 
@@ -560,8 +588,10 @@ class UpstoxBroker(BrokerBase):
                             detail = f"HTTP {exc.code}: {msg}"
                 except Exception:
                     pass
+                if (not use_data_token) and exc.code in (401, 403):
+                    self._mark_session_expired(reason=detail)
                 raise BrokerHttpError(exc.code, detail) from exc
-        return {}
+        raise BrokerError("Upstox HTTP request exhausted retry budget without response.")
 
     @staticmethod
     def _is_ambiguous_exception(exc: Exception) -> bool:
@@ -812,170 +842,302 @@ class UpstoxBroker(BrokerBase):
                     o.updated_at = _utc_now()
         return cancelled
 
-    def get_funds(self, segment: str = "equity") -> Dict[str, float]:
-        """Authoritative Upstox margin/funds read (`/v2/user/get-funds-and-margin`)."""
+    def _resolve_session_token(self) -> Optional[str]:
+        if self._session_invalidated:
+            return None
+        if self.access_token:
+            return self.access_token
+        try:
+            return auth_manager.get_valid_token()
+        except Exception:
+            return None
+
+    def get_funds(self, segment: str = "equity") -> Dict[str, Any]:
+        """Authoritative Upstox margin/funds read (`/v2/user/get-funds-and-margin`). Raises on any failure."""
         seg_key = "COM" if str(segment or "").strip().lower() in {"com", "commodity", "mcx"} else "SEC"
-        if self._connected or self.access_token:
-            try:
-                url = f"{config.UPSTOX_BASE_URL}/v2/user/get-funds-and-margin?segment={seg_key}"
-                raw = self._rest_request_json(url, method="GET", timeout=4.0)
-                data = raw.get("data") or {}
-                bucket = (data.get("commodity") if seg_key == "COM" else data.get("equity")) or {}
-                avail = float(bucket.get("available_margin") or 0.0)
-                used = float(bucket.get("used_margin") or 0.0)
-                self._balance = AccountBalance(
-                    cash=avail + used,
-                    available_cash=avail,
-                    margin_used=used,
-                    metadata={"segment": seg_key, "source": "upstox_live"},
-                )
-                return {
-                    "available": round(avail, 2),
-                    "used": round(used, 2),
-                    "total": round(avail + used, 2),
-                    "segment": seg_key,
-                }
-            except Exception as exc:
-                self._log_read_warning("funds", "Upstox live funds read failed", exc)
-        # Return cached balance directly — never call super().get_funds() which invokes get_balance() -> recursion.
+        if not self._resolve_session_token():
+            raise BrokerError("Upstox session is not authenticated; cannot fetch authoritative funds.")
+        try:
+            url = f"{config.UPSTOX_BASE_URL}/v2/user/get-funds-and-margin?segment={seg_key}"
+            raw = self._rest_request_json(url, method="GET", timeout=4.0)
+        except BrokerError:
+            raise
+        except Exception as exc:
+            self._log_read_warning("funds", "Upstox live funds read failed", exc)
+            raise BrokerError(f"Upstox live funds read failed: {exc}") from exc
+
+        if not isinstance(raw, dict):
+            raise BrokerError("Upstox live funds response was malformed (expected JSON object).")
+        data = raw.get("data")
+        if not isinstance(data, dict):
+            raise BrokerError("Upstox live funds response missing authoritative 'data' payload.")
+        bucket = data.get("commodity") if seg_key == "COM" else data.get("equity")
+        if not isinstance(bucket, dict) or bucket.get("available_margin") is None:
+            raise BrokerError(f"Upstox live funds response missing 'available_margin' for segment {seg_key}.")
+        try:
+            avail = float(bucket["available_margin"])
+            used = float(bucket.get("used_margin") or 0.0)
+        except (TypeError, ValueError) as exc:
+            raise BrokerError(f"Upstox live funds response contained non-numeric margin values: {exc}") from exc
+
+        now_ist = _ist_iso_now()
+        meta = {
+            "source": "upstox_live",
+            "retrieved_at_ist": now_ist,
+            "retrieved_at_mono": time.monotonic(),
+            "fresh": True,
+            "cached": False,
+        }
+        self._snapshot_meta["funds"] = dict(meta)
+        self._balance = AccountBalance(
+            cash=avail + used,
+            available_cash=avail,
+            margin_used=used,
+            metadata={"segment": seg_key, **meta},
+        )
+        return {
+            "available": round(avail, 2),
+            "used": round(used, 2),
+            "total": round(avail + used, 2),
+            "segment": seg_key,
+            "source": "upstox_live",
+            "retrieved_at_ist": now_ist,
+            "fresh": True,
+            "cached": False,
+        }
+
+    def get_cached_funds(self, segment: str = "equity") -> Dict[str, Any]:
+        """Explicit cached funds snapshot for UI/diagnostics (never treated as authoritative)."""
+        seg_key = "COM" if str(segment or "").strip().lower() in {"com", "commodity", "mcx"} else "SEC"
+        last_ts = (self._snapshot_meta.get("funds") or {}).get("retrieved_at_ist")
         return {
             "available": round(float(self._balance.available_cash), 2),
             "used": round(float(self._balance.margin_used), 2),
             "total": round(float(self._balance.cash), 2),
             "segment": seg_key,
+            "source": "upstox_cache",
+            "retrieved_at_ist": last_ts,
+            "fresh": False,
+            "cached": True,
         }
 
     def get_positions(self) -> Sequence[BrokerPosition]:
-        """Authoritative Upstox positions read (`/v2/portfolio/short-term-positions`)."""
-        if self._connected or self.access_token:
-            try:
-                url = f"{config.UPSTOX_BASE_URL}/v2/portfolio/short-term-positions"
-                raw = self._rest_request_json(url, method="GET", timeout=5.0)
-                items = raw.get("data") or []
-                parsed: Dict[str, BrokerPosition] = {}
-                for item in items:
-                    net_qty = int(item.get("quantity") or 0)
-                    if net_qty == 0:
-                        continue
-                    sym = str(item.get("tradingsymbol") or item.get("trading_symbol") or "").strip().upper()
-                    if not sym:
-                        continue
-                    avg_px = float(item.get("average_price") or item.get("buy_price") or item.get("sell_price") or item.get("last_price") or 1.0)
-                    if avg_px <= 0:
-                        avg_px = 1.0
-                    ltp = float(item.get("last_price") or avg_px)
-                    exch = str(item.get("exchange") or "NSE").strip().upper()
-                    prod = str(item.get("product") or "I").strip().upper()
-                    pos = BrokerPosition(
-                        symbol=sym,
-                        quantity=abs(net_qty),
-                        direction=1 if net_qty > 0 else -1,
-                        average_price=avg_px,
-                        exchange=exch,
-                        instrument_key=str(item.get("instrument_token") or ""),
-                        product="MIS" if prod == "I" else ("CNC" if prod == "D" else prod),
-                        realized_pnl=float(item.get("realised") or item.get("realized") or 0.0),
-                        unrealized_pnl=float(item.get("unrealised") or item.get("unrealized") or item.get("pnl") or 0.0),
-                        market_price=ltp,
-                        metadata={"raw": item},
-                    )
-                    parsed[f"{exch}:{sym}:{pos.product}"] = pos
-                self._positions = parsed
-                return list(parsed.values())
-            except Exception as exc:
-                self._log_read_warning("positions", "Upstox live positions read failed", exc)
-        return list(self._positions.values())
+        """Authoritative Upstox positions read (`/v2/portfolio/short-term-positions`). Raises on failure."""
+        if not self._resolve_session_token():
+            raise BrokerError("Upstox session is not authenticated; cannot fetch authoritative positions.")
+        try:
+            url = f"{config.UPSTOX_BASE_URL}/v2/portfolio/short-term-positions"
+            raw = self._rest_request_json(url, method="GET", timeout=5.0)
+        except BrokerError:
+            raise
+        except Exception as exc:
+            self._log_read_warning("positions", "Upstox live positions read failed", exc)
+            raise BrokerError(f"Upstox live positions read failed: {exc}") from exc
+
+        if not isinstance(raw, dict) or not isinstance(raw.get("data"), list):
+            raise BrokerError("Upstox live positions response missing authoritative 'data' list.")
+        items = raw["data"]
+        now_ist = _ist_iso_now()
+        snap_meta = {
+            "source": "upstox_live",
+            "retrieved_at_ist": now_ist,
+            "retrieved_at_mono": time.monotonic(),
+            "fresh": True,
+            "cached": False,
+        }
+        parsed: Dict[str, BrokerPosition] = {}
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            net_qty = int(item.get("quantity") or 0)
+            if net_qty == 0:
+                continue
+            sym = str(item.get("tradingsymbol") or item.get("trading_symbol") or "").strip().upper()
+            if not sym:
+                continue
+            avg_px = float(item.get("average_price") or item.get("buy_price") or item.get("sell_price") or item.get("last_price") or 1.0)
+            if avg_px <= 0:
+                avg_px = 1.0
+            ltp = float(item.get("last_price") or avg_px)
+            exch = str(item.get("exchange") or "NSE").strip().upper()
+            prod = str(item.get("product") or "I").strip().upper()
+            pos = BrokerPosition(
+                symbol=sym,
+                quantity=abs(net_qty),
+                direction=1 if net_qty > 0 else -1,
+                average_price=avg_px,
+                exchange=exch,
+                instrument_key=str(item.get("instrument_token") or ""),
+                product="MIS" if prod == "I" else ("CNC" if prod == "D" else prod),
+                realized_pnl=float(item.get("realised") or item.get("realized") or 0.0),
+                unrealized_pnl=float(item.get("unrealised") or item.get("unrealized") or item.get("pnl") or 0.0),
+                market_price=ltp,
+                metadata={"raw": item, "snapshot": {"source": "upstox_live", "retrieved_at_ist": now_ist, "fresh": True, "cached": False}},
+            )
+            parsed[f"{exch}:{sym}:{pos.product}"] = pos
+        self._snapshot_meta["positions"] = snap_meta
+        self._positions = parsed
+        return list(parsed.values())
+
+    def get_cached_positions(self) -> Dict[str, Any]:
+        """Explicit cached positions snapshot for UI/diagnostics."""
+        last_ts = (self._snapshot_meta.get("positions") or {}).get("retrieved_at_ist")
+        return {
+            "positions": list(self._positions.values()),
+            "source": "upstox_cache",
+            "retrieved_at_ist": last_ts,
+            "fresh": False,
+            "cached": True,
+        }
 
     def get_balance(self) -> AccountBalance:
-        if self._connected or self.access_token:
-            self.get_funds(segment="equity")
+        self.get_funds(segment="equity")
         return self._balance
 
     def get_orders(self) -> Sequence[BrokerOrder]:
-        """Authoritative Upstox order book read (`/v2/order/retrieve-all`)."""
-        if self._connected or self.access_token:
-            try:
-                url = f"{config.UPSTOX_BASE_URL}/v2/order/retrieve-all"
-                raw = self._rest_request_json(url, method="GET", timeout=5.0)
-                items = raw.get("data") or []
-                out: List[BrokerOrder] = []
-                for item in items:
-                    oid = str(item.get("order_id") or "").strip()
-                    sym = str(item.get("tradingsymbol") or item.get("trading_symbol") or "").strip().upper()
-                    qty = max(1, int(item.get("quantity") or 1))
-                    filled = max(0, int(item.get("filled_quantity") or 0))
-                    avg_px_raw = float(item.get("average_price") or 0.0)
-                    txn = str(item.get("transaction_type") or "BUY").strip().upper()
-                    exch = str(item.get("exchange") or "NSE").strip().upper()
-                    prod = str(item.get("product") or "I").strip().upper()
-                    req = OrderRequest(
-                        symbol=sym or "UNKNOWN",
-                        side="BUY" if txn == "BUY" else "SELL",
-                        quantity=qty,
-                        exchange=exch,
-                        instrument_key=str(item.get("instrument_token") or ""),
-                        order_type=str(item.get("order_type") or "MARKET").strip().upper(),
-                        product="MIS" if prod == "I" else ("CNC" if prod == "D" else prod),
-                        price=float(item.get("price")) if float(item.get("price") or 0.0) > 0 else None,
-                        tag=str(item.get("tag") or ""),
-                    )
-                    out.append(
-                        BrokerOrder(
-                            order_id=oid or req.client_order_id,
-                            request=req,
-                            status=self._upstox_status(item.get("status"), filled, qty),
-                            filled_quantity=filled,
-                            average_fill_price=avg_px_raw if avg_px_raw > 0 else None,
-                            rejection_reason=str(item.get("status_message") or item.get("status_message_raw") or ""),
-                            raw=item,
-                        )
-                    )
-                self._orders = out
-                return list(out)
-            except Exception as exc:
-                self._log_read_warning("orders", "Upstox live order book read failed", exc)
-        return list(self._orders)
-
-    def get_trades(self) -> Sequence["ExecutionFill"]:
-        """Authoritative Upstox trade book read (`/v2/order/trades/get-trades-for-day`)."""
-        from broker.base import ExecutionFill
-
-        if self._connected or self.access_token:
-            try:
-                url = f"{config.UPSTOX_BASE_URL}/v2/order/trades/get-trades-for-day"
-                raw = self._rest_request_json(url, method="GET", timeout=5.0)
-                items = raw.get("data") or []
-                fills: List[ExecutionFill] = []
-                for item in items:
-                    qty = int(item.get("quantity") or 0)
-                    px = float(item.get("average_price") or item.get("price") or 0.0)
-                    if qty <= 0 or px <= 0:
-                        continue
-                    fills.append(
-                        ExecutionFill(
-                            fill_id=str(item.get("trade_id") or item.get("exchange_order_id") or uuid.uuid4().hex[:12]),
-                            order_id=str(item.get("order_id") or ""),
-                            symbol=str(item.get("tradingsymbol") or item.get("trading_symbol") or "").strip().upper(),
-                            exchange=str(item.get("exchange") or "NSE").strip().upper(),
-                            side=str(item.get("transaction_type") or "BUY").strip().upper(),
-                            quantity=qty,
-                            price=px,
-                            product=str(item.get("product") or "MIS").strip().upper(),
-                            raw=item,
-                        )
-                    )
-                return fills
-            except Exception as exc:
-                self._log_read_warning("trades", "Upstox live trade book read failed", exc)
-        return []
-
-    def is_authenticated(self) -> bool:
-        if self.access_token:
-            return True
+        """Authoritative Upstox order book read (`/v2/order/retrieve-all`). Raises on failure."""
+        if not self._resolve_session_token():
+            raise BrokerError("Upstox session is not authenticated; cannot fetch authoritative orders.")
         try:
-            return bool(auth_manager.get_valid_token())
-        except Exception:
+            url = f"{config.UPSTOX_BASE_URL}/v2/order/retrieve-all"
+            raw = self._rest_request_json(url, method="GET", timeout=5.0)
+        except BrokerError:
+            raise
+        except Exception as exc:
+            self._log_read_warning("orders", "Upstox live order book read failed", exc)
+            raise BrokerError(f"Upstox live order book read failed: {exc}") from exc
+
+        if not isinstance(raw, dict) or not isinstance(raw.get("data"), list):
+            raise BrokerError("Upstox live order book response missing authoritative 'data' list.")
+        items = raw["data"]
+        now_ist = _ist_iso_now()
+        snap_meta = {
+            "source": "upstox_live",
+            "retrieved_at_ist": now_ist,
+            "retrieved_at_mono": time.monotonic(),
+            "fresh": True,
+            "cached": False,
+        }
+        out: List[BrokerOrder] = []
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            oid = str(item.get("order_id") or "").strip()
+            sym = str(item.get("tradingsymbol") or item.get("trading_symbol") or "").strip().upper()
+            qty = max(1, int(item.get("quantity") or 1))
+            filled = max(0, int(item.get("filled_quantity") or 0))
+            avg_px_raw = float(item.get("average_price") or 0.0)
+            txn = str(item.get("transaction_type") or "BUY").strip().upper()
+            exch = str(item.get("exchange") or "NSE").strip().upper()
+            prod = str(item.get("product") or "I").strip().upper()
+            req = OrderRequest(
+                symbol=sym or "UNKNOWN",
+                side="BUY" if txn == "BUY" else "SELL",
+                quantity=qty,
+                exchange=exch,
+                instrument_key=str(item.get("instrument_token") or ""),
+                order_type=str(item.get("order_type") or "MARKET").strip().upper(),
+                product="MIS" if prod == "I" else ("CNC" if prod == "D" else prod),
+                price=float(item.get("price")) if float(item.get("price") or 0.0) > 0 else None,
+                tag=str(item.get("tag") or ""),
+            )
+            out.append(
+                BrokerOrder(
+                    order_id=oid or req.client_order_id,
+                    request=req,
+                    status=self._upstox_status(item.get("status"), filled, qty),
+                    filled_quantity=filled,
+                    average_fill_price=avg_px_raw if avg_px_raw > 0 else None,
+                    rejection_reason=str(item.get("status_message") or item.get("status_message_raw") or ""),
+                    raw=item,
+                )
+            )
+        self._snapshot_meta["orders"] = snap_meta
+        self._orders = out
+        return list(out)
+
+    def get_cached_orders(self) -> Dict[str, Any]:
+        """Explicit cached orders snapshot for UI/diagnostics."""
+        last_ts = (self._snapshot_meta.get("orders") or {}).get("retrieved_at_ist")
+        return {
+            "orders": list(self._orders),
+            "source": "upstox_cache",
+            "retrieved_at_ist": last_ts,
+            "fresh": False,
+            "cached": True,
+        }
+
+    def get_trades(self) -> Sequence[ExecutionFill]:
+        """Authoritative Upstox trade book read (`/v2/order/trades/get-trades-for-day`)."""
+        if not self._resolve_session_token():
+            raise BrokerError("Upstox session is not authenticated; cannot fetch authoritative trades.")
+        try:
+            url = f"{config.UPSTOX_BASE_URL}/v2/order/trades/get-trades-for-day"
+            raw = self._rest_request_json(url, method="GET", timeout=5.0)
+        except BrokerError:
+            raise
+        except Exception as exc:
+            self._log_read_warning("trades", "Upstox live trade book read failed", exc)
+            raise BrokerError(f"Upstox live trade book read failed: {exc}") from exc
+
+        if not isinstance(raw, dict) or not isinstance(raw.get("data"), list):
+            raise BrokerError("Upstox live trade book response missing authoritative 'data' list.")
+        fills: List[ExecutionFill] = []
+        for item in raw["data"]:
+            if not isinstance(item, dict):
+                continue
+            qty = int(item.get("quantity") or 0)
+            px = float(item.get("average_price") or item.get("price") or 0.0)
+            if qty <= 0 or px <= 0:
+                continue
+            fills.append(
+                ExecutionFill(
+                    fill_id=str(item.get("trade_id") or item.get("exchange_order_id") or uuid.uuid4().hex[:12]),
+                    order_id=str(item.get("order_id") or ""),
+                    symbol=str(item.get("tradingsymbol") or item.get("trading_symbol") or "").strip().upper(),
+                    exchange=str(item.get("exchange") or "NSE").strip().upper(),
+                    side=str(item.get("transaction_type") or "BUY").strip().upper(),
+                    quantity=qty,
+                    price=px,
+                    product=str(item.get("product") or "MIS").strip().upper(),
+                    raw=item,
+                )
+            )
+        return fills
+
+    def is_authenticated(self, *, verify_live: bool = True, max_age_sec: float = 15.0) -> bool:
+        """
+        Verify Upstox OAuth session authentication.
+        Does NOT treat mere presence of a stored token string as proof of live validity unless
+        verified against `/v2/user/profile` within `max_age_sec` (when `verify_live=True`).
+        """
+        token = self._resolve_session_token()
+        if not token:
             return False
+        if not verify_live:
+            return True
+        if (
+            self._connected
+            and self._last_verified_at_mono is not None
+            and (time.monotonic() - self._last_verified_at_mono) <= max(0.0, float(max_age_sec))
+        ):
+            return True
+        ok, status_code, profile, err_msg = self._probe_profile(token, timeout=3.0)
+        if ok:
+            self._connected = True
+            self.access_token = token
+            self._session_invalidated = False
+            self._last_verified_at_mono = time.monotonic()
+            self._last_verified_at_ist = _ist_iso_now()
+            self._verified_user_id = str(profile.get("user_id") or self._verified_user_id or "")
+            return True
+        if status_code in (401, 403):
+            self._mark_session_expired(reason=f"is_authenticated probe HTTP {status_code}")
+        else:
+            self._connected = False
+            self._last_verified_at_mono = None
+            logger.warning("Upstox live session verification failed: %s", err_msg)
+        return False
 
     def fetch_market_depth(
         self,
@@ -1000,7 +1162,7 @@ class UpstoxBroker(BrokerBase):
             seg_prefix = "NSE_FO" if exch == "NFO" else ("BSE_FO" if exch == "BFO" else ("MCX_FO" if exch == "MCX" else f"{exch}_EQ"))
             ikey = f"{seg_prefix}|{sym}"
         req_levels = 30 if int(levels or 5) > 5 else 5
-        if not (self.is_authenticated() or auth_manager.has_data_token()):
+        if not (self.is_authenticated(verify_live=False) or auth_manager.has_data_token()):
             return None
 
         endpoints = []
@@ -1096,7 +1258,7 @@ class UpstoxBroker(BrokerBase):
         exp = str(expiry_date or "").strip()[:10]
         if not ikey or not exp:
             return None
-        if not (self.is_authenticated() or auth_manager.has_data_token()):
+        if not (self.is_authenticated(verify_live=False) or auth_manager.has_data_token()):
             return None
         url = (
             f"{config.UPSTOX_BASE_URL}/v2/option/chain"
@@ -1164,7 +1326,7 @@ class UpstoxBroker(BrokerBase):
         Compute live SPAN + Exposure margin via Upstox `POST /v2/charges/margin`.
         Each item in `orders` should contain: instrument_key, quantity, transaction_type (BUY/SELL), product (D/I).
         """
-        if not orders or not (self.is_authenticated() or auth_manager.has_data_token()):
+        if not orders or not (self.is_authenticated(verify_live=False) or auth_manager.has_data_token()):
             return None
         instruments_payload: List[Dict[str, Any]] = []
         for o in orders:
@@ -1190,7 +1352,7 @@ class UpstoxBroker(BrokerBase):
                 method="POST",
                 payload={"instruments": instruments_payload},
                 timeout=timeout,
-                use_data_token=False if self.is_authenticated() else True,
+                use_data_token=False if self.is_authenticated(verify_live=False) else True,
             )
             data = raw.get("data") or {}
             if not isinstance(data, dict) or not data:

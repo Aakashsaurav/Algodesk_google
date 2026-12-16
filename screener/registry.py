@@ -16,9 +16,12 @@ import sys
 import threading
 import traceback
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import TYPE_CHECKING, Any, Dict, List, Optional
 
 import screener.base as _screener_base_mod
+
+if TYPE_CHECKING:
+    from screener.base import BaseScreen
 
 logger = logging.getLogger(__name__)
 

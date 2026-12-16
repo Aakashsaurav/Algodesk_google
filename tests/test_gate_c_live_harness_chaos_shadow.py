@@ -442,7 +442,7 @@ class TestGateCFakeBrokerHarness(unittest.TestCase):
         # Open RELIANCE position -> live broker places entry + resting SL-M protective stop
         dm.process_ticks(
             dep_id,
-            {"RELIANCE": {"ltp": 1012.0, "source": "upstox", "execution_grade": True, "source_timestamp_ist": now.isoformat()}},
+            {"RELIANCE": {"ltp": 1012.0, "source": "upstox", "authenticated": True, "execution_grade": True, "source_timestamp_ist": now.isoformat()}},
             now_ist=now,
         )
         snap = dm.get_deployment(dep_id)["deployment"]
@@ -455,7 +455,7 @@ class TestGateCFakeBrokerHarness(unittest.TestCase):
         stale_ts = (now - timedelta(seconds=90)).isoformat()
         dm.process_ticks(
             dep_id,
-            {"TCS": {"ltp": 3800.0, "source": "upstox", "transport": "broker_websocket", "execution_grade": True, "source_timestamp_ist": stale_ts}},
+            {"TCS": {"ltp": 3800.0, "source": "upstox", "transport": "broker_websocket", "authenticated": True, "execution_grade": True, "source_timestamp_ist": stale_ts}},
             now_ist=now,
             ws_feed_age_sec=90.0,
         )
@@ -486,7 +486,7 @@ class TestGateCFakeBrokerHarness(unittest.TestCase):
         now = datetime(2026, 6, 15, 9, 30, 2, tzinfo=IST_TZ)
         dm.process_ticks(
             dep["id"],
-            {"RELIANCE": {"ltp": 1012.0, "source": "upstox", "execution_grade": True, "source_timestamp_ist": now.isoformat()}},
+            {"RELIANCE": {"ltp": 1012.0, "source": "upstox", "authenticated": True, "execution_grade": True, "source_timestamp_ist": now.isoformat()}},
             now_ist=now,
         )
         self.assertEqual(len(dm.get_deployment(dep["id"])["deployment"]["positions"]), 0)
@@ -587,7 +587,7 @@ class TestGateCKillSwitchCrashChaosAndShadow(unittest.TestCase):
         now = datetime(2026, 6, 15, 9, 40, 2, tzinfo=IST_TZ)
         dm.process_ticks(
             dep_id,
-            {"RELIANCE": {"ltp": 1012.0, "source": "upstox", "execution_grade": True, "source_timestamp_ist": now.isoformat()}},
+            {"RELIANCE": {"ltp": 1012.0, "source": "upstox", "authenticated": True, "execution_grade": True, "source_timestamp_ist": now.isoformat()}},
             now_ist=now,
         )
         self.assertEqual(len(dm.get_deployment(dep_id)["deployment"]["positions"]), 1)
@@ -695,7 +695,7 @@ class TestGateCKillSwitchCrashChaosAndShadow(unittest.TestCase):
             )["deployment"]
             dm._runtime[dep["id"]]["sym_state"]["RELIANCE"] = {{"base_bars": list(bars), "forming_bar": None, "last_ltp": 1012.0, "last_sig_key": "", "last_eval_bar_ts": "", "indicator_eval_count": 0}}
             now = datetime(2026, 6, 15, 9, 40, 2, tzinfo=IST_TZ)
-            dm.process_ticks(dep["id"], {{"RELIANCE": {{"ltp": 1012.0, "source": "upstox", "execution_grade": True, "source_timestamp_ist": now.isoformat()}}}}, now_ist=now)
+            dm.process_ticks(dep["id"], {{"RELIANCE": {{"ltp": 1012.0, "source": "upstox", "authenticated": True, "execution_grade": True, "source_timestamp_ist": now.isoformat()}}}}, now_ist=now)
             Path({str(ready_file)!r}).write_text(dep["id"], encoding="utf-8")
             # Sleep forever waiting to be SIGKILLed (`kill -9`)
             while True:
@@ -792,7 +792,7 @@ class TestGateCKillSwitchCrashChaosAndShadow(unittest.TestCase):
         )["deployment"]
         dep_id = dep["id"]
         now = datetime(2026, 6, 15, 9, 30, 2, tzinfo=IST_TZ)
-        tick = {"RELIANCE": {"ltp": 1012.0, "source": "upstox", "execution_grade": True, "source_timestamp_ist": now.isoformat()}}
+        tick = {"RELIANCE": {"ltp": 1012.0, "source": "upstox", "authenticated": True, "execution_grade": True, "source_timestamp_ist": now.isoformat()}}
 
         # Chaos 1: SQLite DB locked during realized P&L query -> raises RiskInputUnavailableError & blocks entry!
         with patch.object(dm, "_connect", side_effect=sqlite3.OperationalError("database is locked")):
@@ -968,6 +968,7 @@ class TestGateCKillSwitchCrashChaosAndShadow(unittest.TestCase):
                     "low": float(bar["low"]),
                     "volume": int(bar["volume"]),
                     "source": "upstox",
+                    "authenticated": True,
                     "execution_grade": True,
                     "source_timestamp_ist": tick_dt.isoformat(),
                 }

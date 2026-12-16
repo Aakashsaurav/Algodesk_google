@@ -7,12 +7,13 @@ scoring, and HistoricalQualityMixin for HistoricalDataManager.
 
 from __future__ import annotations
 
+from bisect import bisect_right
 import re
 from datetime import date, datetime, timedelta
-from typing import Any, Dict, List, Optional, Set, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
 from config import IST_TZ
-from core.calendar import is_exchange_holiday
+from core.calendar import get_exchange_holidays, is_exchange_holiday
 
 VALID_TIMEFRAMES: Dict[str, Dict[str, Any]] = {
     "1minute": {
@@ -177,13 +178,47 @@ def resolve_base_timeframe(raw_timeframe: Optional[str]) -> str:
 _MULTIDAY_ANCHOR_MONDAY = date(2000, 1, 3)
 
 
+def _weekday_holiday_dates(exchange: str = "NSE") -> List[date]:
+    """
+    Sorted weekday exchange holidays strictly after `_MULTIDAY_ANCHOR_MONDAY`.
+    Covers built-in NSE/BSE/MCX holiday schedules (2024-2027) plus any user-supplied
+    `exchange_holidays.json` overrides; years outside the calendar range fall back
+    deterministically to weekday counting.
+    """
+    out: List[date] = []
+    for raw in get_exchange_holidays(exchange):
+        try:
+            hd = date.fromisoformat(str(raw)[:10])
+        except ValueError:
+            continue
+        if hd > _MULTIDAY_ANCHOR_MONDAY and hd.weekday() < 5:
+            out.append(hd)
+    out.sort()
+    return out
+
+
+def _trading_session_index(
+    d: date,
+    *,
+    exchange: str = "NSE",
+    weekday_holidays: Optional[Sequence[date]] = None,
+) -> int:
+    """
+    Exchange-holiday-aware trading-session index anchored to Monday `2000-01-03`.
+    Advances by +1 per non-holiday weekday for the target exchange and clamps
+    weekends/holidays to the most recent active session so multi-day `<N>day` buckets
+    stay aligned across exchange holidays (2024-2027 built-in + custom overrides).
+    """
+    weeks, dow = divmod((d - _MULTIDAY_ANCHOR_MONDAY).days, 7)
+    raw_weekdays = weeks * 5 + min(dow, 4)
+    hols = _weekday_holiday_dates(exchange) if weekday_holidays is None else weekday_holidays
+    if not hols or d < hols[0]:
+        return raw_weekdays
+    return raw_weekdays - bisect_right(hols, d)
+
+
 def _trading_weekday_index(d: date) -> int:
-    """
-    Deterministic trading-weekday index anchored to a fixed Monday epoch
-    (2000-01-03). Mon–Fri advance by 1 per weekday; weekend bars (if any) clamp
-    to Friday of their ISO week so multi-day resampling boundaries never shift
-    when the query start date changes.
-    """
+    """Backward-compatible pure weekday index (prefer `_trading_session_index`)."""
     weeks, dow = divmod((d - _MULTIDAY_ANCHOR_MONDAY).days, 7)
     return weeks * 5 + min(dow, 4)
 
@@ -201,8 +236,9 @@ def resample_ohlcv_rows(
     - Intraday (`<N>minute` for any N >= 2): Anchored to Indian market open
       (09:15 IST for NSE/BSE/NFO/BFO; 09:00 IST for MCX).
     - Multi-day (`<N>day` for any N >= 2): Deterministically anchored to the
-      fixed Monday trading-weekday epoch (`2000-01-03`) so overlapping candles
-      remain identical regardless of the requested `from_date`.
+      fixed Monday epoch (`2000-01-03`) minus exchange weekday holidays
+      (`core.calendar` 2024-2027 + custom overrides) so trading-session buckets
+      stay contiguous across exchange holidays regardless of `from_date`.
     - Calendar (`1week`, `1month`): Grouped by ISO week (Mon-Fri) or calendar month.
     - Aggregation: open=first, high=max, low=min, close=last, volume=sum, oi=last.
     """
@@ -214,6 +250,7 @@ def resample_ohlcv_rows(
 
     clean_exch = (exchange or "NSE").strip().upper()
     anchor_minute_of_day = 9 * 60 if clean_exch in {"MCX", "MCX_FO"} else (9 * 60 + 15)
+    weekday_hols = _weekday_holiday_dates(clean_exch) if unit == "day" else []
 
     ordered = sorted(rows, key=lambda r: str(r.get("ts_ist") or ""))
     buckets: Dict[Any, Dict[str, Any]] = {}
@@ -243,7 +280,7 @@ def resample_ohlcv_rows(
             b_ts_ist = str(b_key)
             b_trade_date = dt.date().isoformat()
         elif unit == "day":
-            b_key = _trading_weekday_index(dt.date()) // count
+            b_key = _trading_session_index(dt.date(), exchange=clean_exch, weekday_holidays=weekday_hols) // count
             b_ts_ist = ts_raw
             b_trade_date = dt.date().isoformat()
         elif tf == "1week":

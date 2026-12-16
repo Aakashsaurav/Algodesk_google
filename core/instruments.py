@@ -24,8 +24,9 @@ import urllib.request
 from dataclasses import asdict, dataclass
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
+from broker.base import InstrumentContract
 from config import IST_TZ, config
 
 _DEFAULT_SEED_INSTRUMENTS = [
@@ -1083,8 +1084,6 @@ class InstrumentIndex:
         When `require_verified_derivative=True`, derivative contracts missing a verified
         instrument-master record, expiry, lot_size, tick_size, or broker key raise ValueError.
         """
-        from broker.base import InstrumentContract
-
         sym = (trading_symbol or "").strip().upper()
         exch = (exchange or "NSE").strip().upper()
         row = self.find_exact(sym, exchange=exch, instrument_type=instrument_type)

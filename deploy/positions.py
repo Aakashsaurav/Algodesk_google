@@ -8,7 +8,7 @@ flatten/square-off, and pause-time stop transfer (`PositionBook`).
 from __future__ import annotations
 
 import logging
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 from backtest.risk_rules import initial_stop_price
 from broker.base import BrokerBase, OrderRequest, OrderStatus, make_broker_tag

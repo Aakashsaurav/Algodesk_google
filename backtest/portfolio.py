@@ -142,8 +142,8 @@ class PortfolioBacktestEngine:
         self._registry = registry or strategy_registry
         if single_engine is not None:
             self._single = single_engine
-        elif registry is not None:
-            self._single = BacktestEngine(hist_manager=historical_data_manager, registry=self._registry)
+        elif hist_manager is not None or registry is not None:
+            self._single = BacktestEngine(hist_manager=self._hist, registry=self._registry)
         else:
             self._single = backtest_engine
         self._runs_file = runs_file or (config.DATA_DIR / "backtest_runs.json")
@@ -1558,6 +1558,15 @@ class PortfolioBacktestEngine:
         half_spread_rate = max(0.0, float(spread_bps or 0.0)) / 20000.0
         vol_cap_pct = max(0.0, min(100.0, float(max_volume_participation_pct or 0.0)))
         eff_futures_margin_pct = max(1.0, min(100.0, float(futures_margin_pct or 15.0)))
+        base_exec_cfg = resolve_execution_settings(
+            execution_profile=execution_profile,
+            charges_profile=charges_cfg.profile,
+            slippage_bps=slippage_bps_override,
+            spread_bps=spread_bps_override,
+            max_volume_participation_pct=vol_cap_pct,
+            exchange=exchange,
+            segment=charges_cfg.segment,
+        )
         sym_exec_settings: Dict[str, Any] = {}
         sym_charges_cfgs: Dict[str, ChargesConfig] = {}
         for s_raw in symbols:
@@ -2016,7 +2025,7 @@ class PortfolioBacktestEngine:
 
             from execution.simulator import describe_trade_slippage
 
-            eff_sym_ex = sym_ex if sym_ex is not None else exec_cfg
+            eff_sym_ex = sym_ex if sym_ex is not None else base_exec_cfg
             slip_meta = describe_trade_slippage(
                 eff_sym_ex,
                 entry_slippage_cost=float(pos["entry_leg"].slippage_cost),

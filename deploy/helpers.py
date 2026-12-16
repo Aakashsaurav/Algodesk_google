@@ -120,7 +120,7 @@ def _resolve_execution_grade_broker_sources() -> set[str]:
     try:
         from broker.registry import BrokerRegistry
 
-        for bid in BrokerRegistry.list_brokers():
+        for bid in BrokerRegistry.list_available():
             try:
                 adapter = BrokerRegistry.get(bid)
                 caps = getattr(adapter, "capabilities", None)
@@ -130,8 +130,6 @@ def _resolve_execution_grade_broker_sources() -> set[str]:
                 continue
     except Exception:
         pass
-    if not allowed:
-        allowed = {"upstox", "zerodha"}
     return allowed
 
 
@@ -148,12 +146,15 @@ def _evaluate_quote_freshness(
     ws_feed_age_sec: Optional[float] = None,
     max_future_skew_sec: float = MAX_FUTURE_CLOCK_SKEW_SEC,
     allowed_sources: Optional[set[str]] = None,
+    trusted_source: Optional[str] = None,
+    feed_healthy: Optional[bool] = None,
 ) -> Dict[str, Any]:
     """
-    Fail-closed market-data freshness, clock-skew & execution-grade allowlist gate (H-04 / H-05).
+    Fail-closed market-data freshness, clock-skew, session health & execution-grade allowlist gate (C-02 / H-04 / H-05).
     - Never treats missing/unparseable timestamps (`signed_age is None`) as fresh.
-    - Uses an explicit allowlist of registered execution-grade broker feeds for `live_auto`
-      (unknown, empty, Yahoo, delayed, or unauthenticated sources fail closed).
+    - Uses an explicit fail-closed allowlist of registered execution-grade broker feeds for `live_auto`
+      (unknown, empty, Yahoo, delayed, unauthenticated, or missing-provenance sources fail closed).
+    - Rejects unhealthy, disconnected WS, expired-session, or source-spoofed feeds in `live_auto`.
     - Fails closed on significant future clock skew (`quote_ts > now + max_future_skew_sec`).
     - Enforces timeframe-aware maximum permissible feed latency.
     """
@@ -161,6 +162,7 @@ def _evaluate_quote_freshness(
     default_limit = _TIMEFRAME_MAX_LATENCY_SEC.get(tf_key, 30.0)
     limit_sec = float(max_quote_age_sec) if max_quote_age_sec is not None else default_limit
     src = str(quote.get("source") or "").strip().lower()
+    trusted_src = str(trusted_source or quote.get("trusted_source") or "").strip().lower()
     quality = str(quote.get("feed_quality") or quote.get("quality") or "").strip().lower()
     transport = str(quote.get("transport") or "").strip().lower()
     is_live_auto = str(exec_mode or "").strip().lower() == "live_auto"
@@ -185,10 +187,43 @@ def _evaluate_quote_freshness(
     )
     raw_exec_grade = quote.get("execution_grade")
     raw_auth = quote.get("authenticated")
-    is_allowlisted_source = bool(src) and (src in eff_allowed)
+
+    if is_live_auto:
+        if trusted_src and src != trusted_src:
+            return {
+                "fresh": False,
+                "status": "spoofed_or_mismatched_source",
+                "age_sec": round(max(0.0, signed_age), 2),
+                "max_age_sec": limit_sec,
+                "reason": (
+                    f"Quote source '{src or 'unknown'}' mismatches trusted feed provenance "
+                    f"'{trusted_src}'; blocking live automated entry (fail-closed)."
+                ),
+            }
+        unhealthy_feed = (
+            (feed_healthy is False)
+            or (quote.get("feed_healthy") is False)
+            or (quote.get("ws_connected") is False)
+            or (quote.get("session_valid") is False)
+            or (quote.get("session_expired") is True)
+        )
+        if unhealthy_feed:
+            return {
+                "fresh": False,
+                "status": "unhealthy_or_expired_feed",
+                "age_sec": round(max(0.0, signed_age), 2),
+                "max_age_sec": limit_sec,
+                "reason": (
+                    f"Live feed '{trusted_src or src or 'unknown'}' is unhealthy, disconnected, or session-expired; "
+                    "blocking live automated entry (fail-closed)."
+                ),
+            }
+
+    effective_src = trusted_src or src
+    is_allowlisted_source = bool(effective_src) and (effective_src in eff_allowed)
     is_valid_quality = quality not in _NON_EXECUTION_QUALITIES
-    explicitly_blocked = (raw_exec_grade is False) or (raw_auth is False)
-    exec_grade_ok = is_allowlisted_source and is_valid_quality and (not explicitly_blocked)
+    explicit_auth_and_grade = (raw_exec_grade is True) and (raw_auth is True)
+    exec_grade_ok = is_allowlisted_source and is_valid_quality and explicit_auth_and_grade
 
     if is_live_auto and not exec_grade_ok:
         return {
@@ -197,9 +232,10 @@ def _evaluate_quote_freshness(
             "age_sec": round(max(0.0, signed_age), 2),
             "max_age_sec": limit_sec,
             "reason": (
-                f"Feed source '{src or 'unknown'}' ({quality or 'unverified'}) is not in the execution-grade "
-                f"broker allowlist ({', '.join(sorted(eff_allowed))}); live automated entries require an "
-                "authenticated broker real-time feed."
+                f"Feed source '{effective_src or 'unknown'}' ({quality or 'unverified'}, "
+                f"auth={raw_auth!r}, exec_grade={raw_exec_grade!r}) is not a verified execution-grade "
+                f"broker feed ({', '.join(sorted(eff_allowed)) or 'none registered'}); live automated entries "
+                "require an explicitly authenticated real-time broker quote."
             ),
         }
 

@@ -37,7 +37,7 @@ jobs:
       - name: Run full unit & audit-gate test suite with coverage
         run: |
           coverage run --source=broker,core,risk,execution,deploy,backtest,screener,charges,indicators,options,baskets,discover,notifications,rules,technicals,web -m unittest discover -s tests -v
-          coverage report --skip-empty --sort=cover
+          coverage report --skip-empty --sort=cover --fail-under=55
 
   macos-compatibility:
     name: macOS Python Compatibility Gate

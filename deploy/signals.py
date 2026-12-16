@@ -8,6 +8,7 @@ candle-close indicator evaluation, and intraday square-off checks (`SignalEngine
 from __future__ import annotations
 
 import logging
+import sqlite3
 from datetime import datetime
 from typing import Any, Dict, List, Optional, Set, Tuple
 
@@ -252,6 +253,8 @@ class SignalEngine:
         *,
         now_ist: Optional[datetime] = None,
         ws_feed_age_sec: Optional[float] = None,
+        trusted_source: Optional[str] = None,
+        feed_healthy: Optional[bool] = None,
     ) -> Dict[str, Any]:
         """Evaluate live quotes for a deployment (default: completed_bar close parity with backtest)."""
         actions_taken: List[Dict[str, Any]] = []
@@ -341,6 +344,8 @@ class SignalEngine:
                 max_quote_age_sec=max_quote_age_sec,
                 now_ist=ref_now,
                 ws_feed_age_sec=ws_feed_age_sec,
+                trusted_source=trusted_source,
+                feed_healthy=feed_healthy,
             )
             quote_age = freshness["age_sec"]
             is_stale_quote = not bool(freshness["fresh"])
@@ -687,7 +692,18 @@ class SignalEngine:
                     rt["last_note"] = "Paused: all open positions exited via protection rules; monitoring stopped cleanly."
                     dirty = True
                 if dirty:
-                    self._persist_deployment_locked(rt)
+                    try:
+                        self._persist_deployment_locked(rt)
+                    except (sqlite3.Error, OSError) as db_exc:
+                        has_trade_event = any(isinstance(a, dict) and a.get("kind") == "trade" for a in actions_taken)
+                        if has_trade_event:
+                            raise
+                        rt["last_error"] = str(db_exc)
+                        logger.error(
+                            "Failed persisting non-trade deployment state for %s: %s",
+                            deployment_id,
+                            db_exc,
+                        )
 
             if stale_alert_msg and rt["exec_mode"] != "paper":
                 try:

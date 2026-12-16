@@ -130,6 +130,7 @@ def _action_metadata(act: Dict[str, Any]) -> Dict[str, Any]:
         "demerged_value",
         "spin_off_value",
         "retained_pct",
+        "post_demerger_market_value_ratio",
         "cost_of_acquisition_pct",
         "explicit_adjustment_factor",
     ):
@@ -187,7 +188,7 @@ def _action_has_effective_adjustment(act: Dict[str, Any]) -> bool:
             return True
         return _has_verified_explicit_factor(act, meta) is not None
     if act_type == "demerger":
-        if _parse_optional_float(meta.get("retained_pct") or meta.get("cost_of_acquisition_pct")) is not None:
+        if _parse_optional_float(meta.get("retained_pct") or meta.get("post_demerger_market_value_ratio")) is not None:
             return True
         if _parse_optional_float(meta.get("demerged_value") or meta.get("spin_off_value")) is not None:
             return True
@@ -203,18 +204,20 @@ def apply_corporate_actions(
     """
     Apply backward-looking corporate action adjustments to chronological OHLCV bars.
 
-    Action-specific formulas (H-02):
+    Action-specific formulas (H-01 / H-02):
     - `split` / `bonus`: divide pre-ex OHLC by `ratio`, multiply volume by `ratio`.
     - `rights`: compute Theoretical Ex-Rights Price (TERP) from `subscription_price`
       and entitlement ratio (`rights_ratio` / `entitlement_ratio` or
       `new_shares`/`existing_shares`), or apply an explicitly verified
-      `adjustment_factor` in `(0, 1)`. Scales pre-ex OHLC by `factor` and volume
-      by `1 / factor`. Rejects underspecified rights records (never applies raw
-      split-ratio scaling).
-    - `demerger`: apply valuation/cost-of-acquisition adjustment from `retained_pct`
-      (`cost_of_acquisition_pct`), `demerged_value` (`spin_off_value`), or an
-      explicitly verified `adjustment_factor` in `(0, 1)`. Scales pre-ex OHLC by
-      `factor` and NEVER scales volume. Rejects underspecified demerger records.
+      `adjustment_factor` in `(0, 1)`. Scales pre-ex OHLC by `factor` and scales
+      historical volume by `1 / factor` to preserve pre-ex notional turnover (`price * volume`)
+      continuity rather than attempting to restate post-rights issued share counts.
+      Rejects underspecified rights records (never applies raw split-ratio scaling).
+    - `demerger`: apply market-price adjustment from economic `retained_pct`
+      (`post_demerger_market_value_ratio`), `demerged_value` (`spin_off_value`), or an
+      explicitly verified `adjustment_factor` in `(0, 1)`. Rejects tax/book-basis-only
+      `cost_of_acquisition_pct` (Section 49(2C) cost allocation != market price retention)
+      and underspecified demerger records. Scales pre-ex OHLC by `factor` and NEVER scales volume.
     - `dividend`: applied only in `total_return` mode as
       `(prev_close - dividend_amount) / prev_close` without volume scaling.
     - Unsupported action types (e.g. `other` or unknown) raise `ValueError` in
@@ -295,6 +298,7 @@ def apply_corporate_actions(
                     raise ValueError(
                         f"Computed TERP price factor ({price_factor:.6f}) for rights issue on {ex_date} is out of (0, 1)."
                     )
+                # Preserve approximate pre-ex notional turnover (adjusted_price * adjusted_volume == raw notional)
                 vol_factor = 1.0 / price_factor
             elif explicit_factor is not None:
                 price_factor = explicit_factor
@@ -306,9 +310,9 @@ def apply_corporate_actions(
                     "or an explicitly verified 'adjustment_factor' in (0, 1)."
                 )
         elif act_type == "demerger":
-            retained_pct = _parse_optional_float(
-                meta.get("retained_pct") if meta.get("retained_pct") not in (None, "") else meta.get("cost_of_acquisition_pct")
-            )
+            retained_pct = _parse_optional_float(meta.get("retained_pct"))
+            mv_ratio = _parse_optional_float(meta.get("post_demerger_market_value_ratio"))
+            tax_coa_pct = _parse_optional_float(meta.get("cost_of_acquisition_pct"))
             demerged_val = _parse_optional_float(
                 meta.get("demerged_value") if meta.get("demerged_value") not in (None, "") else meta.get("spin_off_value")
             )
@@ -320,6 +324,12 @@ def apply_corporate_actions(
                         f"Demerger on {ex_date} requires retained_pct in (0, 100), got {retained_pct}."
                     )
                 price_factor = retained_pct / 100.0
+            elif mv_ratio is not None:
+                if not (0.0 < mv_ratio < 1.0):
+                    raise ValueError(
+                        f"Demerger on {ex_date} requires post_demerger_market_value_ratio in (0, 1), got {mv_ratio}."
+                    )
+                price_factor = mv_ratio
             elif demerged_val is not None:
                 prev_close = _prev_close_before(ordered, ex_date)
                 if prev_close <= 0 or not (0.0 < demerged_val < prev_close):
@@ -330,10 +340,18 @@ def apply_corporate_actions(
                 price_factor = (prev_close - demerged_val) / prev_close
             elif explicit_factor is not None:
                 price_factor = explicit_factor
+            elif tax_coa_pct is not None:
+                raise ValueError(
+                    f"Demerger on {ex_date} supplied only tax 'cost_of_acquisition_pct' ({tax_coa_pct}%), "
+                    "which is statutory cost-basis apportionment and does not equal post-demerger market price "
+                    "retention. Provide economic 'retained_pct', 'post_demerger_market_value_ratio', "
+                    "'demerged_value', or an explicitly verified 'adjustment_factor' in (0, 1)."
+                )
             else:
                 raise ValueError(
                     f"Demerger on {ex_date} cannot be adjusted using split-ratio math. "
-                    "Provide 'demerged_value', 'retained_pct', or an explicitly verified 'adjustment_factor' in (0, 1)."
+                    "Provide economic 'demerged_value', 'retained_pct' / 'post_demerger_market_value_ratio', "
+                    "or an explicitly verified 'adjustment_factor' in (0, 1)."
                 )
             # Parent share count does not multiply in a demerger -> NEVER scale volume.
             vol_factor = 1.0

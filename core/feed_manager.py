@@ -144,6 +144,7 @@ def _fetch_one_yahoo_quote(sub: Dict[str, str], timeout: float = 4.0) -> Optiona
             "ask": None,
             "source": "yfinance",
             "transport": "unsupported_fno",
+            "authenticated": False,
             "execution_grade": False,
             "feed_quality": "unsupported",
             "source_timestamp_ist": None,
@@ -238,6 +239,7 @@ def _fetch_one_yahoo_quote(sub: Dict[str, str], timeout: float = 4.0) -> Optiona
         "ask": None,
         "source": "yfinance",
         "transport": "delayed_daily_chart",
+        "authenticated": False,
         "execution_grade": False,
         "feed_quality": "delayed_daily",
         "source_timestamp_ist": source_ts_ist,
@@ -674,8 +676,11 @@ def _fetch_live_quotes_upstox(symbols: List[Any], timeout: float = 4.5) -> Dict[
             "depth": depth_payload,
             "depth_levels": depth_payload["depth_levels"] if depth_payload else 0,
             "source": "upstox",
+            "trusted_source": "upstox",
             "transport": transport_used,
+            "authenticated": True,
             "execution_grade": True,
+            "feed_healthy": True,
             "feed_quality": "exchange_realtime",
             "source_timestamp_ist": source_ts,
             "timestamp_is_eod": ts_is_eod,
@@ -858,8 +863,11 @@ def _fetch_live_quotes_zerodha(symbols: List[Any], timeout: float = 4.5) -> Dict
             "depth": depth_payload,
             "depth_levels": depth_payload["depth_levels"] if depth_payload else 0,
             "source": "zerodha",
+            "trusted_source": "zerodha",
             "transport": "kiteticker+quote",
+            "authenticated": True,
             "execution_grade": True,
+            "feed_healthy": True,
             "feed_quality": "exchange_realtime",
             "source_timestamp_ist": z_source_ts,
             "timestamp_is_eod": z_ts_is_eod,
@@ -1727,16 +1735,26 @@ class HotStandbyFeedManager:
                     last_age = ws_st.get("last_tick_age_sec")
                     # When Nifty 500 WS hub is active and connected, ALWAYS serve WS cache (0 REST calls!)
                     if ws_quotes or (hub_active and not extra_subs) or (last_age is not None and float(last_age) < 90.0):
+                        stamped_ws = {
+                            k: {
+                                **v,
+                                "trusted_source": fid,
+                                "feed_healthy": True,
+                            }
+                            for k, v in (ws_quotes or {}).items()
+                        }
                         return {
                             "ok": True,
                             "active_feed": fid,
+                            "trusted_source": fid,
+                            "feed_healthy": True,
                             "transport": "broker_websocket",
                             "ws_connected": True,
                             "ws_last_tick_age_sec": float(last_age) if last_age is not None else 0.0,
                             "latency_ms": ws_lat if ws_lat is not None else 0.0,
                             "total_batch_ms": ws_lat if ws_lat is not None else 0.0,
                             "batch_count": 0,
-                            "quotes": ws_quotes,
+                            "quotes": stamped_ws,
                             "ts_ist": datetime.now(tz=IST_TZ).isoformat(timespec="seconds"),
                         }
 
@@ -1785,7 +1803,17 @@ class HotStandbyFeedManager:
                     for k, q in chunk_res.items():
                         q_sym = str(q.get("symbol") or k).strip().upper()
                         if q_sym:
-                            merged_quotes[q_sym] = {**q, "symbol": q_sym, "source": q.get("source") or fid}
+                            q_out = {
+                                **q,
+                                "symbol": q_sym,
+                                "source": "yfinance" if fid == "yfinance" else (q.get("source") or fid),
+                                "trusted_source": fid,
+                                "feed_healthy": True,
+                            }
+                            if fid == "yfinance":
+                                q_out["authenticated"] = False
+                                q_out["execution_grade"] = False
+                            merged_quotes[q_sym] = q_out
                 if not merged_quotes:
                     raise RuntimeError(f"{fid} returned empty quote snapshot")
                 total_elapsed_ms = round((time.perf_counter() - started) * 1000.0, 1)
@@ -1793,6 +1821,8 @@ class HotStandbyFeedManager:
                 result_payload = {
                     "ok": True,
                     "active_feed": fid,
+                    "trusted_source": fid,
+                    "feed_healthy": True,
                     "transport": "rest_fallback" if self._broker_ws.supports(fid) else "http_poll",
                     "latency_ms": per_req_ms,
                     "total_batch_ms": total_elapsed_ms,
@@ -1817,6 +1847,8 @@ class HotStandbyFeedManager:
                     if stale is not None:
                         return {
                             **stale[1],
+                            "trusted_source": fid,
+                            "feed_healthy": False,
                             "transport": "rest_rate_limited_cache",
                             "batch_count": 0,
                             "throttled": True,

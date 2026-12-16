@@ -791,6 +791,7 @@ padding:8px;
             "ltp": 1120.5,
             "source": "upstox",
             "transport": "broker_websocket",
+            "authenticated": True,
             "execution_grade": True,
             "source_timestamp_ist": quiet_ltt,
             "ts_ist": quiet_ltt,

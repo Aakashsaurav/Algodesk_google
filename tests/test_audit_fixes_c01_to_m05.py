@@ -428,21 +428,24 @@ class TestAuditFixesC01ToM05(unittest.TestCase):
         now = datetime.now(tz=IST_TZ)
         fresh_ts = (now - timedelta(seconds=1)).isoformat()
 
-        # Unknown / empty / yfinance / unauthenticated sources must fail closed in live_auto
+        # Unknown / empty / yfinance / unauthenticated / missing-provenance sources must fail closed in live_auto
         for bad_q in (
             {"ltp": 100.0, "timestamp": fresh_ts, "source": "custom_scraper"},
             {"ltp": 100.0, "timestamp": fresh_ts, "source": ""},
             {"ltp": 100.0, "timestamp": fresh_ts, "source": "yfinance"},
-            {"ltp": 100.0, "timestamp": fresh_ts, "source": "upstox", "authenticated": False},
-            {"ltp": 100.0, "timestamp": fresh_ts, "source": "upstox", "quality": "delayed"},
+            {"ltp": 100.0, "timestamp": fresh_ts, "source": "upstox"},
+            {"ltp": 100.0, "timestamp": fresh_ts, "source": "upstox", "authenticated": True},
+            {"ltp": 100.0, "timestamp": fresh_ts, "source": "upstox", "execution_grade": True},
+            {"ltp": 100.0, "timestamp": fresh_ts, "source": "upstox", "authenticated": False, "execution_grade": True},
+            {"ltp": 100.0, "timestamp": fresh_ts, "source": "upstox", "authenticated": True, "execution_grade": True, "quality": "delayed"},
         ):
             res = _evaluate_quote_freshness(bad_q, exec_mode="live_auto", now_ist=now)
             self.assertFalse(res["fresh"], f"Expected rejection for {bad_q}, got {res}")
             self.assertEqual(res["status"], "delayed_non_execution_grade")
 
-        # Allowlisted authenticated broker feed with fresh timestamp passes
+        # Allowlisted authenticated & execution_grade broker feed with fresh timestamp passes
         ok_res = _evaluate_quote_freshness(
-            {"ltp": 100.0, "timestamp": fresh_ts, "source": "upstox", "authenticated": True},
+            {"ltp": 100.0, "timestamp": fresh_ts, "source": "upstox", "authenticated": True, "execution_grade": True},
             exec_mode="live_auto",
             now_ist=now,
         )
@@ -452,7 +455,7 @@ class TestAuditFixesC01ToM05(unittest.TestCase):
         # H-05: Future timestamp beyond 10s skew fails closed
         future_ts = (now + timedelta(seconds=30)).isoformat()
         skew_res = _evaluate_quote_freshness(
-            {"ltp": 100.0, "timestamp": future_ts, "source": "upstox"},
+            {"ltp": 100.0, "timestamp": future_ts, "source": "upstox", "authenticated": True, "execution_grade": True},
             exec_mode="live_auto",
             now_ist=now,
         )
@@ -462,7 +465,7 @@ class TestAuditFixesC01ToM05(unittest.TestCase):
         # Small NTP jitter (<= 10s ahead) is tolerated
         jitter_ts = (now + timedelta(seconds=3)).isoformat()
         jitter_res = _evaluate_quote_freshness(
-            {"ltp": 100.0, "timestamp": jitter_ts, "source": "zerodha"},
+            {"ltp": 100.0, "timestamp": jitter_ts, "source": "zerodha", "authenticated": True, "execution_grade": True},
             exec_mode="live_auto",
             now_ist=now,
         )
@@ -512,11 +515,15 @@ class TestAuditFixesC01ToM05(unittest.TestCase):
 
             diag = res["overfitting_diagnostics"]
             self.assertIn("deflated_sharpe_ratio", diag)
-            self.assertIn("pbo_estimate", diag)
+            self.assertIn("oos_rank_degradation", diag)
+            self.assertNotIn("pbo_estimate", diag)
             self.assertGreaterEqual(diag["deflated_sharpe_ratio"], 0.0)
             self.assertLessEqual(diag["deflated_sharpe_ratio"], 1.0)
-            self.assertGreaterEqual(diag["pbo_estimate"], 0.0)
-            self.assertLessEqual(diag["pbo_estimate"], 1.0)
+            self.assertGreaterEqual(diag["oos_rank_degradation"], 0.0)
+            self.assertLessEqual(diag["oos_rank_degradation"], 1.0)
+            if diag.get("cscv_pbo") is not None:
+                self.assertGreaterEqual(diag["cscv_pbo"], 0.0)
+                self.assertLessEqual(diag["cscv_pbo"], 1.0)
 
             # H-08: Monte Carlo explicitly flags non-forecast stress assumptions
             mc = run_monte_carlo_stress_test(

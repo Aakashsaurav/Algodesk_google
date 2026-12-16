@@ -25,14 +25,18 @@ Key Quant Features:
 from __future__ import annotations
 
 import copy
+import hashlib
 import itertools
+import json
 import math
+import os
 import random
 import re
 import threading
 import time
 import uuid
 from datetime import date, datetime, timedelta
+from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 from backtest.portfolio import PortfolioBacktestEngine, portfolio_backtest_engine
@@ -767,6 +771,260 @@ def _split_dates_three_way(
     )
 
 
+class _HoldoutGovernanceStore:
+    """
+    C-03: Persistent file-backed registry tracking untouched final holdout evaluations.
+    Prevents silent repeat-peeking/overfitting against the same final holdout window
+    across optimization runs unless the caller explicitly opts in with
+    `allow_holdout_reuse=True` (which flags the holdout as compromised).
+    """
+
+    def __init__(self, registry_path: Optional[Path] = None) -> None:
+        self._path = Path(registry_path) if registry_path is not None else (config.DATA_DIR / "optimizer_holdout_registry.json")
+        self._lock = threading.RLock()
+
+    @staticmethod
+    def build_key(
+        *,
+        strategy_id: str,
+        exchange: str,
+        timeframe: str,
+        oos_symbols: Sequence[str],
+        final_test_from: str,
+        final_test_to: str,
+    ) -> str:
+        payload = {
+            "strategy": str(strategy_id or "").strip().lower(),
+            "exchange": str(exchange or "NSE").strip().upper(),
+            "timeframe": str(timeframe or "1day").strip().lower(),
+            "oos_symbols": sorted({str(s).strip().upper() for s in oos_symbols if str(s).strip()}),
+            "final_test_from": str(final_test_from or "")[:10],
+            "final_test_to": str(final_test_to or "")[:10],
+        }
+        raw = json.dumps(payload, sort_keys=True, separators=(",", ":"))
+        return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:32]
+
+    def _load_locked(self) -> Dict[str, Any]:
+        if not self._path.exists():
+            return {}
+        try:
+            data = json.loads(self._path.read_text(encoding="utf-8"))
+            return data if isinstance(data, dict) else {}
+        except Exception:
+            return {}
+
+    def _save_locked(self, data: Dict[str, Any]) -> None:
+        self._path.parent.mkdir(parents=True, exist_ok=True)
+        tmp_path = self._path.with_name(f"{self._path.name}.{os.getpid()}.tmp")
+        tmp_path.write_text(json.dumps(data, indent=2, sort_keys=True), encoding="utf-8")
+        os.replace(tmp_path, self._path)
+
+    def get_record(self, holdout_key: str) -> Optional[Dict[str, Any]]:
+        with self._lock:
+            data = self._load_locked()
+            rec = data.get(holdout_key)
+            return dict(rec) if isinstance(rec, dict) else None
+
+    def record_reveal(
+        self,
+        holdout_key: str,
+        *,
+        opt_id: str,
+        strategy_id: str,
+        exchange: str,
+        timeframe: str,
+        oos_symbols: Sequence[str],
+        final_test_from: str,
+        final_test_to: str,
+        selected_trial_id: Optional[int],
+    ) -> Dict[str, Any]:
+        now_ist = datetime.now(tz=IST_TZ).isoformat(timespec="seconds")
+        with self._lock:
+            data = self._load_locked()
+            existing = data.get(holdout_key)
+            prev_count = int(existing.get("reveal_count", 0)) if isinstance(existing, dict) else 0
+            first_at = str(existing.get("first_revealed_at_ist") or now_ist) if isinstance(existing, dict) else now_ist
+            first_opt = str(existing.get("first_opt_id") or opt_id) if isinstance(existing, dict) else opt_id
+            rec = {
+                "holdout_key": holdout_key,
+                "strategy": str(strategy_id or ""),
+                "exchange": str(exchange or "NSE"),
+                "timeframe": str(timeframe or "1day"),
+                "oos_symbols": sorted({str(s).strip().upper() for s in oos_symbols if str(s).strip()}),
+                "final_test_from": str(final_test_from or "")[:10],
+                "final_test_to": str(final_test_to or "")[:10],
+                "reveal_count": prev_count + 1,
+                "first_opt_id": first_opt,
+                "last_opt_id": opt_id,
+                "first_revealed_at_ist": first_at,
+                "last_revealed_at_ist": now_ist,
+                "last_selected_trial_id": selected_trial_id,
+            }
+            data[holdout_key] = rec
+            self._save_locked(data)
+            return dict(rec)
+
+
+def _extract_daily_returns(equity_curve: Any) -> Dict[str, float]:
+    """
+    Convert a trial `equity_curve` into chronological `{YYYY-MM-DD: simple_return}`
+    using end-of-day equity values so returns align cleanly across trials for CSCV & DSR.
+    """
+    if not isinstance(equity_curve, list) or len(equity_curve) < 2:
+        return {}
+    by_date: Dict[str, float] = {}
+    for pt in equity_curve:
+        if not isinstance(pt, dict):
+            continue
+        dt_str = str(pt.get("date") or pt.get("ts_ist") or "").strip()[:10]
+        eq = _safe_float(pt.get("equity"), 0.0)
+        if len(dt_str) == 10 and eq > 0.0:
+            by_date[dt_str] = eq
+    if len(by_date) < 3:
+        return {}
+    sorted_days = sorted(by_date.keys())
+    rets: Dict[str, float] = {}
+    for i in range(1, len(sorted_days)):
+        prev_eq = by_date[sorted_days[i - 1]]
+        cur_eq = by_date[sorted_days[i]]
+        if prev_eq > 0.0:
+            rets[sorted_days[i]] = (cur_eq - prev_eq) / prev_eq
+    return rets
+
+
+def _compute_return_moments(returns: Sequence[float]) -> Optional[Tuple[int, float, float]]:
+    """
+    Compute `(n, skewness_gamma3, pearson_kurtosis_gamma4)` for a return series.
+    Returns None when variance is near zero or sample count < 10.
+    """
+    vals = [float(r) for r in returns if math.isfinite(float(r))]
+    n = len(vals)
+    if n < 10:
+        return None
+    mean = sum(vals) / float(n)
+    diffs = [v - mean for v in vals]
+    m2 = sum(d * d for d in diffs) / float(n)
+    if m2 <= 1e-18:
+        return (n, 0.0, 3.0)
+    sd = math.sqrt(m2)
+    m3 = sum(d * d * d for d in diffs) / float(n)
+    m4 = sum(d * d * d * d for d in diffs) / float(n)
+    skew = m3 / (sd ** 3)
+    kurt = max(1.0 + skew * skew, m4 / (m2 * m2))
+    return (n, skew, kurt)
+
+
+def _compute_cscv_pbo(
+    trial_returns: Sequence[Dict[str, float]],
+    *,
+    max_slices: int = 8,
+) -> Optional[Dict[str, Any]]:
+    """
+    C-04: Combinatorially Symmetric Cross-Validation (CSCV) Probability of Backtest Overfitting
+    per Bailey, Borwein, López de Prado & Zhu (2015).
+
+    Requires >= 4 trials sharing >= 24 aligned return dates. Partitions the aligned T dates
+    into an even number S of contiguous sub-periods (S in {8, 6, 4}), enumerates every C(S, S/2)
+    symmetric IS/OOS split, identifies the IS Sharpe-maximizing trial n*, and measures how
+    often n* ranks at or below the OOS median (logit <= 0).
+    """
+    valid_maps = [m for m in trial_returns if isinstance(m, dict) and len(m) >= 24]
+    if len(valid_maps) < 4:
+        return None
+    common_dates = sorted(set.intersection(*(set(m.keys()) for m in valid_maps)))
+    t_len = len(common_dates)
+    if t_len < 24:
+        return None
+
+    s_count = 8 if t_len >= 64 else (6 if t_len >= 36 else 4)
+    if max_slices in {4, 6, 8}:
+        s_count = min(s_count, int(max_slices))
+    if s_count < 4 or s_count % 2 != 0:
+        s_count = 4
+
+    n_trials = len(valid_maps)
+    aligned_rows: List[List[float]] = [
+        [float(m[d]) for d in common_dates]
+        for m in valid_maps
+    ]
+
+    # Partition common_dates cleanly into s_count equal-length (off by at most 1) contiguous slices
+    base_len, rem = divmod(t_len, s_count)
+    slice_bounds: List[Tuple[int, int]] = []
+    pos = 0
+    for s_idx in range(s_count):
+        step = base_len + (1 if s_idx < rem else 0)
+        slice_bounds.append((pos, pos + step))
+        pos += step
+
+    # Precompute sufficient statistics (sum, sum_sq, count) per (slice, trial) -> O(1) Sharpe per split
+    slice_sum: List[List[float]] = []
+    slice_sq: List[List[float]] = []
+    slice_cnt: List[int] = []
+    for lo, hi in slice_bounds:
+        cnt = hi - lo
+        sums = [sum(row[lo:hi]) for row in aligned_rows]
+        sqs = [sum(x * x for x in row[lo:hi]) for row in aligned_rows]
+        slice_sum.append(sums)
+        slice_sq.append(sqs)
+        slice_cnt.append(cnt)
+
+    def _split_sharpes(slice_indices: Sequence[int]) -> List[float]:
+        cnt = sum(slice_cnt[si] for si in slice_indices)
+        if cnt < 2:
+            return [0.0] * n_trials
+        inv_cnt = 1.0 / float(cnt)
+        srs: List[float] = []
+        for tr_i in range(n_trials):
+            s_val = sum(slice_sum[si][tr_i] for si in slice_indices)
+            sq_val = sum(slice_sq[si][tr_i] for si in slice_indices)
+            mean = s_val * inv_cnt
+            var = max(0.0, sq_val * inv_cnt - mean * mean)
+            # Sample std correction
+            var_sample = var * (float(cnt) / float(cnt - 1))
+            if var_sample <= 1e-18:
+                srs.append(0.0 if abs(mean) <= 1e-12 else (10.0 if mean > 0 else -10.0))
+            else:
+                srs.append((mean / math.sqrt(var_sample)) * math.sqrt(252.0))
+        return srs
+
+    all_slice_ids = set(range(s_count))
+    logits: List[float] = []
+    underperform_count = 0
+    for is_combo in itertools.combinations(range(s_count), s_count // 2):
+        oos_combo = tuple(sorted(all_slice_ids - set(is_combo)))
+        is_srs = _split_sharpes(is_combo)
+        oos_srs = _split_sharpes(oos_combo)
+        best_idx = max(range(n_trials), key=lambda i: is_srs[i])
+        target_oos = oos_srs[best_idx]
+        # Mid-rank in OOS performance (1 = worst, N = best)
+        less = sum(1 for v in oos_srs if v < target_oos - 1e-12)
+        equal = sum(1 for v in oos_srs if abs(v - target_oos) <= 1e-12)
+        rank = less + 0.5 * (equal + 1.0)
+        omega = max(1e-4, min(1.0 - 1e-4, rank / float(n_trials + 1)))
+        logit = math.log(omega / (1.0 - omega))
+        logits.append(logit)
+        if logit <= 0.0:
+            underperform_count += 1
+
+    if not logits:
+        return None
+    sorted_logits = sorted(logits)
+    mid = len(sorted_logits) // 2
+    median_logit = (
+        sorted_logits[mid]
+        if len(sorted_logits) % 2 == 1
+        else 0.5 * (sorted_logits[mid - 1] + sorted_logits[mid])
+    )
+    return {
+        "cscv_pbo": round(underperform_count / float(len(logits)), 4),
+        "cscv_slices": s_count,
+        "cscv_combinations": len(logits),
+        "cscv_aligned_bars": t_len,
+        "cscv_median_logit": round(median_logit, 4),
+    }
+
+
 def _compute_multiple_testing_diagnostics(
     *,
     trials: Sequence[Dict[str, Any]],
@@ -774,10 +1032,17 @@ def _compute_multiple_testing_diagnostics(
     best_trial: Optional[Dict[str, Any]],
     sample_days: int,
     wf_folds: Optional[Sequence[Dict[str, Any]]] = None,
+    trial_returns: Optional[Dict[int, Dict[str, float]]] = None,
+    best_returns: Optional[Sequence[float]] = None,
 ) -> Dict[str, Any]:
     """
-    Compute Deflated Sharpe Ratio (DSR) and Probability of Backtest Overfitting
-    (PBO) diagnostics to flag multiple-testing / data-snooping risk (H-06).
+    Compute Deflated Sharpe Ratio (DSR) and Overfitting Diagnostics (C-04 / H-06):
+    - Bailey & López de Prado (2014) DSR using empirical skewness (gamma_3) &
+      Pearson kurtosis (gamma_4) when return series are available (with Gaussian fallback).
+    - True Combinatorially Symmetric Cross-Validation (CSCV) `cscv_pbo` over aligned
+      trial return streams when >= 4 trials share >= 24 bars.
+    - Honestly named rank/fold degradation heuristic (`oos_rank_degradation`) alongside
+      or in fallback for CSCV.
     """
     n_trials = max(1, len(trials))
     sharpes = [_safe_float((t.get("is_metrics") or {}).get("sharpe_ratio"), 0.0) for t in trials]
@@ -811,22 +1076,43 @@ def _compute_multiple_testing_diagnostics(
         oos_srs = [_safe_float((f.get("oos_metrics") or {}).get("sharpe_ratio"), 0.0) for f in wf_folds]
         obs_sr = sum(oos_srs) / float(len(oos_srs)) if oos_srs else 0.0
 
-    obs_n = max(2, int(sample_days or 2))
-    denom = math.sqrt(max(1e-6, 1.0 + 0.5 * obs_sr * obs_sr))
-    z_dsr = ((obs_sr - expected_max_sr_null) * math.sqrt(float(obs_n - 1))) / denom
-    dsr = round(max(0.0, min(1.0, _norm_cdf(z_dsr))), 4)
+    # Annualized Sharpe -> single-period Sharpe conversion so sqrt(T - 1) and moments match Bailey-López de Prado (2014)
+    ann_factor = 252.0
+    moments = _compute_return_moments(best_returns) if best_returns else None
+    obs_n = max(2, int(moments[0] if moments is not None else (sample_days or 2)))
+    sr_per_bar = obs_sr / math.sqrt(ann_factor)
+    sr0_per_bar = expected_max_sr_null / math.sqrt(ann_factor)
 
-    # PBO / rank-degradation estimate
-    pbo_method = "oos_rank_degradation"
+    # Gaussian DSR baseline (gamma_3 = 0, gamma_4 = 3)
+    gauss_denom = math.sqrt(max(1e-6, 1.0 + 0.5 * sr_per_bar * sr_per_bar))
+    z_dsr_gauss = ((sr_per_bar - sr0_per_bar) * math.sqrt(float(obs_n - 1))) / gauss_denom
+    dsr_gauss = round(max(0.0, min(1.0, _norm_cdf(z_dsr_gauss))), 4)
+
+    if moments is not None:
+        _, skew_val, kurt_val = moments
+        var_term = 1.0 - skew_val * sr_per_bar + ((kurt_val - 1.0) / 4.0) * (sr_per_bar * sr_per_bar)
+        ng_denom = math.sqrt(max(1e-6, var_term))
+        z_dsr = ((sr_per_bar - sr0_per_bar) * math.sqrt(float(obs_n - 1))) / ng_denom
+        dsr = round(max(0.0, min(1.0, _norm_cdf(z_dsr))), 4)
+        dsr_method = "bailey_lopez_de_prado_non_gaussian"
+        excess_kurt = round(kurt_val - 3.0, 4)
+        skew_out: Optional[float] = round(skew_val, 4)
+    else:
+        dsr = dsr_gauss
+        dsr_method = "gaussian_approx_no_return_series"
+        excess_kurt = None
+        skew_out = None
+
+    # Honestly named IS->OOS rank/fold degradation heuristic (never misrepresented as true CSCV PBO)
     if wf_folds:
-        pbo_method = "walk_forward_fold_degradation"
         degraded = sum(
             1
             for f in wf_folds
             if _safe_float((f.get("oos_metrics") or {}).get("total_return_pct"), 0.0) <= 0.0
             or _safe_float(f.get("fold_wfe_pct"), 0.0) < 25.0
         )
-        pbo = round(degraded / float(max(1, len(wf_folds))), 4)
+        oos_rank_degradation = round(degraded / float(max(1, len(wf_folds))), 4)
+        heuristic_method = "walk_forward_fold_degradation_heuristic"
     else:
         valid_oos = [t for t in oos_trials if isinstance(t.get("oos_metrics"), dict)]
         if len(valid_oos) >= 2:
@@ -845,32 +1131,44 @@ def _compute_multiple_testing_diagnostics(
                     and _safe_float(t["oos_metrics"].get("total_return_pct"), 0.0) <= 0
                 )
             )
-            pbo = round(underperforming / float(top_half_n), 4)
+            oos_rank_degradation = round(underperforming / float(top_half_n), 4)
         elif len(valid_oos) == 1:
             t0 = valid_oos[0]
             oos_ret = _safe_float(t0["oos_metrics"].get("total_return_pct"), 0.0)
-            pbo = 0.0 if oos_ret > 0 else 1.0
+            oos_rank_degradation = 0.0 if oos_ret > 0 else 1.0
         else:
-            pbo = 1.0 if n_trials > 1 else 0.5
+            oos_rank_degradation = 1.0 if n_trials > 1 else 0.5
+        heuristic_method = "oos_rank_degradation_heuristic"
 
-    if dsr < 0.50 or pbo >= 0.50 or (n_trials >= 50 and dsr < 0.70):
+    # True Combinatorially Symmetric Cross-Validation (CSCV) PBO when aligned return streams exist
+    cscv_info: Optional[Dict[str, Any]] = None
+    if not wf_folds and trial_returns:
+        ret_list = [trial_returns[t["trial_id"]] for t in trials if t.get("trial_id") in trial_returns]
+        cscv_info = _compute_cscv_pbo(ret_list)
+
+    cscv_pbo: Optional[float] = cscv_info["cscv_pbo"] if cscv_info else None
+    eff_pbo = cscv_pbo if cscv_pbo is not None else oos_rank_degradation
+    pbo_method = "cscv_combinatorial_pbo" if cscv_pbo is not None else heuristic_method
+
+    if dsr < 0.50 or eff_pbo >= 0.50 or (n_trials >= 50 and dsr < 0.70):
         risk_level = "high"
-    elif dsr < 0.75 or pbo >= 0.30 or n_trials >= 25:
+    elif dsr < 0.75 or eff_pbo >= 0.30 or n_trials >= 25:
         risk_level = "moderate"
     else:
         risk_level = "low"
 
     warning: Optional[str] = None
+    pbo_label = f"CSCV PBO={cscv_pbo:.2f}" if cscv_pbo is not None else f"OOS rank-degradation={oos_rank_degradation:.2f}"
     if risk_level == "high":
         warning = (
             f"High multiple-testing / overfitting risk across {n_trials} trials "
-            f"(DSR={dsr:.2f}, PBO={pbo:.2f}, null max Sharpe={expected_max_sr_null:.2f}). "
+            f"(DSR={dsr:.2f}, {pbo_label}, null max Sharpe={expected_max_sr_null:.2f}). "
             "Validate on an untouched final holdout before trusting this parameter set."
         )
     elif risk_level == "moderate":
         warning = (
             f"Moderate selection-bias risk across {n_trials} trials "
-            f"(DSR={dsr:.2f}, PBO={pbo:.2f}). Prefer broader parameter plateaus and untouched holdout checks."
+            f"(DSR={dsr:.2f}, {pbo_label}). Prefer broader parameter plateaus and untouched holdout checks."
         )
 
     return {
@@ -879,7 +1177,16 @@ def _compute_multiple_testing_diagnostics(
         "trial_sharpe_std": round(sr_std, 4),
         "expected_max_sharpe_null": round(expected_max_sr_null, 4),
         "deflated_sharpe_ratio": dsr,
-        "pbo_estimate": pbo,
+        "dsr_method": dsr_method,
+        "dsr_gaussian_approx": dsr_gauss,
+        "return_skewness": skew_out,
+        "return_excess_kurtosis": excess_kurt,
+        "sample_observations": obs_n,
+        "cscv_pbo": cscv_pbo,
+        "cscv_slices": cscv_info["cscv_slices"] if cscv_info else None,
+        "cscv_combinations": cscv_info["cscv_combinations"] if cscv_info else None,
+        "cscv_median_logit": cscv_info["cscv_median_logit"] if cscv_info else None,
+        "oos_rank_degradation": oos_rank_degradation,
         "pbo_method": pbo_method,
         "multiple_testing_risk": risk_level,
         "warning": warning,
@@ -1528,8 +1835,18 @@ def _build_walk_forward_windows(
 class BacktestOptimizer:
     """Orchestrates fast in-memory parameter optimization with IS/OOS & Walk-Forward validation."""
 
-    def __init__(self, engine: Optional[PortfolioBacktestEngine] = None) -> None:
+    def __init__(
+        self,
+        engine: Optional[PortfolioBacktestEngine] = None,
+        holdout_registry_file: Optional[Path] = None,
+    ) -> None:
         self._engine = engine or portfolio_backtest_engine
+        if holdout_registry_file is not None:
+            self._holdout_registry_file = Path(holdout_registry_file)
+        elif engine is not None and getattr(engine, "_runs_file", None) is not None:
+            self._holdout_registry_file = Path(engine._runs_file).parent / "optimizer_holdout_registry.json"
+        else:
+            self._holdout_registry_file = config.DATA_DIR / "optimizer_holdout_registry.json"
 
     def _preload_bars(
         self,
@@ -1712,6 +2029,8 @@ class BacktestOptimizer:
         validation_mode: str = "date_split",
         train_ratio: float = 0.70,
         final_test_pct: float = 0.0,
+        allow_holdout_reuse: bool = False,
+        holdout_registry_file: Optional[Path] = None,
         wf_folds: int = 4,
         wf_mode: str = "rolling",
         objective: str = "calmar",
@@ -2323,6 +2642,8 @@ class BacktestOptimizer:
         total_steps = n_is_trials + eff_top_k + (1 if final_test_from else 0)
         trials: List[Dict[str, Any]] = []
         is_trades_by_trial_id: Dict[int, List[Dict[str, Any]]] = {}
+        is_returns_by_trial_id: Dict[int, Dict[str, float]] = {}
+        oos_returns_by_trial_id: Dict[int, Dict[str, float]] = {}
         bayesian_history: List[Dict[str, Any]] = []
 
         if is_bayes:
@@ -2342,6 +2663,7 @@ class BacktestOptimizer:
                         f"Bayesian TPE trial {idx + 1}/{n_is_trials} ({phase})...",
                     )
                 res_trades: List[Dict[str, Any]] = []
+                res_daily_rets: Dict[str, float] = {}
                 try:
                     res = self._eval_once(
                         candidate=cand,
@@ -2353,6 +2675,7 @@ class BacktestOptimizer:
                         cancel_event=cancel_event,
                     )
                     res_trades = _extract_mc_trades(res.get("trades"), max_items=500)
+                    res_daily_rets = _extract_daily_returns(res.get("equity_curve"))
                     scored = score_backtest_result(
                         res,
                         objective=eff_obj,
@@ -2393,6 +2716,8 @@ class BacktestOptimizer:
                 )
                 tid = idx + 1
                 is_trades_by_trial_id[tid] = res_trades
+                if res_daily_rets:
+                    is_returns_by_trial_id[tid] = res_daily_rets
                 trials.append(
                     {
                         "trial_id": tid,
@@ -2409,6 +2734,7 @@ class BacktestOptimizer:
                 if progress_cb and (idx == 0 or (idx + 1) % 2 == 0 or idx + 1 == len(candidates)):
                     progress_cb(idx + 1, total_steps, f"Evaluating IS trial {idx + 1}/{len(candidates)}...")
                 res_trades = []
+                res_daily_rets = {}
                 try:
                     res = self._eval_once(
                         candidate=cand,
@@ -2420,6 +2746,7 @@ class BacktestOptimizer:
                         cancel_event=cancel_event,
                     )
                     res_trades = _extract_mc_trades(res.get("trades"), max_items=500)
+                    res_daily_rets = _extract_daily_returns(res.get("equity_curve"))
                     scored = score_backtest_result(
                         res,
                         objective=eff_obj,
@@ -2448,6 +2775,8 @@ class BacktestOptimizer:
                     }
                 tid = idx + 1
                 is_trades_by_trial_id[tid] = res_trades
+                if res_daily_rets:
+                    is_returns_by_trial_id[tid] = res_daily_rets
                 trials.append(
                     {
                         "trial_id": tid,
@@ -2486,6 +2815,9 @@ class BacktestOptimizer:
                     cancel_event=cancel_event,
                 )
                 oos_mc_trades = _extract_mc_trades(oos_res.get("trades"), max_items=500)
+                oos_daily_rets = _extract_daily_returns(oos_res.get("equity_curve"))
+                if oos_daily_rets:
+                    oos_returns_by_trial_id[int(tr["trial_id"])] = oos_daily_rets
                 oos_scored = score_backtest_result(
                     oos_res,
                     objective=eff_obj,
@@ -2532,11 +2864,14 @@ class BacktestOptimizer:
                 tr["mc_source"] = "is"
                 tr["mc_initial_capital"] = float(tr["is_metrics"].get("initial_capital") or base_cfg["initial_capital"])
 
-        # When a 3-way untouched final_test holdout is active (H-06), select the single
-        # winning candidate on the validation slice and evaluate ONLY that winner once
-        # on the untouched final_test period so candidate selection never peeks at final_test.
+        # C-03 & H-06: Enforce persistent holdout governance on 3-way final_test windows.
+        # Select single validation winner, verify holdout window has not been previously
+        # revealed unless caller explicitly sets `allow_holdout_reuse=True` (marking
+        # `holdout_compromised=True`), and never leak holdout evaluations on blocked runs.
         final_test_metrics: Optional[Dict[str, Any]] = None
         final_test_selected_trial_id: Optional[int] = None
+        final_test_role = "untouched_holdout_single_eval"
+        holdout_governance: Optional[Dict[str, Any]] = None
         if final_test_from and final_test_to and top_slice:
             best_trial = max(
                 top_slice,
@@ -2547,54 +2882,120 @@ class BacktestOptimizer:
                 ),
             )
             final_test_selected_trial_id = int(best_trial["trial_id"])
-            if progress_cb:
-                progress_cb(
-                    total_steps,
-                    total_steps,
-                    "Evaluating single selected winner on untouched final holdout...",
-                )
-            try:
-                ft_res = self._eval_once(
-                    candidate=best_trial["params"],
-                    symbols=active_oos_syms,
-                    from_date=final_test_from,
-                    to_date=final_test_to,
-                    base_cfg=base_cfg,
-                    mem_fetcher=mem_fetcher,
-                    cancel_event=cancel_event,
-                )
-                final_test_metrics = score_backtest_result(
-                    ft_res,
-                    objective=eff_obj,
-                    min_trades=0,
-                    max_drawdown_cap=None,
-                )
-                ft_mc_trades = _extract_mc_trades(ft_res.get("trades"), max_items=500)
-                if len(ft_mc_trades) >= 3:
-                    best_trial["mc_trades"] = ft_mc_trades
-                    best_trial["mc_source"] = "final_test"
-                    best_trial["mc_initial_capital"] = float(
-                        final_test_metrics.get("initial_capital") or base_cfg["initial_capital"]
+            reg_path = Path(holdout_registry_file) if holdout_registry_file is not None else self._holdout_registry_file
+            gov_store = _HoldoutGovernanceStore(reg_path)
+            holdout_key = _HoldoutGovernanceStore.build_key(
+                strategy_id=probe_strat.id,
+                exchange=clean_exch,
+                timeframe=tf,
+                oos_symbols=active_oos_syms,
+                final_test_from=final_test_from,
+                final_test_to=final_test_to,
+            )
+            prev_rec = gov_store.get_record(holdout_key)
+            if prev_rec is not None and not allow_holdout_reuse:
+                prev_cnt = int(prev_rec.get("reveal_count", 1) or 1)
+                final_test_role = "holdout_blocked_already_revealed"
+                final_test_metrics = None
+                holdout_governance = {
+                    "holdout_key": holdout_key,
+                    "status": "BLOCKED_ALREADY_REVEALED",
+                    "holdout_compromised": True,
+                    "blocked": True,
+                    "allow_holdout_reuse": False,
+                    "reveal_count": prev_cnt,
+                    "first_opt_id": prev_rec.get("first_opt_id"),
+                    "last_opt_id": prev_rec.get("last_opt_id"),
+                    "first_revealed_at_ist": prev_rec.get("first_revealed_at_ist"),
+                    "last_revealed_at_ist": prev_rec.get("last_revealed_at_ist"),
+                    "message": (
+                        f"Final holdout [{final_test_from}..{final_test_to}] was already revealed {prev_cnt} time(s) "
+                        f"(first run {prev_rec.get('first_opt_id')}). Re-evaluation blocked fail-closed to preserve "
+                        "holdout independence; pass allow_holdout_reuse=True only for explicit compromised-holdout inspection."
+                    ),
+                }
+            else:
+                if progress_cb:
+                    progress_cb(
+                        total_steps,
+                        total_steps,
+                        "Evaluating single selected winner on final holdout...",
                     )
-            except JobCancelledError:
-                raise
-            except Exception as exc:
-                final_test_metrics = {
-                    "score": -999.0,
-                    "net_pnl": 0.0,
-                    "gross_pnl": 0.0,
-                    "total_charges": 0.0,
-                    "total_return_pct": 0.0,
-                    "max_drawdown_pct": 0.0,
-                    "sharpe_ratio": 0.0,
-                    "profit_factor": 0.0,
-                    "calmar": 0.0,
-                    "win_rate_pct": 0.0,
-                    "total_trades": 0,
-                    "initial_capital": float(base_cfg["initial_capital"]),
-                    "final_equity": float(base_cfg["initial_capital"]),
-                    "feasible": False,
-                    "constraint_reason": str(exc)[:120],
+                try:
+                    ft_res = self._eval_once(
+                        candidate=best_trial["params"],
+                        symbols=active_oos_syms,
+                        from_date=final_test_from,
+                        to_date=final_test_to,
+                        base_cfg=base_cfg,
+                        mem_fetcher=mem_fetcher,
+                        cancel_event=cancel_event,
+                    )
+                    final_test_metrics = score_backtest_result(
+                        ft_res,
+                        objective=eff_obj,
+                        min_trades=0,
+                        max_drawdown_cap=None,
+                    )
+                    ft_mc_trades = _extract_mc_trades(ft_res.get("trades"), max_items=500)
+                    if len(ft_mc_trades) >= 3:
+                        best_trial["mc_trades"] = ft_mc_trades
+                        best_trial["mc_source"] = "final_test"
+                        best_trial["mc_initial_capital"] = float(
+                            final_test_metrics.get("initial_capital") or base_cfg["initial_capital"]
+                        )
+                except JobCancelledError:
+                    raise
+                except Exception as exc:
+                    final_test_metrics = {
+                        "score": -999.0,
+                        "net_pnl": 0.0,
+                        "gross_pnl": 0.0,
+                        "total_charges": 0.0,
+                        "total_return_pct": 0.0,
+                        "max_drawdown_pct": 0.0,
+                        "sharpe_ratio": 0.0,
+                        "profit_factor": 0.0,
+                        "calmar": 0.0,
+                        "win_rate_pct": 0.0,
+                        "total_trades": 0,
+                        "initial_capital": float(base_cfg["initial_capital"]),
+                        "final_equity": float(base_cfg["initial_capital"]),
+                        "feasible": False,
+                        "constraint_reason": str(exc)[:120],
+                    }
+
+                updated_rec = gov_store.record_reveal(
+                    holdout_key,
+                    opt_id=opt_id,
+                    strategy_id=probe_strat.id,
+                    exchange=clean_exch,
+                    timeframe=tf,
+                    oos_symbols=active_oos_syms,
+                    final_test_from=final_test_from,
+                    final_test_to=final_test_to,
+                    selected_trial_id=final_test_selected_trial_id,
+                )
+                rev_cnt = int(updated_rec.get("reveal_count", 1) or 1)
+                is_reused = rev_cnt > 1
+                final_test_role = "reused_holdout_not_independent" if is_reused else "untouched_holdout_single_eval"
+                holdout_governance = {
+                    "holdout_key": holdout_key,
+                    "status": "REUSED_HOLDOUT_NOT_INDEPENDENT" if is_reused else "SEALED_SINGLE_EVAL",
+                    "holdout_compromised": is_reused,
+                    "blocked": False,
+                    "allow_holdout_reuse": bool(allow_holdout_reuse),
+                    "reveal_count": rev_cnt,
+                    "first_opt_id": updated_rec.get("first_opt_id"),
+                    "last_opt_id": updated_rec.get("last_opt_id"),
+                    "first_revealed_at_ist": updated_rec.get("first_revealed_at_ist"),
+                    "last_revealed_at_ist": updated_rec.get("last_revealed_at_ist"),
+                    "message": (
+                        f"Warning: Final holdout [{final_test_from}..{final_test_to}] has been revealed {rev_cnt} times; "
+                        "results are compromised and no longer independent."
+                        if is_reused
+                        else f"Final holdout [{final_test_from}..{final_test_to}] evaluated once (untouched holdout)."
+                    ),
                 }
         else:
             best_trial = trials[0]
@@ -2613,11 +3014,23 @@ class BacktestOptimizer:
             seed=seed,
         )
 
+        best_tid = int(best_trial["trial_id"])
+        best_oos_ret_map = oos_returns_by_trial_id.get(best_tid) or {}
+        best_is_ret_map = is_returns_by_trial_id.get(best_tid) or {}
+        if len(best_oos_ret_map) >= 10:
+            best_ret_series = [best_oos_ret_map[d] for d in sorted(best_oos_ret_map.keys())]
+        elif len(best_is_ret_map) >= 10:
+            best_ret_series = [best_is_ret_map[d] for d in sorted(best_is_ret_map.keys())]
+        else:
+            best_ret_series = []
+
         overfitting_diag = _compute_multiple_testing_diagnostics(
             trials=trials,
             oos_trials=top_slice,
             best_trial=best_trial,
             sample_days=oos_days if oos_days > 1 else is_days,
+            trial_returns=is_returns_by_trial_id,
+            best_returns=best_ret_series,
         )
 
         heatmap = _build_heatmap(trials, axes, best_trial["params"])
@@ -2645,7 +3058,7 @@ class BacktestOptimizer:
                     "final_test_from": final_test_from,
                     "final_test_to": final_test_to,
                     "final_test_days": final_test_days,
-                    "final_test_role": "untouched_holdout_single_eval",
+                    "final_test_role": final_test_role,
                 }
             )
 
@@ -2661,6 +3074,7 @@ class BacktestOptimizer:
             "to_date": sorted_dates[-1],
             "validation_mode": eff_val_mode,
             "split_summary": split_summary,
+            "holdout_governance": holdout_governance,
             "search_method": effective_method,
             "objective": eff_obj,
             "min_trades": eff_min_trades,

@@ -801,6 +801,8 @@ def dispatch_api_post(
                     seed=int(body.get("seed", 42) or 42),
                     validation_mode=str(body.get("validation_mode", "date_split")),
                     train_ratio=float(body.get("train_ratio", 0.70) or 0.70),
+                    final_test_pct=float(body.get("final_test_pct", 0.0) or 0.0),
+                    allow_holdout_reuse=bool(body.get("allow_holdout_reuse", False)),
                     wf_folds=int(body.get("wf_folds", 4) or 4),
                     wf_mode=str(body.get("wf_mode", "rolling")),
                     objective=str(body.get("objective", "calmar")),

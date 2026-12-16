@@ -1114,6 +1114,19 @@ export interface OptimizerResult {
     final_test_days?: number;
     final_test_role?: string;
   };
+  holdout_governance?: {
+    holdout_key: string;
+    status: 'SEALED_SINGLE_EVAL' | 'BLOCKED_ALREADY_REVEALED' | 'REUSED_HOLDOUT_NOT_INDEPENDENT';
+    holdout_compromised: boolean;
+    blocked: boolean;
+    allow_holdout_reuse: boolean;
+    reveal_count: number;
+    first_opt_id?: string | null;
+    last_opt_id?: string | null;
+    first_revealed_at_ist?: string | null;
+    last_revealed_at_ist?: string | null;
+    message?: string;
+  } | null;
   search_method: string;
   objective: string;
   min_trades: number;
@@ -1133,7 +1146,16 @@ export interface OptimizerResult {
     trial_sharpe_std: number;
     expected_max_sharpe_null: number;
     deflated_sharpe_ratio: number;
-    pbo_estimate: number;
+    dsr_method?: string;
+    dsr_gaussian_approx?: number;
+    return_skewness?: number | null;
+    return_excess_kurtosis?: number | null;
+    sample_observations?: number;
+    cscv_pbo?: number | null;
+    cscv_slices?: number | null;
+    cscv_combinations?: number | null;
+    cscv_median_logit?: number | null;
+    oos_rank_degradation: number;
     pbo_method: string;
     multiple_testing_risk: 'low' | 'moderate' | 'high';
     warning?: string | null;

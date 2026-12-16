@@ -643,6 +643,8 @@ class DeploymentManager(
                 break
             try:
                 ws_feed_age_sec: Optional[float] = None
+                feed_trusted_source: Optional[str] = None
+                feed_healthy: Optional[bool] = None
                 if live_fetcher is not None:
                     quotes = live_fetcher(syms) or {}
                 else:
@@ -653,12 +655,29 @@ class DeploymentManager(
                         ws_scope="deploy",
                     )
                     quotes = res.get("quotes") or {} if res.get("ok") else {}
+                    transport_str = str(res.get("transport") or "").strip().lower()
+                    feed_trusted_source = (
+                        str(res.get("trusted_source") or res.get("active_feed") or "").strip().lower() or None
+                    )
+                    feed_healthy = (
+                        bool(res.get("ok"))
+                        and (transport_str != "rest_rate_limited_cache")
+                        and (transport_str != "broker_websocket" or bool(res.get("ws_connected", False)))
+                    )
+                    if res.get("feed_healthy") is False:
+                        feed_healthy = False
                     if res.get("ok") and res.get("transport") == "broker_websocket" and res.get("ws_connected"):
                         raw_ws_age = res.get("ws_last_tick_age_sec")
                         if raw_ws_age is not None:
                             ws_feed_age_sec = float(raw_ws_age)
                 if quotes:
-                    self.process_ticks(did, quotes, ws_feed_age_sec=ws_feed_age_sec)
+                    self.process_ticks(
+                        did,
+                        quotes,
+                        ws_feed_age_sec=ws_feed_age_sec,
+                        trusted_source=feed_trusted_source,
+                        feed_healthy=feed_healthy,
+                    )
                 else:
                     self._check_intraday_squareoff(did)
             except Exception as exc:

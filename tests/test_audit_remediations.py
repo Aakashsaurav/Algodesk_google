@@ -43,6 +43,7 @@ from broker.base import (
     BrokerHealthSnapshot,
     BrokerOrder,
     BrokerPosition,
+    ConnectionState,
     DepthLevel,
     ExecutionFill,
     InstrumentContract,
@@ -209,6 +210,7 @@ def _build_zerodha_184_packet(
 
 
 class _CustomMockBroker(BrokerBase):
+    name = "fyers_demo"
     broker_id = "fyers_demo"
     display_name = "Fyers Demo Plugin"
     capabilities = BrokerCapabilities(
@@ -229,15 +231,16 @@ class _CustomMockBroker(BrokerBase):
         self._connected = True
         return True
 
-    def is_authenticated(self) -> bool:
+    def is_authenticated(self, verify_live: bool = True) -> bool:
         return True
 
     def health_check(self, timeout: float = 2.0) -> BrokerHealthSnapshot:
         return BrokerHealthSnapshot(
             broker_id=self.broker_id,
             display_name=self.display_name,
-            status="CONNECTED",
-            authenticated=True,
+            stage="active",
+            state=ConnectionState.CONNECTED,
+            capabilities=self.capabilities,
             message="ok",
         )
 
@@ -561,8 +564,25 @@ class TestGate1DataAndBacktesting(unittest.TestCase):
             )
 
         class _StubHDM:
+            def download(self, **kwargs):
+                return {
+                    "ok": True,
+                    "symbol": str(kwargs.get("symbol") or "NIFTY26JANFUT"),
+                    "exchange": str(kwargs.get("exchange") or "NFO"),
+                    "timeframe": str(kwargs.get("timeframe") or "1day"),
+                    "provider": str(kwargs.get("provider") or "upstox"),
+                    "adjustment_mode": str(kwargs.get("adjustment_mode") or "raw"),
+                    "api_calls_made": 1,
+                    "existing_days_skipped": 0,
+                }
+
             def get_records(self, **kwargs):
-                return {"ok": True, "records": list(rows)}
+                return {
+                    "ok": True,
+                    "rows": list(rows),
+                    "records": list(rows),
+                    "adjustment_mode": str(kwargs.get("adjustment_mode") or "raw"),
+                }
 
             def check_adjustment_consistency(self, symbols, exchange="NSE", timeframe="1day"):
                 return {"consistent": True, "warning": None}
@@ -830,7 +850,7 @@ class TestGate2LiveExecutionRiskOmsAndSecurity(unittest.TestCase):
 
             # C-03: Fresh Upstox execution-grade quote passes
             chk_live = _evaluate_quote_freshness(
-                {"ltp": 100.0, "source": "upstox", "ts_ist": now_iso, "execution_grade": True},
+                {"ltp": 100.0, "source": "upstox", "ts_ist": now_iso, "execution_grade": True, "authenticated": True},
                 timeframe="1minute",
                 exec_mode="live_auto",
             )
@@ -877,7 +897,7 @@ class TestGate2LiveExecutionRiskOmsAndSecurity(unittest.TestCase):
                 "exec_mode": "live_auto",
                 "status": "RUNNING",
                 "exchange": "NSE",
-                "spec": {"symbols": ["INFY"], "product": "MIS"},
+                "spec": {"symbols": ["INFY"], "product": "MIS", "trading_broker": "fyers_demo"},
                 "positions": {},
                 "instrument_keys": {},
                 "trades": [],

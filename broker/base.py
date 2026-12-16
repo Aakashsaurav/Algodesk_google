@@ -958,6 +958,61 @@ class BrokerBase(ABC):
         except Exception:
             return 0.0
 
+    def get_snapshot_metadata(self, kind: Optional[str] = None) -> Dict[str, Any]:
+        """Return retrieval source/timestamp/freshness metadata for the latest authoritative reads."""
+        meta = getattr(self, "_snapshot_meta", None)
+        if not isinstance(meta, dict):
+            return {}
+        if kind is not None:
+            bucket = meta.get(kind)
+            return dict(bucket) if isinstance(bucket, dict) else {}
+        return {k: dict(v) for k, v in meta.items() if isinstance(v, dict)}
+
+    def get_cached_balance(self) -> Optional[AccountBalance]:
+        """Best-effort cached AccountBalance for UI/diagnostics (NEVER authoritative for risk gates)."""
+        bal = getattr(self, "_balance", None)
+        return bal if isinstance(bal, AccountBalance) else None
+
+    def get_cached_funds(self, segment: str = "equity") -> Dict[str, Any]:
+        """Best-effort cached funds snapshot for UI/diagnostics (explicitly marked fresh=False, cached=True)."""
+        bal = self.get_cached_balance()
+        avail = float(bal.available_cash or 0.0) if bal is not None else 0.0
+        used = float(bal.margin_used or 0.0) if bal is not None else 0.0
+        return {
+            "available": round(avail, 2),
+            "used": round(used, 2),
+            "total": round(avail + used, 2),
+            "segment": segment,
+            "source": f"{self.name}_cache",
+            "retrieved_at_ist": None,
+            "fresh": False,
+            "cached": True,
+        }
+
+    def get_cached_positions(self) -> Dict[str, Any]:
+        """Best-effort cached positions for UI/diagnostics (NEVER authoritative for risk gates)."""
+        pos = getattr(self, "_positions", None)
+        items = list(pos.values()) if isinstance(pos, dict) else []
+        return {
+            "positions": items,
+            "source": f"{self.name}_cache",
+            "retrieved_at_ist": None,
+            "fresh": False,
+            "cached": True,
+        }
+
+    def get_cached_orders(self) -> Dict[str, Any]:
+        """Best-effort cached orders for UI/diagnostics (NEVER authoritative for risk gates)."""
+        orders = getattr(self, "_orders", None)
+        items = list(orders) if isinstance(orders, (list, tuple)) else []
+        return {
+            "orders": items,
+            "source": f"{self.name}_cache",
+            "retrieved_at_ist": None,
+            "fresh": False,
+            "cached": True,
+        }
+
     # ── Modular provider hooks (plug-and-play market data, depth, historical, instruments, WS) ──
     def is_authenticated(self) -> bool:
         """Return True if this provider currently holds valid credentials/session."""
