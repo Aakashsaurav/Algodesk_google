@@ -425,6 +425,7 @@ export class ErrorOverlay extends HTMLElement {}
                 allowedHosts: true,
                 hmr: !disableHmr,
                 ws: disableHmr ? false : { server },
+                watch: disableHmr ? null : undefined,
               },
               appType: 'spa',
             })
@@ -444,6 +445,11 @@ export class ErrorOverlay extends HTMLElement {}
 
     // Start warming up Vite in the background immediately with full CPU headroom.
     viteWarmupPromise = getViteServer().catch(() => {});
+
+    // Answer HEAD / immediately so platform readiness checks never wait on cold Vite warmup.
+    app.head('/', (_req, res) => {
+      res.status(200).end();
+    });
 
     app.use(async (req, res, next) => {
       try {
@@ -469,10 +475,10 @@ export class ErrorOverlay extends HTMLElement {}
   // Bind HTTP port immediately so platform health checks pass without waiting on Vite/Python cold boot.
   server.listen(PORT, HOST, () => {
     console.log(`AlgoDesk server listening on http://${HOST}:${PORT}`);
-    // Wait for Vite warmup (capped at 2.5s) before auto-starting the Python Hub so cold boot has
+    // Wait for Vite warmup (capped at 8s) before auto-starting the Python Hub so cold boot has
     // zero CPU contention; /api/* and /ws/* requests still launch Python immediately on demand.
     const capTimer = new Promise<void>((resolve) => {
-      setTimeout(resolve, 2500).unref();
+      setTimeout(resolve, 8000).unref();
     });
     void Promise.race([viteWarmupPromise, capTimer]).then(() => {
       void startPythonHub();
