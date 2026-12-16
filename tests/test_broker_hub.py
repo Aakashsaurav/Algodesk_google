@@ -1108,7 +1108,11 @@ class TestBrokerHubArchitecture(unittest.TestCase):
         from web.local_server import _AlgoDeskHTTPServer, _StdlibBrokerHandler
 
         with contextlib.ExitStack() as stack:
-            stack.enter_context(patch.dict(os.environ, {"ALGODESK_REQUIRE_AUTH": "false"}, clear=False))
+            from web.security import security_manager as _sec_mgr
+
+            stack.enter_context(patch.dict(os.environ, {"ALGODESK_REQUIRE_AUTH": "false", "ALGODESK_API_TOKEN": ""}, clear=False))
+            stack.enter_context(patch.object(_sec_mgr, "_env_token", return_value=""))
+            stack.enter_context(patch.object(_sec_mgr, "_read_passcode_record", return_value=None))
             if spa_mod.resolve_spa_dir() is None:
                 tmp_spa = Path(stack.enter_context(tempfile.TemporaryDirectory()))
                 (tmp_spa / "assets").mkdir(parents=True, exist_ok=True)
@@ -1522,7 +1526,13 @@ class TestBrokerHubArchitecture(unittest.TestCase):
         import time as _time
         from web.local_server import _AlgoDeskHTTPServer, _StdlibBrokerHandler
 
-        with patch.dict(os.environ, {"ALGODESK_REQUIRE_AUTH": "false"}, clear=False):
+        from web.security import security_manager as _sec_mgr
+
+        with (
+            patch.dict(os.environ, {"ALGODESK_REQUIRE_AUTH": "false", "ALGODESK_API_TOKEN": ""}, clear=False),
+            patch.object(_sec_mgr, "_env_token", return_value=""),
+            patch.object(_sec_mgr, "_read_passcode_record", return_value=None),
+        ):
             srv = _AlgoDeskHTTPServer(("127.0.0.1", 0), _StdlibBrokerHandler)
             port = srv.server_address[1]
             thread = threading.Thread(target=srv.serve_forever, daemon=True)
@@ -2059,7 +2069,13 @@ class TestBrokerHubArchitecture(unittest.TestCase):
         self.assertGreaterEqual(golden["total_count"], 7)
         self.assertEqual(golden["passed_count"], golden["total_count"])
 
-        with patch.dict(os.environ, {"ALGODESK_REQUIRE_AUTH": "false"}, clear=False):
+        from web.security import security_manager as _sec_mgr
+
+        with (
+            patch.dict(os.environ, {"ALGODESK_REQUIRE_AUTH": "false", "ALGODESK_API_TOKEN": ""}, clear=False),
+            patch.object(_sec_mgr, "_env_token", return_value=""),
+            patch.object(_sec_mgr, "_read_passcode_record", return_value=None),
+        ):
             srv = _AlgoDeskHTTPServer(("127.0.0.1", 0), _StdlibBrokerHandler)
             port = srv.server_address[1]
             thread = threading.Thread(target=srv.serve_forever, daemon=True)

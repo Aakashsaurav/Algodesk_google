@@ -355,7 +355,7 @@ class BacktestEngine:
             instrument_key=instrument_key,
             adjustment_mode=adjustment_mode,
         )
-        if not preload_from_date or preload_from_date >= from_date:
+        if not eval_rows or not preload_from_date or preload_from_date >= from_date:
             return eval_rows, 0, dl_meta, from_date, None
 
         try:
