@@ -178,11 +178,15 @@ class TestN03CorporateActions(unittest.TestCase):
         portfolio_engine = PortfolioBacktestEngine(single_engine=single_engine, hist_manager=self.hist)
         screener = ScreenerEngine(hist_manager=self.hist)
 
-        # Prevent live network calls during unit test by patching sync_corporate_actions_detailed
+        # Prevent live network calls during unit test by patching sync_corporate_actions_detailed and Upstox fetcher
         with patch.object(
             self.hist,
             "sync_corporate_actions_detailed",
             return_value={"ok": False, "source": "none", "actions_count": 0, "error": "offline_test"},
+        ), patch.object(
+            self.hist,
+            "_fetch_chunk_from_provider",
+            return_value=[],
         ), patch("backtest.engine.historical_data_manager", self.hist), patch(
             "backtest.portfolio.historical_data_manager", self.hist
         ), patch("screener.engine.historical_data_manager", self.hist):

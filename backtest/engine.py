@@ -125,6 +125,93 @@ def within_time_window(bar: Dict[str, Any], start_time: Optional[str], end_time:
     return True
 
 
+DEFAULT_WARMUP_PRELOAD_FLOOR_BARS = 70
+
+
+def compute_warmup_preload_from_date(
+    start_str: str,
+    timeframe: str,
+    *,
+    required_bars: int = 0,
+    params: Optional[Dict[str, Any]] = None,
+    rule_def: Optional[Dict[str, Any]] = None,
+) -> Tuple[str, int]:
+    """
+    Compute an earlier calendar `from_date` prior to `start_str` so recursive
+    indicators (EMA/RSI/ATR/ADX/Supertrend at 5x max period) and rolling/lookback
+    windows (RS, SMA, Donchian, pivots) are fully warmed up BEFORE the requested
+    backtest window begins.
+    """
+    clean_start = str(start_str or "").strip()[:10]
+    try:
+        start_d = date.fromisoformat(clean_start)
+    except Exception:
+        return clean_start, 0
+
+    from indicators.toolkit import compute_min_warmup_bars
+    from screener.engine import compute_auto_lookback_days
+
+    min_warmup = compute_min_warmup_bars(
+        params=params,
+        rule_def=rule_def,
+        required_bars=int(required_bars or 0),
+    )
+    generic_period_warmup = 0
+    if isinstance(params, dict):
+        raw_p = params.get("period")
+        if isinstance(raw_p, (int, float)) and not isinstance(raw_p, bool) and 1 < int(raw_p) <= 1000:
+            generic_period_warmup = int(raw_p) * MIN_RECURSIVE_WARMUP_MULTIPLIER
+
+    target_bars = max(
+        int(required_bars or 0),
+        int(min_warmup or 0),
+        generic_period_warmup,
+        DEFAULT_WARMUP_PRELOAD_FLOOR_BARS,
+    )
+    buffered_bars = max(target_bars + 15, math.ceil(target_bars * 1.25))
+    lookback_days = compute_auto_lookback_days(buffered_bars, timeframe)
+    preload_d = start_d - timedelta(days=lookback_days)
+    return preload_d.isoformat(), target_bars
+
+
+def find_eval_start_idx(rows: List[Dict[str, Any]], start_str: str) -> int:
+    """Return the first bar index whose `trade_date` is >= `start_str`."""
+    target = str(start_str or "").strip()[:10]
+    if not target or not rows:
+        return 0
+    for idx, bar in enumerate(rows):
+        b_day = str(bar.get("trade_date") or bar.get("ts_ist") or "")[:10]
+        if b_day >= target:
+            return idx
+    return len(rows)
+
+
+def rebase_sr_zone_spans(
+    spans: List[Dict[str, Any]],
+    eval_start_idx: int,
+    *,
+    eval_first_ts: Optional[str] = None,
+) -> List[Dict[str, Any]]:
+    """Shift S&R zone span indices by `-eval_start_idx` so chart overlays align with the evaluation window."""
+    if not spans or eval_start_idx <= 0:
+        return list(spans or [])
+    rebased: List[Dict[str, Any]] = []
+    for sp in spans:
+        if not isinstance(sp, dict):
+            continue
+        end_i = int(sp.get("end_bar_index", -1))
+        if end_i < eval_start_idx:
+            continue
+        start_i = int(sp.get("start_bar_index", 0))
+        cp = dict(sp)
+        cp["start_bar_index"] = max(0, start_i - eval_start_idx)
+        cp["end_bar_index"] = max(0, end_i - eval_start_idx)
+        if start_i < eval_start_idx and eval_first_ts:
+            cp["start_ts"] = eval_first_ts
+        rebased.append(cp)
+    return rebased
+
+
 def _indicator_series_equal(
     a: List[Optional[float]],
     b: List[Optional[float]],
@@ -235,6 +322,96 @@ class BacktestEngine:
         dl_meta["adjustment_mode"] = str(records.get("adjustment_mode") or resolved_adj)
         return records.get("rows", []), dl_meta
 
+    def _load_candles_with_warmup(
+        self,
+        *,
+        symbol: str,
+        exchange: str,
+        timeframe: str,
+        from_date: str,
+        to_date: str,
+        preload_from_date: Optional[str],
+        provider: str,
+        fetcher: Optional[Callable[..., List[Dict[str, Any]]]] = None,
+        instrument_type: Optional[str] = None,
+        instrument_key: Optional[str] = None,
+        adjustment_mode: Optional[str] = None,
+    ) -> Tuple[List[Dict[str, Any]], int, Dict[str, Any], str, Optional[str]]:
+        """
+        Load candles for `[from_date, to_date]` and, when `preload_from_date < from_date`,
+        separately download ONLY the pre-window prefix `[preload_from_date, from_date - 1d]`
+        so existing bars in `[from_date, to_date]` are never overwritten or re-fetched,
+        then read the unified adjusted series `[preload_from_date, to_date]`.
+        """
+        eval_rows, dl_meta = self._load_candles(
+            symbol=symbol,
+            exchange=exchange,
+            timeframe=timeframe,
+            from_date=from_date,
+            to_date=to_date,
+            provider=provider,
+            fetcher=fetcher,
+            instrument_type=instrument_type,
+            instrument_key=instrument_key,
+            adjustment_mode=adjustment_mode,
+        )
+        if not preload_from_date or preload_from_date >= from_date:
+            return eval_rows, 0, dl_meta, from_date, None
+
+        try:
+            prev_day_str = (date.fromisoformat(str(from_date)[:10]) - timedelta(days=1)).isoformat()
+        except Exception:
+            return eval_rows, 0, dl_meta, from_date, None
+        if prev_day_str < preload_from_date:
+            return eval_rows, 0, dl_meta, from_date, None
+
+        resolved_adj = str(
+            dl_meta.get("adjustment_mode")
+            or default_adjustment_mode(symbol, exchange, timeframe, instrument_type=instrument_type)
+        )
+        try:
+            pre_dl_meta = self._hist.download(
+                symbol=symbol,
+                exchange=exchange,
+                timeframe=timeframe,
+                from_date=preload_from_date,
+                to_date=prev_day_str,
+                provider=provider,
+                instrument_type=instrument_type,
+                instrument_key=instrument_key,
+                fetcher=fetcher,
+                adjustment_mode="raw",
+            )
+            dl_meta = dict(dl_meta)
+            dl_meta["api_calls_made"] = int(dl_meta.get("api_calls_made", 0)) + int(
+                pre_dl_meta.get("api_calls_made", 0)
+            )
+            dl_meta["existing_days_skipped"] = int(dl_meta.get("existing_days_skipped", 0)) + int(
+                pre_dl_meta.get("existing_days_skipped", 0)
+            )
+            combined_rec = self._hist.get_records(
+                symbol=dl_meta["symbol"],
+                exchange=dl_meta["exchange"],
+                timeframe=dl_meta["timeframe"],
+                from_date=preload_from_date,
+                to_date=to_date,
+                view="full",
+                provider=dl_meta.get("provider") or provider,
+                adjustment_mode=resolved_adj,
+            )
+            all_rows = combined_rec.get("rows", [])
+            cand_eval_idx = find_eval_start_idx(all_rows, from_date)
+            if len(all_rows) - cand_eval_idx >= max(15, len(eval_rows) // 2):
+                eff_from = preload_from_date if cand_eval_idx > 0 else from_date
+                return all_rows, cand_eval_idx, dl_meta, eff_from, None
+        except JobCancelledError:
+            raise
+        except Exception as preload_exc:
+            note = f"Warm-up pre-load before {from_date} fell back to requested range ({preload_exc})."
+            return eval_rows, 0, dl_meta, from_date, note
+
+        return eval_rows, 0, dl_meta, from_date, None
+
     def _resolve_strategy(
         self,
         strategy: Any,
@@ -295,6 +472,7 @@ class BacktestEngine:
         provider: Optional[str] = None,
         backend: str = CANONICAL_INDICATOR_BACKEND,
         enforce_min_warmup: bool = True,
+        preload_warmup: Optional[bool] = None,
         instrument_type: Optional[str] = None,
         instrument_key: Optional[str] = None,
         futures_span_margin_pct: float = 15.0,
@@ -404,15 +582,30 @@ class BacktestEngine:
 
         eff_provider = resolve_default_data_provider(provider)
 
+        req_bars = int(strat_inst.required_bars(resolved_params)) if hasattr(strat_inst, "required_bars") else 0
+        eff_preload_warmup = bool(enforce_min_warmup) if preload_warmup is None else bool(preload_warmup)
+        preload_from_str = start_str
+        if eff_preload_warmup:
+            cand_preload, _ = compute_warmup_preload_from_date(
+                start_str,
+                tf,
+                required_bars=req_bars,
+                params=resolved_params,
+                rule_def=rule_def,
+            )
+            if cand_preload and cand_preload < start_str:
+                preload_from_str = cand_preload
+
         if progress_cb:
             progress_cb(10, 100, f"Loading OHLCV for {clean_sym} via {eff_provider.upper()}...")
 
-        rows, dl_meta = self._load_candles(
+        all_rows, eval_start_idx, dl_meta, effective_preload_from, preload_fallback_note = self._load_candles_with_warmup(
             symbol=clean_sym,
             exchange=clean_exch,
             timeframe=tf,
             from_date=start_str,
             to_date=end_str,
+            preload_from_date=preload_from_str if preload_from_str < start_str else None,
             provider=eff_provider,
             fetcher=fetcher,
             instrument_type=instrument_type,
@@ -423,14 +616,16 @@ class BacktestEngine:
         if cancel_event is not None and cancel_event.is_set():
             raise JobCancelledError("Backtest cancelled by operator.")
 
+        rows = all_rows[eval_start_idx:]
         if len(rows) < 15:
             raise ValueError(
                 f"Need at least 15 bars to run backtest on {dl_meta['symbol']} (found {len(rows)}). "
                 "Expand the date range or verify provider connection."
             )
 
-        # Runtime corporate-action guard (N-03 / C-04): FAIL in adjusted modes if an
-        # unrecorded >20% jump or volume×price discontinuity exists in the bar series.
+        # Runtime corporate-action guard (N-03 / C-04): evaluate strictly on the
+        # user's requested window `rows` so an earlier pre-window event does not
+        # spuriously block a post-event backtest.
         resolved_adj_mode = str(dl_meta.get("adjustment_mode") or "split_adjusted")
         corp_actions = (
             self._hist.list_corporate_actions(dl_meta["symbol"], dl_meta["exchange"])
@@ -464,25 +659,30 @@ class BacktestEngine:
         )
 
         if progress_cb:
-            progress_cb(45, 100, f"Preparing {strat_inst.name} indicators on {len(rows)} bars...")
+            progress_cb(
+                45,
+                100,
+                f"Preparing {strat_inst.name} indicators on {len(all_rows)} bars ({eval_start_idx} warm-up + {len(rows)} eval)...",
+            )
 
         warnings: List[str] = list(param_warnings)
+        if preload_fallback_note:
+            warnings.append(preload_fallback_note)
         if resolved_adj_mode == "raw" and disc_report.get("has_unadjusted_discontinuity"):
             first_d = disc_report["discontinuities"][0]
             warnings.append(
                 f"Raw (unadjusted) prices contain a {first_d['return_pct']:+.2f}% single-bar jump on "
                 f"{first_d['date']} ({first_d['prev_close']:.2f} → {first_d['close']:.2f}) without corporate-action adjustment."
             )
-        req_bars = int(strat_inst.required_bars(resolved_params)) if hasattr(strat_inst, "required_bars") else 0
-        if req_bars > 0 and len(rows) < req_bars:
+        if req_bars > 0 and len(all_rows) < req_bars:
             warnings.append(
-                f"Insufficient history for {strat_inst.name}: needs {req_bars} bars, only {len(rows)} available."
+                f"Insufficient history for {strat_inst.name}: needs {req_bars} bars, only {len(all_rows)} available."
             )
 
         bench_resolver = make_historical_benchmark_resolver(
             self._hist,
             timeframe=tf,
-            from_date=start_str,
+            from_date=effective_preload_from,
             to_date=end_str,
             exchange=dl_meta["exchange"],
             provider=eff_provider,
@@ -490,16 +690,16 @@ class BacktestEngine:
             fetcher=fetcher,
         )
         tk = IndicatorToolkit(
-            rows,
+            all_rows,
             backend=resolved_backend,
             strict_opt_in=True,
             benchmark_resolver=bench_resolver,
         )
-        strat_inst.prepare(rows, resolved_params, tk)
+        strat_inst.prepare(all_rows, resolved_params, tk)
         warmup_bars_enforced = tk.min_warmup_bars if enforce_min_warmup else 0
-        if warmup_bars_enforced > 0 and len(rows) <= warmup_bars_enforced:
+        if warmup_bars_enforced > 0 and len(all_rows) <= warmup_bars_enforced:
             warnings.append(
-                f"History length ({len(rows)} bars) does not exceed minimum recursive indicator warm-up "
+                f"History length ({len(all_rows)} bars) does not exceed minimum recursive indicator warm-up "
                 f"({warmup_bars_enforced} bars = {MIN_RECURSIVE_WARMUP_MULTIPLIER}× period {tk.max_recursive_period}); "
                 "signals are suppressed during warm-up to match live execution."
             )
@@ -509,8 +709,13 @@ class BacktestEngine:
             warmup_bars_enforced=warmup_bars_enforced,
             max_recursive_period=tk.max_recursive_period,
         )
-        indicator_series = collect_strategy_indicators(strat_inst, tk, len(rows)) if collect_export else {}
-        sr_zone_spans = tk.get_sr_zone_spans() if hasattr(tk, "get_sr_zone_spans") else []
+        indicator_series_full = collect_strategy_indicators(strat_inst, tk, len(all_rows)) if collect_export else {}
+        indicator_series = {k: v[eval_start_idx:] for k, v in indicator_series_full.items()}
+        sr_zone_spans = rebase_sr_zone_spans(
+            tk.get_sr_zone_spans() if hasattr(tk, "get_sr_zone_spans") else [],
+            eval_start_idx,
+            eval_first_ts=str(rows[0].get("ts_ist") or rows[0].get("trade_date") or ""),
+        )
 
         if progress_cb:
             progress_cb(70, 100, f"Simulating {strat_inst.name} (next-bar open fills)...")
@@ -1110,12 +1315,14 @@ class BacktestEngine:
                     _close_trade(exit_px, bar_ts, i, exit_reason, pre_slipped=stop_triggered)
 
             # 4) Evaluate strategy signals at bar `i` close -> schedule for NEXT bar `i + 1` open!
-            # Enforce minimum recursive indicator warm-up (5x max recursive period) before emitting signals.
-            if warmup_bars_enforced > 0 and i < warmup_bars_enforced:
+            # Enforce minimum recursive indicator warm-up (5x max recursive period) against the
+            # FULL pre-loaded bar index `full_i = eval_start_idx + i`.
+            full_i = eval_start_idx + i
+            if warmup_bars_enforced > 0 and full_i < warmup_bars_enforced:
                 eff_entry_dir = None
                 exit_sig = False
             elif has_custom_direction:
-                raw_dir, exit_sig = strat_inst.signal_direction_at(i, bar)
+                raw_dir, exit_sig = strat_inst.signal_direction_at(full_i, bar)
                 eff_entry_dir = resolve_effective_entry_side(
                     raw_dir,
                     eff_side,
@@ -1123,7 +1330,7 @@ class BacktestEngine:
                     short_intraday_only=short_intraday_only,
                 )
             else:
-                enter_flag, exit_sig = strat_inst.signal_at(i, bar)
+                enter_flag, exit_sig = strat_inst.signal_at(full_i, bar)
                 if enter_flag:
                     eff_entry_dir = "SELL" if eff_side == "SELL" else "BUY"
                 else:
@@ -1282,6 +1489,8 @@ class BacktestEngine:
                 "indicator_library_versions": backend_manifest["library_versions"],
                 "max_recursive_period": tk.max_recursive_period,
                 "warmup_bars_enforced": warmup_bars_enforced,
+                "warmup_preloaded_bars": eval_start_idx,
+                "warmup_preload_from_date": effective_preload_from,
                 "execution_profile": exec_cfg.profile,
                 "liquidity_tier": exec_cfg.liquidity_tier,
             },
@@ -1292,6 +1501,8 @@ class BacktestEngine:
             "indicator_library_versions": backend_manifest["library_versions"],
             "max_recursive_period": tk.max_recursive_period,
             "warmup_bars_enforced": warmup_bars_enforced,
+            "warmup_preloaded_bars": eval_start_idx,
+            "warmup_preload_from_date": effective_preload_from,
             "ta_backends": backend_manifest["ta_backends"],
             "from_date": str(rows[0]["trade_date"])[:10],
             "to_date": str(rows[-1]["trade_date"])[:10],
@@ -1363,6 +1574,7 @@ class BacktestEngine:
                 "indicator_backend": resolved_backend,
                 "warmup_multiplier": MIN_RECURSIVE_WARMUP_MULTIPLIER,
                 "warmup_bars_enforced": warmup_bars_enforced,
+                "warmup_preloaded_bars": eval_start_idx,
             },
             **canon,
             "equity_curve": curve,
@@ -1402,6 +1614,7 @@ backtest_engine = _lazy_singleton("backtest_engine", BacktestEngine)
 
 __all__ = [
     "BacktestEngine",
+    "DEFAULT_WARMUP_PRELOAD_FLOOR_BARS",
     "MIN_SHARPE_TRADING_DAYS",
     "backtest_engine",
     "collect_strategy_indicators",
@@ -1409,7 +1622,10 @@ __all__ = [
     "compute_monthly_returns",
     "compute_sharpe_metrics",
     "compute_trade_summary_stats",
+    "compute_warmup_preload_from_date",
     "extract_hhmm",
+    "find_eval_start_idx",
     "format_bar_timestamp",
+    "rebase_sr_zone_spans",
     "within_time_window",
 ]

@@ -850,29 +850,46 @@ def compute_relative_strength_series(
             bench_entries.append((bts, bdate, bc))
         bench_entries.sort(key=lambda item: item[0])
 
-        # Exact-date fallback map for daily bars where HH:MM:SS timestamps may differ across providers
-        date_to_close: Dict[str, float] = {}
-        for _bts, bdate, bc in bench_entries:
-            if bdate:
-                date_to_close[bdate] = bc
+        # Detect whether stock series is daily-or-higher (unique trade_date per bar).
+        # Cross-provider daily candles often differ in time-of-day (e.g. Upstox T00:00:00 vs
+        # Yahoo Finance T09:15:00), so daily+ bars align strictly by causal trade_date (bdate <= sdate),
+        # while intraday bars align strictly by causal timestamp (bts <= sts).
+        stock_dates = [_candle_alignment_key(bar)[1] for bar in candles]
+        non_empty_dates = [d for d in stock_dates if d]
+        is_daily_or_higher = bool(non_empty_dates) and len(non_empty_dates) == len(set(non_empty_dates))
 
-        b_idx = 0
-        b_len = len(bench_entries)
-        last_bc: Optional[float] = None
-        for i, bar in enumerate(candles):
-            sts, sdate = _candle_alignment_key(bar)
-            if sts:
-                while b_idx < b_len and bench_entries[b_idx][0] <= sts:
-                    last_bc = bench_entries[b_idx][2]
-                    b_idx += 1
-                if last_bc is not None:
+        if is_daily_or_higher:
+            # Deduplicate benchmark entries by trade_date keeping the last close for each date
+            by_date: Dict[str, float] = {}
+            for _bts, bdate, bc in bench_entries:
+                if bdate:
+                    by_date[bdate] = bc
+            sorted_dates = sorted(by_date.items(), key=lambda item: item[0])
+            b_idx = 0
+            b_len = len(sorted_dates)
+            last_bc: Optional[float] = None
+            for i, sdate in enumerate(stock_dates):
+                if sdate:
+                    while b_idx < b_len and sorted_dates[b_idx][0] <= sdate:
+                        last_bc = sorted_dates[b_idx][1]
+                        b_idx += 1
                     aligned_bench[i] = last_bc
-                elif sdate and sdate in date_to_close:
-                    # Only match same trade_date (never future dates)
-                    aligned_bench[i] = date_to_close[sdate]
-            elif i < b_len:
-                # Positional alignment when neither series carries timestamps
-                aligned_bench[i] = bench_entries[i][2]
+                elif i < b_len:
+                    aligned_bench[i] = sorted_dates[i][1]
+        else:
+            b_idx = 0
+            b_len = len(bench_entries)
+            last_bc = None
+            for i, bar in enumerate(candles):
+                sts, _sdate = _candle_alignment_key(bar)
+                if sts:
+                    while b_idx < b_len and bench_entries[b_idx][0] <= sts:
+                        last_bc = bench_entries[b_idx][2]
+                        b_idx += 1
+                    aligned_bench[i] = last_bc
+                elif i < b_len:
+                    # Positional alignment when neither series carries timestamps
+                    aligned_bench[i] = bench_entries[i][2]
     else:
         for i, bar in enumerate(candles):
             raw_bc = bar.get("benchmark_close")
@@ -941,51 +958,70 @@ def make_historical_benchmark_resolver(
             cache[cache_key] = []
             return []
         rows: List[Dict[str, Any]] = []
-        dl_sym = norm
-        dl_exch = (exchange or "NSE").strip().upper()
-        dl_tf = tf_str
-        dl_provider = provider
-        dl_adj = adjustment_mode
-        try:
-            if hasattr(hist_manager, "download"):
-                dl_meta = hist_manager.download(
-                    symbol=norm,
-                    exchange=dl_exch,
-                    timeframe=tf_str,
-                    from_date=from_date,
-                    to_date=to_date,
-                    provider=provider,
-                    adjustment_mode=adjustment_mode,
-                    fetcher=fetcher,
-                )
-                if isinstance(dl_meta, dict):
-                    dl_sym = str(dl_meta.get("symbol") or dl_sym)
-                    dl_exch = str(dl_meta.get("exchange") or dl_exch)
-                    dl_tf = str(dl_meta.get("timeframe") or dl_tf)
-                    dl_provider = dl_meta.get("provider") or dl_provider
-                    dl_adj = dl_meta.get("adjustment_mode") or dl_adj
-        except Exception:
-            # Fall through to local cached storage read if network fetch fails
-            pass
-        try:
+        base_exch = (exchange or "NSE").strip().upper()
+        primary_prov = (provider or "").strip().lower() or None
+
+        def _try_load(prov_arg: Optional[str], adj_arg: Optional[str], *, do_download: bool) -> List[Dict[str, Any]]:
+            dl_sym = norm
+            dl_exch = base_exch
+            dl_tf = tf_str
+            dl_provider = prov_arg
+            dl_adj = adj_arg
+            if do_download and hasattr(hist_manager, "download"):
+                try:
+                    dl_meta = hist_manager.download(
+                        symbol=norm,
+                        exchange=dl_exch,
+                        timeframe=tf_str,
+                        from_date=from_date,
+                        to_date=to_date,
+                        provider=prov_arg,
+                        adjustment_mode=adj_arg,
+                        fetcher=fetcher,
+                    )
+                    if isinstance(dl_meta, dict):
+                        dl_sym = str(dl_meta.get("symbol") or dl_sym)
+                        dl_exch = str(dl_meta.get("exchange") or dl_exch)
+                        dl_tf = str(dl_meta.get("timeframe") or dl_tf)
+                        dl_provider = dl_meta.get("provider") or dl_provider
+                        dl_adj = dl_meta.get("adjustment_mode") or dl_adj
+                except Exception:
+                    return []
             if hasattr(hist_manager, "get_records"):
-                rec_kwargs: Dict[str, Any] = {
-                    "symbol": dl_sym,
-                    "exchange": dl_exch,
-                    "timeframe": dl_tf,
-                    "from_date": from_date,
-                    "to_date": to_date,
-                    "view": "full",
-                }
-                if dl_provider is not None:
-                    rec_kwargs["provider"] = dl_provider
-                if dl_adj is not None:
-                    rec_kwargs["adjustment_mode"] = dl_adj
-                records = hist_manager.get_records(**rec_kwargs)
-                if isinstance(records, dict):
-                    rows = list(records.get("rows") or [])
-        except Exception:
-            rows = []
+                try:
+                    rec_kwargs: Dict[str, Any] = {
+                        "symbol": dl_sym,
+                        "exchange": dl_exch,
+                        "timeframe": dl_tf,
+                        "from_date": from_date,
+                        "to_date": to_date,
+                        "view": "full",
+                    }
+                    if dl_provider is not None:
+                        rec_kwargs["provider"] = dl_provider
+                    if dl_adj is not None:
+                        rec_kwargs["adjustment_mode"] = dl_adj
+                    records = hist_manager.get_records(**rec_kwargs)
+                    if isinstance(records, dict):
+                        return list(records.get("rows") or [])
+                except Exception:
+                    return []
+            return []
+
+        # 1) Try primary provider download + read
+        rows = _try_load(primary_prov, adjustment_mode, do_download=True)
+
+        # 2) If primary provider failed/returned empty (e.g. unauthenticated broker or missing index key),
+        #    check local cached records across any provider first, then fall back to yfinance.
+        if not rows:
+            rows = _try_load(None, adjustment_mode, do_download=False)
+        if not rows and adjustment_mode not in (None, "raw"):
+            rows = _try_load(None, "raw", do_download=False)
+        if not rows and primary_prov != "yfinance":
+            rows = _try_load("yfinance", adjustment_mode, do_download=True)
+        if not rows and primary_prov != "yfinance" and adjustment_mode not in (None, "raw"):
+            rows = _try_load("yfinance", "raw", do_download=True)
+
         if post_filter is not None and rows:
             try:
                 rows = list(post_filter(rows))

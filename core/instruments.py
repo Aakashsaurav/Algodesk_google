@@ -629,6 +629,14 @@ class InstrumentIndex:
                 [sym, *extra_params, today_str],
             ).fetchone()
 
+        # 2b) Index display-name fallback (e.g. "NIFTY 50", "NIFTY 500", "NIFTY BANK")
+        if not row and not exp_norm and strike is None:
+            row = conn.execute(
+                f"SELECT instrument_key, instrument_token FROM instruments "
+                f"WHERE name = ? COLLATE NOCASE AND UPPER(instrument_type) = 'INDEX' AND {extra_where} {order_sql}",
+                [sym, *extra_params, today_str],
+            ).fetchone()
+
         # 3) Cross-broker F&O fallback (indexed on trading_symbol COLLATE NOCASE)
         if not row and exch in {"NFO", "BFO", "MCX", "NSE_FO", "BSE_FO", "MCX_FO"}:
             ref = conn.execute(
@@ -656,6 +664,29 @@ class InstrumentIndex:
                 ).fetchone()
 
         if not row:
+            # 4) Canonical Upstox benchmark index keys when instrument master hasn't synced index aliases
+            if bid == "upstox" and not exp_norm and strike is None:
+                _upstox_index_keys = {
+                    "NIFTY 50": "NSE_INDEX|Nifty 50",
+                    "NIFTY50": "NSE_INDEX|Nifty 50",
+                    "NIFTY": "NSE_INDEX|Nifty 50",
+                    "NIFTY 500": "NSE_INDEX|Nifty 500",
+                    "NIFTY500": "NSE_INDEX|Nifty 500",
+                    "NIFTY BANK": "NSE_INDEX|Nifty Bank",
+                    "NIFTYBANK": "NSE_INDEX|Nifty Bank",
+                    "BANKNIFTY": "NSE_INDEX|Nifty Bank",
+                    "NIFTY NEXT 50": "NSE_INDEX|Nifty Next 50",
+                    "NIFTY IT": "NSE_INDEX|Nifty IT",
+                    "NIFTY FIN SERVICE": "NSE_INDEX|Nifty Fin Service",
+                    "FINNIFTY": "NSE_INDEX|Nifty Fin Service",
+                    "NIFTY MIDCAP 100": "NSE_INDEX|Nifty Midcap 100",
+                    "NIFTY SMALLCAP 100": "NSE_INDEX|Nifty Smallcap 100",
+                    "NIFTY F&O": "NSE_INDEX|Nifty 50",
+                    "SENSEX": "BSE_INDEX|SENSEX",
+                }
+                fallback_key = _upstox_index_keys.get(sym)
+                if fallback_key:
+                    return fallback_key
             return None
         return self._extract_broker_identifier(dict(row), bid) or None
 

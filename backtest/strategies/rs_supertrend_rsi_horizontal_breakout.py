@@ -197,8 +197,15 @@ class RSSupertrendRSIHorizontalBreakoutStrategy(BacktestStrategy):
 
             frozen_series[i] = frozen_resistance
 
-            # Entry: completed candle closes strictly above frozen resistance while all 3 filters stay valid
-            if all_valid and frozen_resistance is not None and closes[i] > frozen_resistance:
+            # Entry: fresh breakout candle that crosses and closes strictly above frozen resistance
+            # (previous completed candle closed at or below frozen resistance) while all 3 filters stay valid
+            if (
+                all_valid
+                and frozen_resistance is not None
+                and i > 0
+                and closes[i - 1] <= frozen_resistance
+                and closes[i] > frozen_resistance
+            ):
                 entries[i] = True
 
             # Exit: any 2 of the 3 filters become false

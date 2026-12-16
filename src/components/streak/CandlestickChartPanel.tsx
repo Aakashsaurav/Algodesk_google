@@ -106,6 +106,7 @@ function normalizeTs(value: string): string {
 function oscillatorGroupKey(label: string): string {
   const norm = label.toLowerCase().replace(/\s+/g, '');
   if (norm.startsWith('macd')) return 'macd';
+  if (norm.startsWith('rs(') || norm.startsWith('relative_strength')) return 'rs';
   if (norm.startsWith('rsi')) return 'rsi';
   if (norm.startsWith('stoch')) return 'stoch';
   if (norm.startsWith('adx') || norm.startsWith('plus_di') || norm.startsWith('minus_di')) return 'adx';

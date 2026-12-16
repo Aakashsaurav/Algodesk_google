@@ -33,7 +33,10 @@ from backtest.engine import (
     BacktestEngine,
     backtest_engine,
     collect_strategy_indicators,
+    compute_warmup_preload_from_date,
+    find_eval_start_idx,
     format_bar_timestamp,
+    rebase_sr_zone_spans,
     within_time_window,
 )
 from backtest.metrics import (
@@ -455,6 +458,10 @@ class PortfolioBacktestEngine:
         ):
             return None
 
+        # Skip internal strategy filter-count diagnostic counters from cluttering oscillator panes
+        if base_norm in {"activefilterspassed", "filters_passed", "filterspassed"}:
+            return None
+
         non_null = [v for v in values if v is not None and math.isfinite(v)]
         if not non_null:
             return None
@@ -479,14 +486,16 @@ class PortfolioBacktestEngine:
             return {"pane": "oscillator", "kind": "line", "levels": [0.0]}
 
         osc_prefixes = (
-            "rsi", "macd", "adx", "plus_di", "minus_di", "stoch", "atr",
+            "rs(", "relative_strength", "rsi", "macd", "adx", "plus_di", "minus_di", "stoch", "atr",
             "roc", "cci", "mfi", "williams", "willr", "obv", "cmf", "aroon",
             "volsma", "vol_sma", "volume_sma", "supertrend_dir", "supertrenddir",
             "momentum", "mom(", "ao(", "uo(", "tsi(", "trix", "dpo", "bop", "cmo", "kst",
         )
         if any(base_norm.startswith(p) for p in osc_prefixes):
             levels: List[float] = []
-            if base_norm.startswith("rsi"):
+            if base_norm.startswith(("rs(", "relative_strength")):
+                levels = [0.0]
+            elif base_norm.startswith("rsi"):
                 levels = [30.0, 70.0]
             elif base_norm.startswith("stoch"):
                 levels = [20.0, 80.0]
@@ -500,7 +509,8 @@ class PortfolioBacktestEngine:
             "sma", "ema", "wma", "dema", "tema", "hma", "vwma", "rma", "kama", "alma",
             "vwap", "supertrend", "bb_", "bollinger", "keltner", "kc_", "donchian", "dc_",
             "rollinghigh", "rollinglow", "ichimoku", "tenkan", "kijun", "senkou", "chikou",
-            "psar", "parabolic", "pivot", "max(", "min(", "high(", "low(", "open(", "close(",
+            "psar", "parabolic", "pivot", "frozenresistance", "pivotresistance",
+            "max(", "min(", "high(", "low(", "open(", "close(",
         )
         if any(base_norm.startswith(p) for p in overlay_prefixes):
             return {"pane": "overlay", "kind": "line", "levels": []}
@@ -790,6 +800,7 @@ class PortfolioBacktestEngine:
         provider: Optional[str] = None,
         backend: str = CANONICAL_INDICATOR_BACKEND,
         enforce_min_warmup: bool = True,
+        preload_warmup: Optional[bool] = None,
         fetcher: Optional[Callable[..., List[Dict[str, Any]]]] = None,
         progress_cb: Optional[Callable[[int, int, str], None]] = None,
         cancel_event: Optional[threading.Event] = None,
@@ -945,6 +956,7 @@ class PortfolioBacktestEngine:
                 backend=resolved_backend,
                 backend_requested=backend,
                 enforce_min_warmup=enforce_min_warmup,
+                preload_warmup=preload_warmup,
                 fetcher=fetcher,
                 progress_cb=progress_cb,
                 cancel_event=cancel_event,
@@ -1002,6 +1014,7 @@ class PortfolioBacktestEngine:
             backend=resolved_backend,
             backend_requested=backend,
             enforce_min_warmup=enforce_min_warmup,
+            preload_warmup=preload_warmup,
             fetcher=fetcher,
             progress_cb=progress_cb,
             cancel_event=cancel_event,
@@ -1051,6 +1064,7 @@ class PortfolioBacktestEngine:
         backend: str = CANONICAL_INDICATOR_BACKEND,
         backend_requested: Optional[str] = None,
         enforce_min_warmup: bool = True,
+        preload_warmup: Optional[bool] = None,
         fetcher: Optional[Callable[..., List[Dict[str, Any]]]] = None,
         progress_cb: Optional[Callable[[int, int, str], None]] = None,
         cancel_event: Optional[threading.Event] = None,
@@ -1070,6 +1084,7 @@ class PortfolioBacktestEngine:
         total_net_pnl = 0.0
         max_warmup_enforced = 0
         max_rec_period = 0
+        max_warmup_preloaded = 0
 
         curve_by_date: Dict[str, List[float]] = {}
         export_by_symbol: Dict[str, List[Dict[str, Any]]] = {}
@@ -1117,12 +1132,14 @@ class PortfolioBacktestEngine:
                     provider=provider,
                     backend=resolved_backend,
                     enforce_min_warmup=enforce_min_warmup,
+                    preload_warmup=preload_warmup,
                     collect_export=persist_run,
                     fetcher=fetcher,
                     cancel_event=cancel_event,
                 )
                 max_warmup_enforced = max(max_warmup_enforced, int(res.get("warmup_bars_enforced") or 0))
                 max_rec_period = max(max_rec_period, int(res.get("max_recursive_period") or 0))
+                max_warmup_preloaded = max(max_warmup_preloaded, int(res.get("warmup_preloaded_bars") or 0))
                 exp = res.pop("_export", None)
                 if exp:
                     export_by_symbol[res["symbol"]] = exp.get("rows") or []
@@ -1347,6 +1364,7 @@ class PortfolioBacktestEngine:
                 "indicator_library_versions": indiv_backend_manifest["library_versions"],
                 "max_recursive_period": max_rec_period,
                 "warmup_bars_enforced": max_warmup_enforced,
+                "warmup_preloaded_bars": max_warmup_preloaded,
             },
             "indicator_backend": resolved_backend,
             "indicator_backend_requested": req_backend,
@@ -1354,6 +1372,7 @@ class PortfolioBacktestEngine:
             "indicator_library_versions": indiv_backend_manifest["library_versions"],
             "max_recursive_period": max_rec_period,
             "warmup_bars_enforced": max_warmup_enforced,
+            "warmup_preloaded_bars": max_warmup_preloaded,
             "ta_backends": indiv_backend_manifest["ta_backends"],
             "from_date": from_date,
             "to_date": to_date,
@@ -1407,6 +1426,7 @@ class PortfolioBacktestEngine:
                 "indicator_backend": resolved_backend,
                 "warmup_multiplier": MIN_RECURSIVE_WARMUP_MULTIPLIER,
                 "warmup_bars_enforced": max_warmup_enforced,
+                "warmup_preloaded_bars": max_warmup_preloaded,
             },
             "warnings": indiv_warnings,
             "indicator_columns": export_ind_cols,
@@ -1510,6 +1530,7 @@ class PortfolioBacktestEngine:
         backend: str = CANONICAL_INDICATOR_BACKEND,
         backend_requested: Optional[str] = None,
         enforce_min_warmup: bool = True,
+        preload_warmup: Optional[bool] = None,
         fetcher: Optional[Callable[..., List[Dict[str, Any]]]] = None,
         progress_cb: Optional[Callable[[int, int, str], None]] = None,
         cancel_event: Optional[threading.Event] = None,
@@ -1664,7 +1685,9 @@ class PortfolioBacktestEngine:
         port_sym_adjustments: Dict[str, Dict[str, Any]] = {}
         max_warmup_enforced = 0
         max_rec_period = 0
+        max_warmup_preloaded = 0
         shared_bench_cache: Dict[Tuple[str, str], List[Dict[str, Any]]] = {}
+        eff_preload_warmup = bool(enforce_min_warmup) if preload_warmup is None else bool(preload_warmup)
 
         for idx, sym in enumerate(symbols):
             if cancel_event is not None and cancel_event.is_set():
@@ -1672,21 +1695,45 @@ class PortfolioBacktestEngine:
             if progress_cb:
                 progress_cb(idx, len(symbols) * 2, f"Preparing {sym} ({idx + 1}/{len(symbols)})...")
             try:
-                rows, dl_meta = self._single._load_candles(
-                    symbol=sym,
-                    exchange=exchange,
-                    timeframe=timeframe,
-                    from_date=from_date,
-                    to_date=to_date,
-                    provider=provider,
-                    fetcher=fetcher,
-                    adjustment_mode=adjustment_mode,
+                strat_inst, _ = self._resolve_strategy(strategy, rule_def=rule_def)
+                req_bars = int(strat_inst.required_bars(params)) if hasattr(strat_inst, "required_bars") else 0
+
+                preload_from_str = from_date
+                if eff_preload_warmup:
+                    cand_preload, _ = compute_warmup_preload_from_date(
+                        from_date,
+                        timeframe,
+                        required_bars=req_bars,
+                        params=params,
+                        rule_def=rule_def,
+                    )
+                    if cand_preload and cand_preload < from_date:
+                        preload_from_str = cand_preload
+
+                all_rows, eval_start_idx, dl_meta, effective_preload_from, preload_note = (
+                    self._single._load_candles_with_warmup(
+                        symbol=sym,
+                        exchange=exchange,
+                        timeframe=timeframe,
+                        from_date=from_date,
+                        to_date=to_date,
+                        preload_from_date=preload_from_str if preload_from_str < from_date else None,
+                        provider=provider,
+                        fetcher=fetcher,
+                        adjustment_mode=adjustment_mode,
+                    )
                 )
+                if preload_note:
+                    history_warnings.append(f"{sym}: {preload_note}")
+
                 total_api_calls += int(dl_meta.get("api_calls_made", 0))
                 total_skipped += int(dl_meta.get("existing_days_skipped", 0))
-                if len(rows) < 15:
-                    errors.append({"symbol": sym, "error": f"Insufficient bars ({len(rows)} < 15)."})
+                eval_rows = all_rows[eval_start_idx:]
+                if len(eval_rows) < 15:
+                    errors.append({"symbol": sym, "error": f"Insufficient bars ({len(eval_rows)} < 15)."})
                     continue
+
+                max_warmup_preloaded = max(max_warmup_preloaded, eval_start_idx)
 
                 sym_adj_mode = str(dl_meta.get("adjustment_mode") or default_adjustment_mode(sym, exchange, timeframe))
                 port_adj_modes.add(sym_adj_mode)
@@ -1696,7 +1743,7 @@ class PortfolioBacktestEngine:
                     else []
                 )
                 sym_disc = enforce_corporate_action_guard(
-                    rows,
+                    eval_rows,
                     sym_actions,
                     adjustment_mode=sym_adj_mode,
                     symbol=dl_meta["symbol"],
@@ -1709,7 +1756,7 @@ class PortfolioBacktestEngine:
                     else None
                 )
                 sym_adj_summary = build_data_adjustment_summary(
-                    rows,
+                    eval_rows,
                     sym_actions,
                     symbol=dl_meta["symbol"],
                     exchange=dl_meta["exchange"],
@@ -1726,16 +1773,14 @@ class PortfolioBacktestEngine:
                         f"{dl_meta['symbol']} raw prices have an unadjusted {first_d['return_pct']:+.2f}% jump on {first_d['date']}."
                     )
 
-                strat_inst, _ = self._resolve_strategy(strategy, rule_def=rule_def)
-                req_bars = int(strat_inst.required_bars(params)) if hasattr(strat_inst, "required_bars") else 0
-                if req_bars > 0 and len(rows) < req_bars:
+                if req_bars > 0 and len(all_rows) < req_bars:
                     history_warnings.append(
-                        f"Insufficient history for {dl_meta['symbol']}: {strat_inst.name} needs {req_bars} bars, only {len(rows)} available."
+                        f"Insufficient history for {dl_meta['symbol']}: {strat_inst.name} needs {req_bars} bars, only {len(all_rows)} available."
                     )
                 bench_resolver = make_historical_benchmark_resolver(
                     self._hist,
                     timeframe=timeframe,
-                    from_date=from_date,
+                    from_date=effective_preload_from,
                     to_date=to_date,
                     exchange=dl_meta["exchange"],
                     provider=provider,
@@ -1744,22 +1789,26 @@ class PortfolioBacktestEngine:
                     shared_cache=shared_bench_cache,
                 )
                 tk = IndicatorToolkit(
-                    rows,
+                    all_rows,
                     backend=resolved_backend,
                     strict_opt_in=True,
                     benchmark_resolver=bench_resolver,
                 )
-                strat_inst.prepare(rows, params, tk)
+                strat_inst.prepare(all_rows, params, tk)
                 sym_warmup = tk.min_warmup_bars if enforce_min_warmup else 0
                 max_warmup_enforced = max(max_warmup_enforced, sym_warmup)
                 max_rec_period = max(max_rec_period, tk.max_recursive_period)
-                if sym_warmup > 0 and len(rows) <= sym_warmup:
+                if sym_warmup > 0 and len(all_rows) <= sym_warmup:
                     history_warnings.append(
-                        f"{dl_meta['symbol']} has {len(rows)} bars (<= minimum recursive warm-up "
+                        f"{dl_meta['symbol']} has {len(all_rows)} bars (<= minimum recursive warm-up "
                         f"{sym_warmup} bars = {MIN_RECURSIVE_WARMUP_MULTIPLIER}× period {tk.max_recursive_period}); signals suppressed."
                     )
-                ind_map = collect_strategy_indicators(strat_inst, tk, len(rows))
-                sr_zones_for_sym = tk.get_sr_zone_spans() if hasattr(tk, "get_sr_zone_spans") else []
+                ind_map = collect_strategy_indicators(strat_inst, tk, len(all_rows))
+                sr_zones_for_sym = rebase_sr_zone_spans(
+                    tk.get_sr_zone_spans() if hasattr(tk, "get_sr_zone_spans") else [],
+                    eval_start_idx,
+                    eval_first_ts=str(eval_rows[0].get("ts_ist") or eval_rows[0].get("trade_date") or ""),
+                )
                 for col_name in ind_map.keys():
                     if col_name not in export_ind_cols:
                         export_ind_cols.append(col_name)
@@ -1770,13 +1819,14 @@ class PortfolioBacktestEngine:
                 bar_by_ts: Dict[str, Tuple[int, Dict[str, Any], Optional[str], bool, float]] = {}
                 export_rows: List[Dict[str, Any]] = []
                 has_custom_direction = type(strat_inst).signal_direction_at is not BacktestStrategy.signal_direction_at
-                for i, bar in enumerate(rows):
+                for rel_i, bar in enumerate(eval_rows):
+                    full_i = eval_start_idx + rel_i
                     ts_key = str(bar.get("ts_ist") or bar.get("trade_date") or "")
-                    if sym_warmup > 0 and i < sym_warmup:
+                    if sym_warmup > 0 and full_i < sym_warmup:
                         eff_entry_dir = None
                         exit_sig = False
                     elif has_custom_direction:
-                        raw_dir, exit_sig = strat_inst.signal_direction_at(i, bar)
+                        raw_dir, exit_sig = strat_inst.signal_direction_at(full_i, bar)
                         eff_entry_dir = resolve_effective_entry_side(
                             raw_dir,
                             side,
@@ -1784,10 +1834,10 @@ class PortfolioBacktestEngine:
                             short_intraday_only=short_intraday_only,
                         )
                     else:
-                        enter_sig, exit_sig = strat_inst.signal_at(i, bar)
+                        enter_sig, exit_sig = strat_inst.signal_at(full_i, bar)
                         eff_entry_dir = ("SELL" if side == "SELL" else "BUY") if enter_sig else None
-                    mom_val = float(roc_10[i]) if (i < len(roc_10) and roc_10[i] is not None) else 0.0
-                    bar_by_ts[ts_key] = (i, bar, eff_entry_dir, bool(exit_sig), mom_val)
+                    mom_val = float(roc_10[full_i]) if (full_i < len(roc_10) and roc_10[full_i] is not None) else 0.0
+                    bar_by_ts[ts_key] = (rel_i, bar, eff_entry_dir, bool(exit_sig), mom_val)
                     all_timestamps.add(ts_key)
 
                     rec: Dict[str, Any] = {
@@ -1801,7 +1851,7 @@ class PortfolioBacktestEngine:
                         "volume": int(float(bar.get("volume") or 0)),
                     }
                     for ind_k, ind_vals in ind_map.items():
-                        iv = ind_vals[i]
+                        iv = ind_vals[full_i]
                         rec[ind_k] = round(float(iv), 4) if iv is not None else ""
                     rec["entry_signal"] = 1 if eff_entry_dir is not None else 0
                     rec["exit_signal"] = 1 if exit_sig else 0
@@ -1811,10 +1861,10 @@ class PortfolioBacktestEngine:
                     export_rows.append(rec)
 
                 sym_series[dl_meta["symbol"]] = {
-                    "bars_count": len(rows),
+                    "bars_count": len(eval_rows),
                     "bar_by_ts": bar_by_ts,
                     "export_rows": export_rows,
-                    "last_close": float(rows[0]["close"]),
+                    "last_close": float(eval_rows[0]["close"]),
                     "sr_zones": sr_zones_for_sym,
                 }
             except (JobCancelledError, UnadjustedCorporateActionError):
@@ -2759,6 +2809,7 @@ class PortfolioBacktestEngine:
             "indicator_library_versions": port_backend_manifest["library_versions"],
             "max_recursive_period": max_rec_period,
             "warmup_bars_enforced": max_warmup_enforced,
+            "warmup_preloaded_bars": max_warmup_preloaded,
             "risk_gate": risk_gate_summary,
             "futures_margin_pct": eff_futures_margin_pct,
             "risk_free_rate_pct": metrics.get("risk_free_rate_pct", config.RISK_FREE_RATE_PCT),
@@ -2811,6 +2862,7 @@ class PortfolioBacktestEngine:
             "indicator_library_versions": port_backend_manifest["library_versions"],
             "max_recursive_period": max_rec_period,
             "warmup_bars_enforced": max_warmup_enforced,
+            "warmup_preloaded_bars": max_warmup_preloaded,
             "ta_backends": port_backend_manifest["ta_backends"],
             "from_date": ordered_ts[0][:10] if ordered_ts else from_date,
             "to_date": port_as_of,
@@ -2879,6 +2931,7 @@ class PortfolioBacktestEngine:
                 "indicator_backend": resolved_backend,
                 "warmup_multiplier": MIN_RECURSIVE_WARMUP_MULTIPLIER,
                 "warmup_bars_enforced": max_warmup_enforced,
+                "warmup_preloaded_bars": max_warmup_preloaded,
             },
             "reproducibility_manifest": reproducibility_manifest,
             "warnings": manifest_warnings,

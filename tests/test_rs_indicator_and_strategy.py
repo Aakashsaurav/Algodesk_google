@@ -548,6 +548,274 @@ class TestVisualRulesAndFormulaRSIntegration(unittest.TestCase):
         flags, _ = evaluate_formula_condition("RS(55) > -999", syn, tk)
         self.assertTrue(flags[-1])
 
+    def test_cross_provider_daily_timestamp_alignment_no_one_day_lag(self) -> None:
+        # Stock daily bars from Upstox use T00:00:00+05:30; Yahoo Finance daily bars use T09:15:00+05:30.
+        # Same-date daily closes must align on the exact same trade_date (never lagged by 1 day).
+        dates = _make_business_dates(12)
+        stock_bars = _make_bars_from_closes([100.0 + i * 2.0 for i in range(12)], dates=dates)
+        bench_bars = _make_bars_from_closes([20000.0 + i * 100.0 for i in range(12)], dates=dates)
+        for b in stock_bars:
+            b["ts_ist"] = f"{b['trade_date']}T00:00:00+05:30"
+        for b in bench_bars:
+            b["ts_ist"] = f"{b['trade_date']}T09:15:00+05:30"
+
+        rs = compute_relative_strength_series(stock_bars, bench_bars, period=5)
+        expected_last = (
+            (stock_bars[-1]["close"] / stock_bars[-6]["close"])
+            / (bench_bars[-1]["close"] / bench_bars[-6]["close"])
+            - 1.0
+        ) * 100.0
+        self.assertIsNotNone(rs[-1])
+        self.assertAlmostEqual(float(rs[-1]), expected_last, places=9)
+
+    def test_benchmark_resolver_falls_back_when_primary_provider_fails(self) -> None:
+        dates = _make_business_dates(10)
+        bench_bars = _make_bars_from_closes([20000.0 + i * 50.0 for i in range(10)], dates=dates)
+
+        class _FailingUpstoxHistManager(_FakeHistManager):
+            def download(self, *, symbol: str, provider: Optional[str] = None, **kwargs: Any) -> Dict[str, Any]:
+                if (provider or "").lower() == "upstox":
+                    raise ValueError("Upstox not connected")
+                return super().download(symbol=symbol, provider=provider, **kwargs)
+
+            def get_records(self, *, symbol: str, provider: Optional[str] = None, **kwargs: Any) -> Dict[str, Any]:
+                if (provider or "").lower() == "upstox":
+                    return {"rows": []}
+                return super().get_records(symbol=symbol, provider=provider, **kwargs)
+
+        hist = _FailingUpstoxHistManager({"NIFTY 50": bench_bars})
+        resolver = make_historical_benchmark_resolver(
+            hist,
+            timeframe="1day",
+            from_date=dates[0],
+            to_date=dates[-1],
+            provider="upstox",
+        )
+        rows = resolver("NIFTY 50")
+        self.assertEqual(len(rows), 10)
+
+    def test_upstox_index_key_resolution_and_chart_indicator_classification(self) -> None:
+        from backtest.portfolio import PortfolioBacktestEngine
+        from core.instruments import instrument_index
+
+        self.assertEqual(instrument_index.resolve_key("NIFTY 50", broker_id="upstox"), "NSE_INDEX|Nifty 50")
+        self.assertEqual(instrument_index.resolve_key("NIFTY 500", broker_id="upstox"), "NSE_INDEX|Nifty 500")
+
+        closes = [100.0, 102.0, 105.0]
+        all_cols = {"rs(55,nifty50)", "rsi(14)", "supertrend(10,3)", "frozenresistance", "pivotresistance(10/3)", "activefilterspassed"}
+        rs_cls = PortfolioBacktestEngine._classify_indicator_series("RS(55,NIFTY 50)", [None, 1.5, 2.3], closes, all_cols)
+        self.assertEqual(rs_cls, {"pane": "oscillator", "kind": "line", "levels": [0.0]})
+        frz_cls = PortfolioBacktestEngine._classify_indicator_series("FrozenResistance", [None, 101.0, 101.0], closes, all_cols)
+        self.assertEqual(frz_cls, {"pane": "overlay", "kind": "line", "levels": []})
+        cnt_cls = PortfolioBacktestEngine._classify_indicator_series("ActiveFiltersPassed", [1.0, 2.0, 3.0], closes, all_cols)
+        self.assertIsNone(cnt_cls)
+
+    def test_rs_breakout_requires_fresh_close_above_crossover(self) -> None:
+        # Build a series where resistance freezes and price breaks above on one bar,
+        # then stays above frozen resistance for several subsequent bars.
+        # Entry signal must trigger ONLY on the fresh crossover bar (closes[i-1] <= frz < closes[i]).
+        n = 110
+        dates = _make_business_dates(n)
+        bench_closes = [20000.0] * n
+        stock_closes: List[float] = []
+        for i in range(n):
+            if i < 55:
+                stock_closes.append(100.0 + (i % 4) * 0.2)
+            elif i < 65:
+                stock_closes.append(102.0 + (i - 55) * 1.2)
+            elif i == 65:
+                stock_closes.append(120.0)  # clear 10/3 swing high peak (high ~ 121.2)
+            elif i < 75:
+                stock_closes.append(114.0 + (i - 66) * 0.4)
+            elif i < 82:
+                stock_closes.append(116.0 + (i - 75) * 0.5)
+            elif i == 82:
+                stock_closes.append(126.0)  # fresh breakout strictly above frozen resistance
+            else:
+                stock_closes.append(128.0 + (i - 83) * 0.5)  # stays above frozen resistance
+
+        stock_bars = _make_bars_from_closes(stock_closes, dates=dates)
+        stock_bars[65]["high"] = 122.0
+        bench_bars = _make_bars_from_closes(bench_closes, dates=dates)
+
+        tk = IndicatorToolkit(stock_bars, benchmark_resolver=lambda _b: bench_bars)
+        strat = RSSupertrendRSIHorizontalBreakoutStrategy()
+        params = strat.resolve_params({})
+        strat.prepare(stock_bars, params, tk)
+
+        entry_indices = [i for i in range(n) if strat.signal_at(i, stock_bars[i])[0]]
+        self.assertGreaterEqual(len(entry_indices), 1, "Expected at least one fresh breakout entry")
+        frz = strat.get_indicator_series()["FrozenResistance"]
+        for idx in entry_indices:
+            self.assertGreater(idx, 0)
+            self.assertIsNotNone(frz[idx])
+            self.assertLessEqual(
+                stock_bars[idx - 1]["close"],
+                float(frz[idx]),
+                f"Entry at bar {idx} was not a fresh crossover (prev_close={stock_bars[idx - 1]['close']} > frz={frz[idx]})",
+            )
+            self.assertGreater(stock_bars[idx]["close"], float(frz[idx]))
+        # Subsequent bars staying above frozen resistance must NOT re-trigger
+        last_entry = entry_indices[-1]
+        if last_entry + 3 < n:
+            for j in range(last_entry + 1, min(n, last_entry + 5)):
+                if frz[j] == frz[last_entry] and stock_bars[j - 1]["close"] > float(frz[j]):
+                    self.assertFalse(
+                        strat.signal_at(j, stock_bars[j])[0],
+                        f"Bar {j} should not re-trigger entry while already above frozen resistance",
+                    )
+
+    def test_universal_warmup_preload_all_strategies_single_and_portfolio(self) -> None:
+        """
+        Verify universal warm-up history pre-loading works for ALL strategies
+        (non-RS like ema_crossover AND RS breakout) in both BacktestEngine and
+        PortfolioBacktestEngine (individual + portfolio modes):
+        - Loads pre-window bars before `from_date` to satisfy 5x recursive warm-up
+        - Allows valid trades immediately from the start of `[from_date, to_date]`
+        - Keeps `from_date` and `bars_evaluated` strictly bound to `[from_date, to_date]`
+        - Falls back cleanly if pre-window history is unavailable
+        """
+        import tempfile
+        from pathlib import Path
+        from backtest.portfolio import PortfolioBacktestEngine
+        from core.historical import HistoricalDataManager
+
+        n = 210
+        dates = _make_business_dates(n)
+        # First 123 bars: steady downtrend; right after eval_start (`dates[121]`)
+        # a sharp rally triggers an EMA(5)/EMA(12) golden cross inside the first 10 eval bars!
+        closes: List[float] = []
+        for i in range(n):
+            if i < 123:
+                closes.append(200.0 - i * 0.4)
+            elif i < 150:
+                closes.append(150.8 + (i - 122) * 3.5)
+            elif i < 180:
+                closes.append(245.0 - (i - 149) * 2.2)
+            else:
+                closes.append(179.0 + (i - 179) * 2.5)
+        full_bars = _make_bars_from_closes(closes, dates=dates)
+        # Use an NSE non-holiday trading date (`2024-06-18`; `2024-06-17` was Bakri Eid)
+        eval_start = dates[121]
+        eval_end = dates[-1]
+
+        def _range_fetcher(sym: str, exch: str, tf: str, start_d: Any, end_d: Any) -> List[Dict[str, Any]]:
+            s = start_d.isoformat() if hasattr(start_d, "isoformat") else str(start_d)[:10]
+            e = end_d.isoformat() if hasattr(end_d, "isoformat") else str(end_d)[:10]
+            return [b for b in full_bars if s <= b["trade_date"] <= e]
+
+        with tempfile.TemporaryDirectory() as td:
+            hist = HistoricalDataManager(db_path=Path(td) / "ohlcv.db")
+            eng = BacktestEngine(hist_manager=hist)
+
+            # 1) Single-symbol BacktestEngine with EMA(5)/EMA(12) -> warmup_bars_enforced=60
+            res_single = eng.run(
+                symbol="PRELOADTEST",
+                exchange="NSE",
+                strategy="ema_crossover",
+                params={"fast_period": 5, "slow_period": 12},
+                timeframe="1day",
+                from_date=eval_start,
+                to_date=eval_end,
+                provider="upstox",
+                adjustment_mode="raw",
+                charges_profile="zero",
+                execution_profile="zero",
+                enforce_min_warmup=True,
+                fetcher=_range_fetcher,
+            )
+            expected_eval_bars = res_single["bars_evaluated"]
+            self.assertEqual(res_single["from_date"], eval_start)
+            self.assertGreaterEqual(expected_eval_bars, 70)
+            self.assertLess(expected_eval_bars, n - 100)
+            self.assertEqual(res_single["warmup_bars_enforced"], 60)
+            self.assertGreaterEqual(res_single["warmup_preloaded_bars"], 60)
+            self.assertGreaterEqual(len(res_single["trades"]), 1)
+            # First trade MUST happen early in the requested window (< 60) because warm-up was pre-loaded!
+            self.assertLess(
+                int(res_single["trades"][0]["entry_bar_idx"]),
+                60,
+                f"Expected early trade after warm-up pre-load, got trades={res_single['trades']}",
+            )
+
+            # 2) PortfolioBacktestEngine (both portfolio & individual modes)
+            peng = PortfolioBacktestEngine(
+                hist_manager=hist,
+                single_engine=eng,
+                runs_file=Path(td) / "runs.json",
+            )
+            res_port = peng.run(
+                mode="portfolio",
+                symbols=["PRELOADTEST"],
+                exchange="NSE",
+                strategy="ema_crossover",
+                params={"fast_period": 5, "slow_period": 12},
+                timeframe="1day",
+                from_date=eval_start,
+                to_date=eval_end,
+                provider="upstox",
+                adjustment_mode="raw",
+                charges_profile="zero",
+                execution_profile="zero",
+                enforce_min_warmup=True,
+                fetcher=_range_fetcher,
+                persist_run=False,
+            )
+            self.assertEqual(res_port["from_date"], eval_start)
+            self.assertGreaterEqual(res_port["warmup_preloaded_bars"], 60)
+            self.assertGreaterEqual(len(res_port["trades"]), 1)
+            self.assertEqual(res_port["trades"][0]["entry_date"], res_single["trades"][0]["entry_date"])
+
+            res_indiv = peng.run(
+                mode="individual",
+                symbols=["PRELOADTEST"],
+                exchange="NSE",
+                strategy="ema_crossover",
+                params={"fast_period": 5, "slow_period": 12},
+                timeframe="1day",
+                from_date=eval_start,
+                to_date=eval_end,
+                provider="upstox",
+                adjustment_mode="raw",
+                charges_profile="zero",
+                execution_profile="zero",
+                enforce_min_warmup=True,
+                fetcher=_range_fetcher,
+                persist_run=False,
+            )
+            self.assertGreaterEqual(res_indiv["warmup_preloaded_bars"], 60)
+            self.assertGreaterEqual(len(res_indiv["trades"]), 1)
+
+            # 3) Graceful fallback when pre-window fetch fails
+            hist_fb = HistoricalDataManager(db_path=Path(td) / "ohlcv_fb.db")
+            eng_fb = BacktestEngine(hist_manager=hist_fb)
+
+            def _failing_preload_fetcher(sym: str, exch: str, tf: str, start_d: Any, end_d: Any) -> List[Dict[str, Any]]:
+                s = start_d.isoformat() if hasattr(start_d, "isoformat") else str(start_d)[:10]
+                if s < eval_start:
+                    raise RuntimeError("pre-window unavailable")
+                return _range_fetcher(sym, exch, tf, start_d, end_d)
+
+            res_fb = eng_fb.run(
+                symbol="PRELOADFB",
+                exchange="NSE",
+                strategy="ema_crossover",
+                params={"fast_period": 5, "slow_period": 12},
+                timeframe="1day",
+                from_date=eval_start,
+                to_date=eval_end,
+                provider="upstox",
+                adjustment_mode="raw",
+                charges_profile="zero",
+                execution_profile="zero",
+                enforce_min_warmup=True,
+                fetcher=_failing_preload_fetcher,
+            )
+            self.assertTrue(res_fb["ok"])
+            self.assertEqual(res_fb["warmup_preloaded_bars"], 0)
+            self.assertEqual(res_fb["bars_evaluated"], expected_eval_bars)
+            self.assertTrue(any("fell back" in w.lower() for w in res_fb["warnings"]))
+
 
 if __name__ == "__main__":
     unittest.main()
