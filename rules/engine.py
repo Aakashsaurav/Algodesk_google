@@ -26,7 +26,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from backtest.base import BacktestStrategy
 from config import IST_TZ, config
-from indicators.toolkit import IndicatorToolkit
+from indicators.toolkit import DEFAULT_RS_BENCHMARK, IndicatorToolkit, normalize_benchmark_symbol
 from rules.formula import evaluate_formula_condition, evaluate_formula_series
 from screener.base import BaseScreen, ColumnSpec, ParamSpec, ScreenMatch
 
@@ -59,6 +59,7 @@ SUPPORTED_OPERANDS: List[Dict[str, Any]] = [
     {"id": "stoch_k", "label": "Stochastic %K", "kind": "indicator", "default_period": 14},
     {"id": "stoch_d", "label": "Stochastic %D", "kind": "indicator", "default_period": 3},
     {"id": "roc", "label": "ROC (%)", "kind": "indicator", "default_period": 10},
+    {"id": "rs", "label": "Relative Strength (RS vs Benchmark)", "kind": "indicator", "default_period": 55, "default_benchmark": DEFAULT_RS_BENCHMARK},
     {"id": "rolling_high", "label": "Rolling High", "kind": "indicator", "default_period": 20},
     {"id": "rolling_low", "label": "Rolling Low", "kind": "indicator", "default_period": 20},
     {"id": "vol_sma", "label": "Volume SMA", "kind": "volume", "default_period": 20},
@@ -270,6 +271,9 @@ def _compute_operand_series(
         series = tk.stoch(d_period=max(2, period))["d"]
     elif op_type == "roc":
         series = tk.roc(max(1, period))
+    elif op_type == "rs":
+        bench = str(spec.get("benchmark") or DEFAULT_RS_BENCHMARK).strip() or DEFAULT_RS_BENCHMARK
+        series = tk.rs(period=max(1, period), benchmark=bench)
     elif op_type == "rolling_high":
         series = tk.rolling_high(max(2, period))
     elif op_type == "rolling_low":
@@ -349,6 +353,10 @@ def _operand_label(spec: Dict[str, Any]) -> str:
         rb = int(spec.get("right_bars") or period or 5)
         htf_tag = ",HTF" if spec.get("htf_confluence") else ""
         base = f"{op.upper()}({lb},{rb}{htf_tag})"
+    elif op == "rs":
+        p_int = int(period or 55)
+        bench_norm = normalize_benchmark_symbol(str(spec.get("benchmark") or DEFAULT_RS_BENCHMARK))
+        base = f"RS({p_int})" if bench_norm == DEFAULT_RS_BENCHMARK else f"RS({p_int},{bench_norm})"
     else:
         base = f"{op.upper()}({int(period)})" if period and op not in {"close", "open", "high", "low", "volume"} else op.upper()
     if mult != 1.0:
@@ -558,7 +566,7 @@ class CompiledVisualScreen(BaseScreen):
             return ("price", 2)
         if op in {"rsi", "rsi_ma", "adx", "plus_di", "minus_di", "stoch_k", "stoch_d"}:
             return ("number", 1)
-        if op in {"roc"} or "pct" in op:
+        if op in {"roc", "rs"} or "pct" in op:
             return ("signed_pct", 2)
         return ("number", 2)
 
@@ -608,7 +616,16 @@ class CompiledVisualScreen(BaseScreen):
         chart_type = str(self.rule_def.get("chart_type") or "candlestick").strip().lower()
         eval_candles = to_heikin_ashi_candles(candles) if chart_type == "heikin_ashi" else candles
         eval_backend = getattr(tk, "resolved_backend", getattr(tk, "backend", "builtin"))
-        eval_tk = IndicatorToolkit(eval_candles, backend=eval_backend) if chart_type == "heikin_ashi" else tk
+        eval_tk = (
+            IndicatorToolkit(
+                eval_candles,
+                backend=eval_backend,
+                benchmark_resolver=getattr(tk, "_benchmark_resolver", None),
+                benchmark_candles=getattr(tk, "_benchmark_candles", None),
+            )
+            if chart_type == "heikin_ashi"
+            else tk
+        )
         prep = _PreparedConditionGroup(self._group, eval_candles, eval_tk)
         if eval_tk is not tk and getattr(eval_tk, "max_recursive_period", 0) > getattr(tk, "max_recursive_period", 0):
             tk.max_recursive_period = eval_tk.max_recursive_period
@@ -655,7 +672,16 @@ class CompiledVisualStrategy(BacktestStrategy):
         chart_type = str(self.rule_def.get("chart_type") or "candlestick").strip().lower()
         eval_candles = to_heikin_ashi_candles(candles) if chart_type == "heikin_ashi" else candles
         eval_backend = getattr(toolkit, "resolved_backend", getattr(toolkit, "backend", "builtin"))
-        eval_tk = IndicatorToolkit(eval_candles, backend=eval_backend) if chart_type == "heikin_ashi" else toolkit
+        eval_tk = (
+            IndicatorToolkit(
+                eval_candles,
+                backend=eval_backend,
+                benchmark_resolver=getattr(toolkit, "_benchmark_resolver", None),
+                benchmark_candles=getattr(toolkit, "_benchmark_candles", None),
+            )
+            if chart_type == "heikin_ashi"
+            else toolkit
+        )
         self._entry_prep = _PreparedConditionGroup(self._entry_group, eval_candles, eval_tk)
         self._exit_prep = _PreparedConditionGroup(self._exit_group, eval_candles, eval_tk)
         if eval_tk is not toolkit and getattr(eval_tk, "max_recursive_period", 0) > getattr(toolkit, "max_recursive_period", 0):

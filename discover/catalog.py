@@ -15,6 +15,22 @@ from typing import Any, Dict, List, Optional
 
 _DISCOVER_ITEMS: List[Dict[str, Any]] = [
     {
+        "id": "disc_py_rs_supertrend_rsi_horizontal_breakout",
+        "category": "strategy",
+        "mode": "python",
+        "name": "RS_Supertrend_RSI_Horizontal_Breakout",
+        "tagline": "Long-only breakout: RS(55) > 0 vs NIFTY 50, Wilder RSI(14) > 50, bullish Supertrend(10, HL2, 3), confirmed 10/3 swing-high resistance freeze & close breakout; exits when any 2 of 3 filters fail.",
+        "timeframe": "1day",
+        "segment": "equity_delivery",
+        "tags": ["Relative Strength", "Horizontal Breakout", "Supertrend + RSI"],
+        "target_id": "rs_supertrend_rsi_horizontal_breakout",
+        "default_symbols": ["RELIANCE", "TCS", "HDFCBANK", "INFY", "ICICIBANK", "SBIN", "LT", "BHARTIARTL"],
+        "stop_loss_pct": 0.0,
+        "take_profit_pct": 0.0,
+        "max_open_positions": 1,
+        "side": "BUY",
+    },
+    {
         "id": "disc_py_range_breakout_volume_surge",
         "category": "strategy",
         "mode": "python",

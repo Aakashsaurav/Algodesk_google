@@ -20,7 +20,7 @@ import math
 import platform
 import sys
 from collections import deque
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 CANONICAL_INDICATOR_BACKEND = "builtin"
 EXTERNAL_INDICATOR_BACKENDS = ("talib", "pandas_ta", "ta")
@@ -763,6 +763,240 @@ def compute_vcp_metrics(candles: List[Dict[str, Any]]) -> Dict[str, Optional[flo
     }
 
 
+DEFAULT_RS_BENCHMARK = "NIFTY 50"
+
+SUPPORTED_RS_BENCHMARKS: Tuple[str, ...] = (
+    "NIFTY 50",
+    "NIFTY 500",
+    "NIFTY BANK",
+    "NIFTY NEXT 50",
+    "NIFTY IT",
+    "NIFTY FIN SERVICE",
+    "NIFTY MIDCAP 100",
+    "NIFTY SMALLCAP 100",
+    "NIFTY F&O",
+    "SENSEX",
+)
+
+
+def normalize_benchmark_symbol(benchmark: Optional[str]) -> str:
+    """Normalize a user-supplied benchmark label while allowing any custom asset symbol."""
+    raw = str(benchmark or DEFAULT_RS_BENCHMARK).strip().upper()
+    if not raw:
+        return DEFAULT_RS_BENCHMARK
+    aliases = {
+        "NIFTY": "NIFTY 50",
+        "NIFTY50": "NIFTY 50",
+        "^NSEI": "NIFTY 50",
+        "NIFTY500": "NIFTY 500",
+        "^CRSLDX": "NIFTY 500",
+        "BANKNIFTY": "NIFTY BANK",
+        "NIFTYBANK": "NIFTY BANK",
+        "^NSEBANK": "NIFTY BANK",
+        "NIFTYNEXT50": "NIFTY NEXT 50",
+        "NIFTYIT": "NIFTY IT",
+        "FINNIFTY": "NIFTY FIN SERVICE",
+        "NIFTY FNO": "NIFTY F&O",
+        "^BSESN": "SENSEX",
+    }
+    return aliases.get(raw, raw)
+
+
+def _candle_alignment_key(bar: Dict[str, Any]) -> Tuple[str, str]:
+    """Return `(ts_key, date_key)` for strictly causal timestamp alignment."""
+    ts_raw = str(bar.get("ts_ist") or "").strip()
+    date_raw = str(bar.get("trade_date") or "").strip()
+    if not date_raw and len(ts_raw) >= 10:
+        date_raw = ts_raw[:10]
+    ts_key = ts_raw[:19] if ts_raw else (f"{date_raw}T23:59:59" if date_raw else "")
+    return ts_key, date_raw
+
+
+def compute_relative_strength_series(
+    candles: List[Dict[str, Any]],
+    benchmark_candles: Optional[List[Dict[str, Any]]] = None,
+    period: int = 55,
+) -> List[Optional[float]]:
+    """
+    Compute Relative Strength (RS) over `period` bars against a benchmark:
+
+        RS(N)_t = ((StockClose(t) / StockClose(t - N)) /
+                   (BenchClose(t) / BenchClose(t - N)) - 1) * 100
+
+    Strictly causal (zero look-ahead):
+    - When `benchmark_candles` is provided, each stock bar at timestamp `ts_t`
+      matches the benchmark bar at `ts_t`, or if missing, the latest completed
+      benchmark bar with timestamp `<= ts_t` (never looking ahead).
+    - When `benchmark_candles` is None, falls back to embedded `benchmark_close`
+      fields on `candles` if present.
+    """
+    n = len(candles)
+    p = max(1, int(period))
+    out: List[Optional[float]] = [None] * n
+    if n <= p:
+        return out
+
+    aligned_bench: List[Optional[float]] = [None] * n
+    if benchmark_candles is not None:
+        bench_entries: List[Tuple[str, str, float]] = []
+        for b in benchmark_candles:
+            try:
+                bc = float(b["close"])
+            except (KeyError, TypeError, ValueError):
+                continue
+            if not math.isfinite(bc) or bc <= 0.0:
+                continue
+            bts, bdate = _candle_alignment_key(b)
+            bench_entries.append((bts, bdate, bc))
+        bench_entries.sort(key=lambda item: item[0])
+
+        # Exact-date fallback map for daily bars where HH:MM:SS timestamps may differ across providers
+        date_to_close: Dict[str, float] = {}
+        for _bts, bdate, bc in bench_entries:
+            if bdate:
+                date_to_close[bdate] = bc
+
+        b_idx = 0
+        b_len = len(bench_entries)
+        last_bc: Optional[float] = None
+        for i, bar in enumerate(candles):
+            sts, sdate = _candle_alignment_key(bar)
+            if sts:
+                while b_idx < b_len and bench_entries[b_idx][0] <= sts:
+                    last_bc = bench_entries[b_idx][2]
+                    b_idx += 1
+                if last_bc is not None:
+                    aligned_bench[i] = last_bc
+                elif sdate and sdate in date_to_close:
+                    # Only match same trade_date (never future dates)
+                    aligned_bench[i] = date_to_close[sdate]
+            elif i < b_len:
+                # Positional alignment when neither series carries timestamps
+                aligned_bench[i] = bench_entries[i][2]
+    else:
+        for i, bar in enumerate(candles):
+            raw_bc = bar.get("benchmark_close")
+            if raw_bc is not None:
+                try:
+                    bc = float(raw_bc)
+                    if math.isfinite(bc) and bc > 0.0:
+                        aligned_bench[i] = bc
+                except (TypeError, ValueError):
+                    pass
+
+    for i in range(p, n):
+        try:
+            sc_now = float(candles[i]["close"])
+            sc_prev = float(candles[i - p]["close"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        bc_now = aligned_bench[i]
+        bc_prev = aligned_bench[i - p]
+        if (
+            bc_now is None
+            or bc_prev is None
+            or sc_now <= 0.0
+            or sc_prev <= 0.0
+            or bc_now <= 0.0
+            or bc_prev <= 0.0
+        ):
+            continue
+        stock_ratio = sc_now / sc_prev
+        bench_ratio = bc_now / bc_prev
+        if bench_ratio <= 0.0:
+            continue
+        rs_val = ((stock_ratio / bench_ratio) - 1.0) * 100.0
+        if math.isfinite(rs_val):
+            out[i] = rs_val
+    return out
+
+
+def make_historical_benchmark_resolver(
+    hist_manager: Any,
+    *,
+    timeframe: str = "1day",
+    from_date: Optional[str] = None,
+    to_date: Optional[str] = None,
+    exchange: str = "NSE",
+    provider: Optional[str] = None,
+    adjustment_mode: Optional[str] = None,
+    fetcher: Optional[Callable[..., List[Dict[str, Any]]]] = None,
+    post_filter: Optional[Callable[[List[Dict[str, Any]]], List[Dict[str, Any]]]] = None,
+    shared_cache: Optional[Dict[Tuple[str, str], List[Dict[str, Any]]]] = None,
+) -> Callable[[str], List[Dict[str, Any]]]:
+    """
+    Create a cached benchmark-candle resolver backed by `HistoricalDataManager`.
+    Used by backtest, portfolio, screener, and deployment engines so benchmark
+    candles (e.g. NIFTY 50, NIFTY 500) are loaded once per run on the exact same timeframe.
+    """
+    cache: Dict[Tuple[str, str], List[Dict[str, Any]]] = shared_cache if shared_cache is not None else {}
+
+    def _resolve(benchmark_symbol: str) -> List[Dict[str, Any]]:
+        norm = normalize_benchmark_symbol(benchmark_symbol)
+        tf_str = str(timeframe or "1day")
+        cache_key = (norm, tf_str)
+        if cache_key in cache:
+            return cache[cache_key]
+        if hist_manager is None:
+            cache[cache_key] = []
+            return []
+        rows: List[Dict[str, Any]] = []
+        dl_sym = norm
+        dl_exch = (exchange or "NSE").strip().upper()
+        dl_tf = tf_str
+        dl_provider = provider
+        dl_adj = adjustment_mode
+        try:
+            if hasattr(hist_manager, "download"):
+                dl_meta = hist_manager.download(
+                    symbol=norm,
+                    exchange=dl_exch,
+                    timeframe=tf_str,
+                    from_date=from_date,
+                    to_date=to_date,
+                    provider=provider,
+                    adjustment_mode=adjustment_mode,
+                    fetcher=fetcher,
+                )
+                if isinstance(dl_meta, dict):
+                    dl_sym = str(dl_meta.get("symbol") or dl_sym)
+                    dl_exch = str(dl_meta.get("exchange") or dl_exch)
+                    dl_tf = str(dl_meta.get("timeframe") or dl_tf)
+                    dl_provider = dl_meta.get("provider") or dl_provider
+                    dl_adj = dl_meta.get("adjustment_mode") or dl_adj
+        except Exception:
+            # Fall through to local cached storage read if network fetch fails
+            pass
+        try:
+            if hasattr(hist_manager, "get_records"):
+                rec_kwargs: Dict[str, Any] = {
+                    "symbol": dl_sym,
+                    "exchange": dl_exch,
+                    "timeframe": dl_tf,
+                    "from_date": from_date,
+                    "to_date": to_date,
+                    "view": "full",
+                }
+                if dl_provider is not None:
+                    rec_kwargs["provider"] = dl_provider
+                if dl_adj is not None:
+                    rec_kwargs["adjustment_mode"] = dl_adj
+                records = hist_manager.get_records(**rec_kwargs)
+                if isinstance(records, dict):
+                    rows = list(records.get("rows") or [])
+        except Exception:
+            rows = []
+        if post_filter is not None and rows:
+            try:
+                rows = list(post_filter(rows))
+            except Exception:
+                pass
+        cache[cache_key] = rows
+        return rows
+
+    return _resolve
+
+
 # ── Unified IndicatorToolkit (TA-Lib -> pandas-ta -> ta -> Builtin) ───────────
 
 
@@ -779,6 +1013,8 @@ class IndicatorToolkit:
         backend: str = CANONICAL_INDICATOR_BACKEND,
         *,
         strict_opt_in: bool = False,
+        benchmark_resolver: Optional[Callable[[str], List[Dict[str, Any]]]] = None,
+        benchmark_candles: Optional[Dict[str, List[Dict[str, Any]]]] = None,
     ) -> None:
         self.candles = candles
         self.n = len(candles)
@@ -799,6 +1035,12 @@ class IndicatorToolkit:
         self.recorded_series: Dict[str, List[Optional[float]]] = {}
         self.max_recursive_period: int = 0
         self._recursive_indicators_used: Dict[str, int] = {}
+        self._benchmark_resolver = benchmark_resolver
+        self._benchmark_candles: Dict[str, List[Dict[str, Any]]] = {
+            normalize_benchmark_symbol(k): list(v)
+            for k, v in (benchmark_candles or {}).items()
+            if isinstance(v, list)
+        }
 
         self._talib = _try_import("talib")
         self._pta = _try_import("pandas_ta")
@@ -1220,6 +1462,49 @@ class IndicatorToolkit:
         self._record_series(f"ROC({period})", out)
         return out
 
+    def get_benchmark_candles(self, benchmark: str = DEFAULT_RS_BENCHMARK) -> Optional[List[Dict[str, Any]]]:
+        """Resolve and cache benchmark candles for `benchmark` on the same timeframe."""
+        norm = normalize_benchmark_symbol(benchmark)
+        if norm in self._benchmark_candles:
+            return self._benchmark_candles[norm]
+        if self._benchmark_resolver is not None:
+            resolved = self._benchmark_resolver(norm)
+            if isinstance(resolved, list) and resolved:
+                self._benchmark_candles[norm] = resolved
+                return resolved
+        return None
+
+    def rs(
+        self,
+        period: int = 55,
+        benchmark: str = DEFAULT_RS_BENCHMARK,
+        benchmark_candles: Optional[List[Dict[str, Any]]] = None,
+    ) -> List[Optional[float]]:
+        """
+        Relative Strength (RS) over `period` bars vs `benchmark` (default NIFTY 50):
+            RS(N) = ((StockClose(t)/StockClose(t-N)) / (BenchClose(t)/BenchClose(t-N)) - 1) * 100
+        """
+        p = max(1, int(period))
+        norm_bench = normalize_benchmark_symbol(benchmark)
+        explicit_b = benchmark_candles is not None
+        key = ("rs", p, norm_bench, id(benchmark_candles) if explicit_b else None)
+        if key in self._cache:
+            return self._cache[key]
+        b_rows = benchmark_candles if explicit_b else self.get_benchmark_candles(norm_bench)
+        out = compute_relative_strength_series(self.candles, benchmark_candles=b_rows, period=p)
+        self._cache[key] = out
+        self._record_series(f"RS({p},{norm_bench})", out)
+        return out
+
+    def relative_strength(
+        self,
+        period: int = 55,
+        benchmark: str = DEFAULT_RS_BENCHMARK,
+        benchmark_candles: Optional[List[Dict[str, Any]]] = None,
+    ) -> List[Optional[float]]:
+        """Alias for `rs(period, benchmark, benchmark_candles)`."""
+        return self.rs(period=period, benchmark=benchmark, benchmark_candles=benchmark_candles)
+
     def rolling_high(self, window: int, include_current: bool = False) -> List[Optional[float]]:
         """
         Rolling highest high over `window` bars.
@@ -1351,10 +1636,12 @@ class IndicatorToolkit:
 __all__ = [
     "BUILTIN_INDICATOR_VERSION",
     "CANONICAL_INDICATOR_BACKEND",
+    "DEFAULT_RS_BENCHMARK",
     "EXTERNAL_INDICATOR_BACKENDS",
     "IndicatorToolkit",
     "MIN_RECURSIVE_WARMUP_MULTIPLIER",
     "RECURSIVE_INDICATOR_TYPES",
+    "SUPPORTED_RS_BENCHMARKS",
     "VALID_INDICATOR_BACKENDS",
     "available_backends",
     "backend_diagnostics",
@@ -1365,6 +1652,7 @@ __all__ = [
     "compute_ema_series",
     "compute_macd_series",
     "compute_min_warmup_bars",
+    "compute_relative_strength_series",
     "compute_roc_series",
     "compute_rsi_wilder_series",
     "compute_sma_series",
@@ -1373,6 +1661,8 @@ __all__ = [
     "compute_vcp_metrics",
     "extract_max_recursive_period",
     "indicator_library_versions",
+    "make_historical_benchmark_resolver",
+    "normalize_benchmark_symbol",
     "refresh_backend_cache",
     "resolve_indicator_backend",
     "rolling_extrema",

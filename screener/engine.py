@@ -38,6 +38,7 @@ from indicators.toolkit import (
     available_backends,
     build_indicator_backend_manifest,
     compute_min_warmup_bars,
+    make_historical_benchmark_resolver,
     resolve_indicator_backend,
 )
 from screener.base import ColumnSpec
@@ -1319,6 +1320,23 @@ class ScreenerEngine:
         sym_adj_summaries: Dict[str, Dict[str, Any]] = {}
         total_api_calls = 0
         total_cached_skipped = 0
+        shared_bench_cache: Dict[Tuple[str, str], List[Dict[str, Any]]] = {}
+
+        def _filter_bench_as_of(b_rows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+            if base_tf == "1minute":
+                return filter_completed_intraday_bars(
+                    b_rows,
+                    tf,
+                    to_date,
+                    eff_as_of_time,
+                    exchange=eff_exch,
+                )
+            return filter_candles_as_of_datetime(
+                b_rows,
+                to_date,
+                eff_as_of_time,
+                is_intraday=False,
+            )
 
         total = len(clean_symbols)
         for idx, sym in enumerate(clean_symbols):
@@ -1416,7 +1434,24 @@ class ScreenerEngine:
                     discontinuity_report=sym_disc,
                 )
 
-                tk = IndicatorToolkit(rows, backend=resolved_backend, strict_opt_in=True)
+                bench_resolver = make_historical_benchmark_resolver(
+                    self._hist,
+                    timeframe=tf,
+                    from_date=from_date,
+                    to_date=to_date,
+                    exchange=eff_exch,
+                    provider=eff_provider,
+                    adjustment_mode=sym_adj_mode,
+                    fetcher=fetcher,
+                    post_filter=_filter_bench_as_of,
+                    shared_cache=shared_bench_cache,
+                )
+                tk = IndicatorToolkit(
+                    rows,
+                    backend=resolved_backend,
+                    strict_opt_in=True,
+                    benchmark_resolver=bench_resolver,
+                )
                 match = screen.evaluate(rows, resolved_params, tk)
                 if not declared_cols and inferred_cols is None and match.metrics:
                     inferred_cols = _infer_columns_from_metrics(match.metrics)

@@ -51,6 +51,7 @@ from indicators.toolkit import (
     available_backends,
     build_indicator_backend_manifest,
     compute_min_warmup_bars,
+    make_historical_benchmark_resolver,
     resolve_indicator_backend,
 )
 from screener.base import BaseScreen, ColumnSpec
@@ -351,6 +352,8 @@ class LiveScreenerEngine:
 
         # Per-symbol runtime cache: {sym: {"base_bars": [...], "forming_bar": dict|None, "row": dict, "last_ltp": float|None, "matched": bool}}
         self._sym_state: Dict[str, Dict[str, Any]] = {}
+        self._bench_cache: Dict[Tuple[str, str], List[Dict[str, Any]]] = {}
+        self._bench_cache_session_id: str = ""
         self._alerts: List[Dict[str, Any]] = []
 
         # Live feed telemetry
@@ -407,7 +410,21 @@ class LiveScreenerEngine:
         if len(candles) < min_req:
             return None
 
-        tk = IndicatorToolkit(candles, backend=self._backend)
+        if self._bench_cache_session_id != self._session_id:
+            self._bench_cache.clear()
+            self._bench_cache_session_id = self._session_id
+        first_d = str(candles[0].get("trade_date") or str(candles[0].get("ts_ist", ""))[:10])[:10] or None
+        last_d = str(candles[-1].get("trade_date") or str(candles[-1].get("ts_ist", ""))[:10])[:10] or None
+        bench_resolver = make_historical_benchmark_resolver(
+            self._hist,
+            timeframe=self._timeframe,
+            from_date=first_d,
+            to_date=last_d,
+            exchange=self._exchange,
+            provider=self._provider,
+            shared_cache=self._bench_cache,
+        )
+        tk = IndicatorToolkit(candles, backend=self._backend, benchmark_resolver=bench_resolver)
         match = screen.evaluate(candles, self._resolved_params, tk)
 
         last_close = float(candles[-1]["close"])

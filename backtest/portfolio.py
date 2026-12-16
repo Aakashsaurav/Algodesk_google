@@ -89,6 +89,7 @@ from indicators.toolkit import (
     available_backends,
     build_indicator_backend_manifest,
     compute_roc_series,
+    make_historical_benchmark_resolver,
     resolve_indicator_backend,
 )
 from screener.universes import universe_resolver
@@ -1663,6 +1664,7 @@ class PortfolioBacktestEngine:
         port_sym_adjustments: Dict[str, Dict[str, Any]] = {}
         max_warmup_enforced = 0
         max_rec_period = 0
+        shared_bench_cache: Dict[Tuple[str, str], List[Dict[str, Any]]] = {}
 
         for idx, sym in enumerate(symbols):
             if cancel_event is not None and cancel_event.is_set():
@@ -1730,7 +1732,23 @@ class PortfolioBacktestEngine:
                     history_warnings.append(
                         f"Insufficient history for {dl_meta['symbol']}: {strat_inst.name} needs {req_bars} bars, only {len(rows)} available."
                     )
-                tk = IndicatorToolkit(rows, backend=resolved_backend, strict_opt_in=True)
+                bench_resolver = make_historical_benchmark_resolver(
+                    self._hist,
+                    timeframe=timeframe,
+                    from_date=from_date,
+                    to_date=to_date,
+                    exchange=dl_meta["exchange"],
+                    provider=provider,
+                    adjustment_mode=sym_adj_mode,
+                    fetcher=fetcher,
+                    shared_cache=shared_bench_cache,
+                )
+                tk = IndicatorToolkit(
+                    rows,
+                    backend=resolved_backend,
+                    strict_opt_in=True,
+                    benchmark_resolver=bench_resolver,
+                )
                 strat_inst.prepare(rows, params, tk)
                 sym_warmup = tk.min_warmup_bars if enforce_min_warmup else 0
                 max_warmup_enforced = max(max_warmup_enforced, sym_warmup)

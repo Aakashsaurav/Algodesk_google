@@ -29,7 +29,11 @@ from deploy.helpers import (
     _evaluate_quote_freshness,
     _now_ist,
 )
-from indicators.toolkit import CANONICAL_INDICATOR_BACKEND, IndicatorToolkit
+from indicators.toolkit import (
+    CANONICAL_INDICATOR_BACKEND,
+    IndicatorToolkit,
+    make_historical_benchmark_resolver,
+)
 from rules.engine import compile_visual_strategy, visual_rule_store
 from screener.live_engine import merge_live_tick_into_candles
 
@@ -376,6 +380,28 @@ class SignalEngine:
 
             dep_backend = str(spec.get("indicator_backend") or CANONICAL_INDICATOR_BACKEND)
             enforce_warmup = bool(spec.get("enforce_min_warmup", True))
+            dep_bench_cache: Dict[Tuple[str, str], List[Dict[str, Any]]] = rt.setdefault("bench_cache", {})
+            dep_hist = getattr(self, "_hist", None)
+
+            def _make_dep_bench_resolver(bar_series: List[Dict[str, Any]]):
+                if not bar_series:
+                    return None
+                first_d = str(bar_series[0].get("trade_date") or str(bar_series[0].get("ts_ist", ""))[:10])[:10] or None
+                last_d = str(bar_series[-1].get("trade_date") or str(bar_series[-1].get("ts_ist", ""))[:10])[:10] or None
+                cache_marker = str(bar_series[-1].get("ts_ist") or last_d or "")
+                if rt.get("bench_cache_bar_ts") != cache_marker:
+                    dep_bench_cache.clear()
+                    rt["bench_cache_bar_ts"] = cache_marker
+                return make_historical_benchmark_resolver(
+                    dep_hist,
+                    timeframe=tf,
+                    from_date=first_d,
+                    to_date=last_d,
+                    exchange=str(rt.get("exchange") or spec.get("exchange") or "NSE"),
+                    provider=spec.get("provider"),
+                    shared_cache=dep_bench_cache,
+                )
+
             if eval_mode == "completed_bar":
                 # Evaluate strategy ONLY when a new completed candle closes (matches backtest semantics
                 # and caches indicators between candle closes on MacBook Air M2).
@@ -383,7 +409,12 @@ class SignalEngine:
                     latest_closed_ts = str(new_base[-1].get("ts_ist") or "")
                     if latest_closed_ts and latest_closed_ts != last_eval_bar_ts:
                         try:
-                            tk = IndicatorToolkit(new_base, backend=dep_backend, strict_opt_in=True)
+                            tk = IndicatorToolkit(
+                                new_base,
+                                backend=dep_backend,
+                                strict_opt_in=True,
+                                benchmark_resolver=_make_dep_bench_resolver(new_base),
+                            )
                             strat_inst.prepare(new_base, spec["params"], tk)
                             eff_warmup = tk.min_warmup_bars if enforce_warmup else 0
                             if eff_warmup > 0 and len(new_base) <= eff_warmup:
@@ -402,7 +433,12 @@ class SignalEngine:
             else:
                 if len(combined) >= 5:
                     try:
-                        tk = IndicatorToolkit(combined, backend=dep_backend, strict_opt_in=True)
+                        tk = IndicatorToolkit(
+                            combined,
+                            backend=dep_backend,
+                            strict_opt_in=True,
+                            benchmark_resolver=_make_dep_bench_resolver(combined),
+                        )
                         strat_inst.prepare(combined, spec["params"], tk)
                         eff_warmup = tk.min_warmup_bars if enforce_warmup else 0
                         if eff_warmup > 0 and len(combined) <= eff_warmup:

@@ -43,6 +43,7 @@ def build_synthetic_candles(n_bars: int = 520, *, base_price: float = 1000.0) ->
             h = round(max(o, c) + spread * 0.55, 2)
             l = round(max(1.0, min(o, c) - spread * 0.55), 2)
             vol = int(120000 + 60000 * (1.0 + math.sin(idx * 0.31)) + (idx % 7) * 5000)
+            bench_close = round(18000.0 + idx * 6.5 + math.sin(idx * 0.045) * 190.0, 2)
             rows.append(
                 {
                     "ts_ist": f"{cur.isoformat()}T15:30:00+05:30",
@@ -53,6 +54,7 @@ def build_synthetic_candles(n_bars: int = 520, *, base_price: float = 1000.0) ->
                     "close": c,
                     "volume": vol,
                     "oi": 0,
+                    "benchmark_close": bench_close,
                 }
             )
             idx += 1

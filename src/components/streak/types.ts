@@ -45,6 +45,7 @@ export interface VisualOperandSpec {
   cluster_atr_multiplier?: number;
   min_strength?: number;
   htf_confluence?: boolean;
+  benchmark?: string;
 }
 
 export interface VisualCondition {

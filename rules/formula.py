@@ -33,10 +33,12 @@ from collections import deque
 from typing import Any, Dict, List, Optional, Tuple, Union
 
 from indicators.toolkit import (
+    DEFAULT_RS_BENCHMARK,
     IndicatorToolkit,
     compute_ema_series,
     compute_rsi_wilder_series,
     compute_sma_series,
+    normalize_benchmark_symbol,
 )
 
 
@@ -611,6 +613,42 @@ class _SafeFormulaEvaluator:
             off = int(self._is_scalar_node(args[1])) if len(args) >= 2 and self._is_scalar_node(args[1]) is not None else 0
             return self._record(f"ROC({p})", _shift_series(self.tk.roc(max(1, p)), off))
 
+        if fn in {"rs", "relative_strength"}:
+            # Supported forms:
+            #   RS(55)
+            #   RS(55, -1)
+            #   RS(55, "NIFTY 500")
+            #   RS(55, "NIFTY 500", -1)
+            p = 55
+            bench = DEFAULT_RS_BENCHMARK
+            off = 0
+            if len(args) > 3:
+                raise ValueError("RS() takes at most 3 arguments: RS(period[, benchmark][, offset]).")
+            if len(args) >= 1:
+                p_sc = self._is_scalar_node(args[0])
+                if p_sc is None or int(p_sc) < 1:
+                    raise ValueError("RS() first argument (period) must be a positive integer.")
+                p = int(p_sc)
+            if len(args) >= 2:
+                if isinstance(args[1], ast.Constant) and isinstance(args[1].value, str):
+                    bench = args[1].value.strip() or DEFAULT_RS_BENCHMARK
+                else:
+                    off_sc = self._is_scalar_node(args[1])
+                    if off_sc is None:
+                        raise ValueError("RS() second argument must be a benchmark symbol string (e.g. \"NIFTY 500\") or integer offset.")
+                    off = int(off_sc)
+            if len(args) == 3:
+                off_sc = self._is_scalar_node(args[2])
+                if off_sc is None:
+                    raise ValueError("RS() third argument (offset) must be an integer.")
+                off = int(off_sc)
+            norm_bench = normalize_benchmark_symbol(bench)
+            res = _shift_series(self.tk.rs(period=max(1, p), benchmark=norm_bench), off)
+            tag = f"RS({p})" if norm_bench == DEFAULT_RS_BENCHMARK else f"RS({p},{norm_bench})"
+            if off != 0:
+                tag = f"{tag}[{-abs(off)}]"
+            return self._record(tag, res)
+
         # 7. Bollinger Bands: BB_Upper(20, 2, 0)
         if fn in {"bb_upper", "bbupper", "bb_middle", "bbmiddle", "bb_lower", "bblower"}:
             p = int(self._is_scalar_node(args[0])) if len(args) >= 1 and self._is_scalar_node(args[0]) is not None else 20
@@ -669,7 +707,7 @@ class _SafeFormulaEvaluator:
 
         raise ValueError(
             f"Unsupported function '{node.func.id}()'. Supported: Open, High, Low, Close, Volume, "
-            f"Max/Period max, Min/Period min, SMA, EMA, WMA, RSI, ATR, ADX, VWAP, Vol_SMA, "
+            f"Max/Period max, Min/Period min, SMA, EMA, WMA, RSI, RS, ATR, ADX, VWAP, Vol_SMA, "
             f"MACD, BB_Upper/Lower, Supertrend, ROC, Abs, Sqrt, Log, Crosses_Above, Crosses_Below."
         )
 
@@ -782,8 +820,17 @@ def validate_formula(expr: str, *, expect_boolean: bool = False) -> Dict[str, An
     if not isinstance(expr, str) or not expr.strip():
         return {"ok": False, "valid": False, "error": "Formula expression cannot be empty.", "series_keys": []}
     sample = [
-        {"date": f"2025-01-{i+1:02d}", "open": 100.0 + i, "high": 102.0 + i, "low": 99.0 + i, "close": 101.0 + i, "volume": 100000 + i * 1000}
-        for i in range(30)
+        {
+            "trade_date": f"2025-{(i // 28) + 1:02d}-{(i % 28) + 1:02d}",
+            "date": f"2025-{(i // 28) + 1:02d}-{(i % 28) + 1:02d}",
+            "open": 100.0 + i,
+            "high": 102.0 + i,
+            "low": 99.0 + i,
+            "close": 101.0 + i,
+            "benchmark_close": 20000.0 + i * 100.0,
+            "volume": 100000 + i * 1000,
+        }
+        for i in range(65)
     ]
     tk = IndicatorToolkit(sample, backend="builtin")
     try:

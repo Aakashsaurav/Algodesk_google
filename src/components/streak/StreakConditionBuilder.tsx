@@ -59,6 +59,12 @@ const PREBUILT_SETUPS: PrebuiltSetup[] = [
     condition: { left: { type: 'rsi', period: 14, offset: 0 }, operator: '>', right: { type: 'number', value: 60 }, enabled: true },
   },
   {
+    id: 'rs',
+    label: 'Relative Strength',
+    glyph: 'osc',
+    condition: { left: { type: 'rs', period: 55, benchmark: 'NIFTY 50', offset: 0 }, operator: '>', right: { type: 'number', value: 0 }, enabled: true },
+  },
+  {
     id: 'rsi_ma',
     label: 'RSI Moving Average',
     glyph: 'osc',
@@ -175,6 +181,7 @@ const DEFAULT_OPERANDS: OperandOption[] = [
   { id: 'vwap', label: 'VWAP', kind: 'indicator', default_period: 20 },
   { id: 'rsi', label: 'RSI', kind: 'indicator', default_period: 14 },
   { id: 'rsi_ma', label: 'RSI Moving Average', kind: 'indicator', default_period: 14 },
+  { id: 'rs', label: 'Relative Strength (RS vs Benchmark)', kind: 'indicator', default_period: 55 },
   { id: 'supertrend_dir', label: 'Supertrend Dir (+1/-1)', kind: 'indicator', default_period: 10 },
   { id: 'macd', label: 'MACD', kind: 'indicator', default_period: 12 },
   { id: 'macd_signal', label: 'MACD Signal', kind: 'indicator', default_period: 9 },
@@ -185,6 +192,19 @@ const DEFAULT_OPERANDS: OperandOption[] = [
   { id: 'rolling_high', label: 'Rolling High', kind: 'indicator', default_period: 20 },
   { id: 'rolling_low', label: 'Rolling Low', kind: 'indicator', default_period: 20 },
   { id: 'vol_sma', label: 'Volume SMA', kind: 'volume', default_period: 20 },
+];
+
+const RS_BENCHMARK_SUGGESTIONS: string[] = [
+  'NIFTY 50',
+  'NIFTY 500',
+  'NIFTY NEXT 50',
+  'NIFTY BANK',
+  'NIFTY IT',
+  'NIFTY FIN SERVICE',
+  'NIFTY MIDCAP 100',
+  'NIFTY SMALLCAP 100',
+  'NIFTY F&O',
+  'SENSEX',
 ];
 
 const DEFAULT_OPERATORS: OperatorOption[] = [
@@ -222,6 +242,7 @@ const FORMULA_EXAMPLES = [
   { label: 'Close(0) > SMA(20) * 1.02', expr: 'Close(0) > SMA(20) * 1.02' },
   { label: 'Crosses_Above(EMA(20), EMA(50))', expr: 'Crosses_Above(EMA(20), EMA(50))' },
   { label: 'RSI(14) > 60 and Volume(0) > Vol_SMA(20) * 1.5', expr: 'RSI(14) > 60 and Volume(0) > Vol_SMA(20) * 1.5' },
+  { label: 'RS(55) > 0 and RSI(14) > 50 and Supertrend_Dir(10, 3) == 1', expr: 'RS(55) > 0 and RSI(14) > 50 and Supertrend_Dir(10, 3) == 1' },
 ];
 
 function isConditionGroup(node: VisualCondition | VisualConditionGroup): node is VisualConditionGroup {
@@ -577,6 +598,13 @@ export function StreakConditionBuilder({
         if (side === 'left' && SR_EVENT_FLAG_IDS.has(patch.type)) {
           extraCondPatch = { operator: '==', right: { type: 'number', value: 1 } };
         }
+      } else if (patch.type === 'rs') {
+        nextSide = {
+          type: 'rs',
+          period: prevSide.period ?? 55,
+          benchmark: prevSide.benchmark || 'NIFTY 50',
+          offset: prevSide.offset ?? 0,
+        };
       } else if (meta?.default_period) {
         nextSide = { type: patch.type, period: meta.default_period, offset: prevSide.offset ?? 0 };
       } else {
@@ -873,6 +901,18 @@ export function StreakConditionBuilder({
                 className="min-h-[34px] w-14 rounded-md border border-slate-700 bg-[#0b1120] px-2 font-mono text-xs text-slate-100 tabular-nums focus:border-sky-400 focus:outline-none"
               />
             )}
+            {safeSpec.type === 'rs' && (
+              <input
+                type="text"
+                list="rs-benchmark-suggestions"
+                value={safeSpec.benchmark ?? 'NIFTY 50'}
+                onChange={(e) => onChange({ benchmark: e.target.value })}
+                placeholder="NIFTY 50"
+                title="Benchmark index or asset symbol (e.g. NIFTY 50, NIFTY 500, NIFTY BANK, NIFTY F&O, or any symbol)"
+                aria-label="RS benchmark symbol"
+                className="min-h-[34px] w-28 rounded-md border border-slate-700 bg-[#0b1120] px-2 font-mono text-[11px] text-sky-200 placeholder-slate-500 focus:border-sky-400 focus:outline-none"
+              />
+            )}
             <select
               value={String(safeSpec.offset ?? 0)}
               onChange={(e) => onChange({ offset: Number(e.target.value) })}
@@ -905,6 +945,11 @@ export function StreakConditionBuilder({
 
   return (
     <div className="space-y-4">
+      <datalist id="rs-benchmark-suggestions">
+        {RS_BENCHMARK_SUGGESTIONS.map((b) => (
+          <option key={b} value={b} />
+        ))}
+      </datalist>
       {/* Header row: Conditions + Basic / Advance / Python(.py) segmented selector */}
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex items-center gap-3">
@@ -1677,7 +1722,10 @@ export function StreakConditionBuilder({
                 <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
                   {coreParams.map((ps) => {
                     const rawVal = pythonParams[ps.name] ?? ps.default;
-                    if (ps.kind === 'bool') {
+                    const paramKind = ps.kind || ps.type || 'float';
+                    const minVal = ps.min ?? (ps.min_val !== null ? ps.min_val : undefined);
+                    const maxVal = ps.max ?? (ps.max_val !== null ? ps.max_val : undefined);
+                    if (paramKind === 'bool') {
                       return (
                         <label
                           key={ps.name}
@@ -1693,7 +1741,7 @@ export function StreakConditionBuilder({
                         </label>
                       );
                     }
-                    if (ps.kind === 'choice' && ps.options) {
+                    if (paramKind === 'choice' && ps.options && ps.options.length > 0) {
                       return (
                         <div key={ps.name}>
                           <label className="mb-1 block text-[11px] font-medium text-slate-400">{ps.label}</label>
@@ -1709,19 +1757,48 @@ export function StreakConditionBuilder({
                         </div>
                       );
                     }
+                    if (paramKind === 'str' || paramKind === 'string') {
+                      const isBench = ps.name.toLowerCase().includes('benchmark');
+                      const listId = isBench
+                        ? 'rs-benchmark-suggestions'
+                        : ps.options && ps.options.length > 0
+                        ? `param-opts-${ps.name}`
+                        : undefined;
+                      return (
+                        <div key={ps.name}>
+                          <label className="mb-1 block text-[11px] font-medium text-slate-400">{ps.label}</label>
+                          <input
+                            type="text"
+                            list={listId}
+                            value={String(rawVal ?? '')}
+                            onChange={(e) => onPythonParamsChange({ ...pythonParams, [ps.name]: e.target.value })}
+                            placeholder={isBench ? 'NIFTY 50, NIFTY 500, or any symbol' : undefined}
+                            title={ps.description || ps.help || ps.label}
+                            className="min-h-[36px] w-full rounded-lg border border-slate-700 bg-[#111827] px-2.5 font-mono text-xs text-slate-100 placeholder-slate-500 focus:border-sky-400 focus:outline-none"
+                          />
+                          {!isBench && ps.options && ps.options.length > 0 && listId && (
+                            <datalist id={listId}>
+                              {ps.options.map((opt) => (
+                                <option key={opt} value={opt} />
+                              ))}
+                            </datalist>
+                          )}
+                        </div>
+                      );
+                    }
                     return (
                       <div key={ps.name}>
                         <label className="mb-1 block text-[11px] font-medium text-slate-400">{ps.label}</label>
                         <input
                           type="number"
-                          min={ps.min}
-                          max={ps.max}
-                          step={ps.step ?? (ps.kind === 'float' ? 0.1 : 1)}
+                          min={minVal}
+                          max={maxVal}
+                          step={ps.step ?? (paramKind === 'float' ? 0.1 : 1)}
                           value={String(rawVal ?? '')}
                           onChange={(e) =>
                             onPythonParamsChange({
                               ...pythonParams,
-                              [ps.name]: ps.kind === 'int' ? Number.parseInt(e.target.value, 10) || 0 : Number(e.target.value) || 0,
+                              [ps.name]: paramKind === 'int' ? Number.parseInt(e.target.value, 10) || 0 : Number(e.target.value) || 0,
                             })
                           }
                           className="min-h-[36px] w-full rounded-lg border border-slate-700 bg-[#111827] px-2.5 font-mono text-xs text-slate-100 tabular-nums focus:border-sky-400 focus:outline-none"

@@ -67,6 +67,7 @@ from indicators.toolkit import (
     IndicatorToolkit,
     available_backends,
     build_indicator_backend_manifest,
+    make_historical_benchmark_resolver,
     resolve_indicator_backend,
 )
 from backtest.metrics import (
@@ -478,7 +479,22 @@ class BacktestEngine:
                 f"Insufficient history for {strat_inst.name}: needs {req_bars} bars, only {len(rows)} available."
             )
 
-        tk = IndicatorToolkit(rows, backend=resolved_backend, strict_opt_in=True)
+        bench_resolver = make_historical_benchmark_resolver(
+            self._hist,
+            timeframe=tf,
+            from_date=start_str,
+            to_date=end_str,
+            exchange=dl_meta["exchange"],
+            provider=eff_provider,
+            adjustment_mode=resolved_adj_mode,
+            fetcher=fetcher,
+        )
+        tk = IndicatorToolkit(
+            rows,
+            backend=resolved_backend,
+            strict_opt_in=True,
+            benchmark_resolver=bench_resolver,
+        )
         strat_inst.prepare(rows, resolved_params, tk)
         warmup_bars_enforced = tk.min_warmup_bars if enforce_min_warmup else 0
         if warmup_bars_enforced > 0 and len(rows) <= warmup_bars_enforced:
