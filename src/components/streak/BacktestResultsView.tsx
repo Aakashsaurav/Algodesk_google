@@ -355,6 +355,7 @@ export function BacktestResultsView({
       'Gross P&L',
       'Statutory & Brokerage Charges',
       'Slippage Cost',
+      'Slippage Reason',
       'Net P&L',
       'Return %',
       'Exit Reason',
@@ -374,6 +375,7 @@ export function BacktestResultsView({
           t.gross_pnl.toFixed(2),
           t.charges.toFixed(2),
           Number(t.slippage_cost ?? 0).toFixed(2),
+          `"${(t.slippage_reason || '').replace(/"/g, '""')}"`,
           t.pnl.toFixed(2),
           t.return_pct.toFixed(2),
           `"${(t.exit_reason || '').replace(/"/g, '""')}"`,
@@ -508,7 +510,90 @@ export function BacktestResultsView({
   }, [selectedYear, monthlyAvailableYears, activeStats.monthlyByYear, activeStats.monthlyChronological]);
 
   const displayedTrades = showAllTrades ? activeTrades : activeTrades.slice(0, 15);
-  const cb = result.charges_breakdown;
+  const selectedSymbolRow = useMemo(() => {
+    if (selectedSymbol === 'COMBINED') return null;
+    return (result.per_symbol || []).find(
+      (r) => (r.symbol || '').toUpperCase() === selectedSymbol.toUpperCase()
+    ) || null;
+  }, [result.per_symbol, selectedSymbol]);
+
+  const activeCostSummary = useMemo(() => {
+    const basketCb = result.charges_breakdown;
+    if (selectedSymbol === 'COMBINED') {
+      const gross = Number(result.pnl_breakdown?.gross_pnl ?? result.gross_pnl ?? 0);
+      const slip = Number(result.pnl_breakdown?.slippage_cost ?? result.slippage_cost ?? basketCb?.slippage_cost ?? 0);
+      const statBrok = Number(
+        result.pnl_breakdown?.statutory_and_brokerage_charges ??
+          result.statutory_and_brokerage_charges ??
+          basketCb?.statutory_and_brokerage ??
+          Math.max(0, Number(result.total_charges || 0) - slip)
+      );
+      const netBeforeSlip = Number(
+        result.pnl_breakdown?.net_pnl_before_slippage ?? result.net_pnl_before_slippage ?? (gross - statBrok)
+      );
+      const netAfterSlip = Number(
+        result.pnl_breakdown?.net_pnl_after_slippage ?? result.net_pnl ?? (netBeforeSlip - slip)
+      );
+      return {
+        scopeLabel: 'Basket',
+        gross,
+        statBrok,
+        slip,
+        netBeforeSlip,
+        netAfterSlip,
+        breakdown: basketCb || null,
+      };
+    }
+
+    const tradesGross = activeTrades.reduce((acc, t) => acc + Number(t.gross_pnl ?? 0), 0);
+    const tradesStat = activeTrades.reduce((acc, t) => acc + Number(t.charges ?? 0), 0);
+    const tradesSlip = activeTrades.reduce((acc, t) => acc + Number(t.slippage_cost ?? 0), 0);
+    const tradesNet = activeTrades.reduce((acc, t) => acc + Number(t.pnl ?? 0), 0);
+    const rowCb = selectedSymbolRow?.charges_breakdown || null;
+    const gross = Number(selectedSymbolRow?.gross_pnl ?? tradesGross);
+    const statBrok = Number(
+      selectedSymbolRow?.statutory_and_brokerage_charges ??
+        rowCb?.statutory_and_brokerage ??
+        selectedSymbolRow?.charges ??
+        tradesStat
+    );
+    const slip = Number(
+      selectedSymbolRow?.slippage_cost ?? rowCb?.slippage_cost ?? tradesSlip
+    );
+    const netBeforeSlip = Number(
+      selectedSymbolRow?.net_pnl_before_slippage ?? (gross - statBrok)
+    );
+    const netAfterSlip = Number(selectedSymbolRow?.net_pnl ?? tradesNet);
+    return {
+      scopeLabel: selectedSymbol,
+      gross,
+      statBrok,
+      slip,
+      netBeforeSlip,
+      netAfterSlip,
+      breakdown: rowCb,
+    };
+  }, [result, selectedSymbol, selectedSymbolRow, activeTrades]);
+
+  const activeSlippageExplain = useMemo(() => {
+    const prof = (
+      result.execution_profile ||
+      result.execution_assumptions?.execution_profile ||
+      'realistic_nse'
+    ).toUpperCase();
+    const firstTrade = activeTrades.find((t) => t.slippage_reason || t.slippage_bps !== undefined);
+    const slipBps = firstTrade?.slippage_bps ?? result.execution_assumptions?.slippage_bps ?? result.cost_model?.slippage_bps;
+    const spreadBps = firstTrade?.spread_bps ?? result.execution_assumptions?.spread_bps ?? result.cost_model?.spread_bps;
+    const tier = firstTrade?.liquidity_tier || result.liquidity_tier || result.execution_assumptions?.liquidity_tier;
+    const parts: string[] = [`Model: ${prof}`];
+    if (tier) parts.push(`Tier: ${tier.replace(/_/g, ' ')}`);
+    if (slipBps !== undefined && slipBps !== null) parts.push(`Impact: ${slipBps} bps/leg`);
+    if (spreadBps !== undefined && spreadBps !== null) parts.push(`Spread: ${spreadBps} bps (${Number(spreadBps) / 2} bps/leg in fill price)`);
+    if (result.execution_assumptions?.stop_slippage_applied) parts.push('Adverse stop-market exit slip active');
+    return parts.join(' · ');
+  }, [result, activeTrades]);
+
+  const cb = activeCostSummary.breakdown;
   const costProfileLabel = (result.cost_model?.profile || result.charges_profile || 'zerodha').toUpperCase();
   const costSegmentLabel = result.cost_model?.segment_label || result.cost_model?.segment || result.segment;
   const costHoldingLabel = result.cost_model?.holding_type || result.holding_type || '';
@@ -600,43 +685,33 @@ export function BacktestResultsView({
                 {datasetHashShort ? ` · Hash ${datasetHashShort}` : ''}
               </span>
             </div>
-            {(() => {
-              const grossVal = Number(result.pnl_breakdown?.gross_pnl ?? result.gross_pnl ?? 0);
-              const slipCost = Number(result.pnl_breakdown?.slippage_cost ?? result.slippage_cost ?? cb?.slippage_cost ?? 0);
-              const statBrokerage = Number(
-                result.pnl_breakdown?.statutory_and_brokerage_charges ??
-                  result.statutory_and_brokerage_charges ??
-                  Math.max(0, Number(result.total_charges || 0) - slipCost),
-              );
-              const netBeforeSlip = Number(result.pnl_breakdown?.net_pnl_before_slippage ?? result.net_pnl_before_slippage ?? (grossVal - statBrokerage));
-              const netAfterSlip = Number(result.pnl_breakdown?.net_pnl_after_slippage ?? result.net_pnl ?? (netBeforeSlip - slipCost));
-              return (
-                <div className="mt-2 flex flex-wrap items-center gap-x-4 gap-y-1 rounded-lg border border-slate-800/90 bg-[#0b1120] px-3 py-1.5 font-mono text-[11px] tabular-nums">
-                  <span className="text-slate-400">
-                    Gross P&amp;L:{' '}
-                    <strong className={grossVal >= 0 ? 'text-emerald-300' : 'text-red-300'}>
-                      {grossVal >= 0 ? '+' : ''}₹{grossVal.toLocaleString('en-IN', { maximumFractionDigits: 2 })}
-                    </strong>
-                  </span>
-                  <span className="text-slate-500">→</span>
-                  <span className="text-slate-400">
-                    Net (pre-slippage):{' '}
-                    <strong className={netBeforeSlip >= 0 ? 'text-emerald-300' : 'text-red-300'}>
-                      {netBeforeSlip >= 0 ? '+' : ''}₹{netBeforeSlip.toLocaleString('en-IN', { maximumFractionDigits: 2 })}
-                    </strong>
-                    <span className="text-slate-500"> (−₹{statBrokerage.toLocaleString('en-IN', { maximumFractionDigits: 2 })} taxes/brok)</span>
-                  </span>
-                  <span className="text-slate-500">→</span>
-                  <span className="text-slate-400">
-                    Net (after slippage):{' '}
-                    <strong className={netAfterSlip >= 0 ? 'text-emerald-400' : 'text-red-400'}>
-                      {netAfterSlip >= 0 ? '+' : ''}₹{netAfterSlip.toLocaleString('en-IN', { maximumFractionDigits: 2 })}
-                    </strong>
-                    <span className="text-amber-300/80"> (−₹{slipCost.toLocaleString('en-IN', { maximumFractionDigits: 2 })} slip)</span>
-                  </span>
-                </div>
-              );
-            })()}
+            <div className="mt-2 flex flex-wrap items-center gap-x-4 gap-y-1 rounded-lg border border-slate-800/90 bg-[#0b1120] px-3 py-1.5 font-mono text-[11px] tabular-nums">
+              <span className="rounded border border-slate-700/80 bg-slate-900 px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wide text-sky-300">
+                {activeCostSummary.scopeLabel}
+              </span>
+              <span className="text-slate-400">
+                Gross P&amp;L:{' '}
+                <strong className={activeCostSummary.gross >= 0 ? 'text-emerald-300' : 'text-red-300'}>
+                  {activeCostSummary.gross >= 0 ? '+' : ''}₹{activeCostSummary.gross.toLocaleString('en-IN', { maximumFractionDigits: 2 })}
+                </strong>
+              </span>
+              <span className="text-slate-500">→</span>
+              <span className="text-slate-400">
+                Net (pre-slippage):{' '}
+                <strong className={activeCostSummary.netBeforeSlip >= 0 ? 'text-emerald-300' : 'text-red-300'}>
+                  {activeCostSummary.netBeforeSlip >= 0 ? '+' : ''}₹{activeCostSummary.netBeforeSlip.toLocaleString('en-IN', { maximumFractionDigits: 2 })}
+                </strong>
+                <span className="text-slate-500"> (−₹{activeCostSummary.statBrok.toLocaleString('en-IN', { maximumFractionDigits: 2 })} taxes/brok)</span>
+              </span>
+              <span className="text-slate-500">→</span>
+              <span className="text-slate-400">
+                Net (after slippage):{' '}
+                <strong className={activeCostSummary.netAfterSlip >= 0 ? 'text-emerald-400' : 'text-red-400'}>
+                  {activeCostSummary.netAfterSlip >= 0 ? '+' : ''}₹{activeCostSummary.netAfterSlip.toLocaleString('en-IN', { maximumFractionDigits: 2 })}
+                </strong>
+                <span className="text-amber-300/80"> (−₹{activeCostSummary.slip.toLocaleString('en-IN', { maximumFractionDigits: 2 })} slip)</span>
+              </span>
+            </div>
           </div>
         </div>
 
@@ -815,19 +890,19 @@ export function BacktestResultsView({
                   type="button"
                   onClick={() => setShowChargesBreakdown((v) => !v)}
                   className="inline-flex items-center gap-1 font-mono text-xs text-slate-400 hover:text-sky-300"
-                  title="Statutory + Brokerage charges (excluding modeled slippage)"
+                  title={`${activeCostSummary.scopeLabel} statutory + brokerage charges & modeled slippage (click for breakdown)`}
                 >
                   <Receipt className="h-3.5 w-3.5" />
                   <span>
                     Statutory &amp; Brok: ₹
-                    {(result.statutory_and_brokerage_charges ?? cb?.statutory_and_brokerage ?? result.total_charges ?? 0).toLocaleString('en-IN', {
+                    {activeCostSummary.statBrok.toLocaleString('en-IN', {
                       maximumFractionDigits: 2,
                     })}
-                    {(result.slippage_cost ?? cb?.slippage_cost ?? 0) > 0
-                      ? ` · Slip: ₹${Number(result.slippage_cost ?? cb?.slippage_cost ?? 0).toLocaleString('en-IN', {
+                    {activeCostSummary.slip > 0
+                      ? ` · Slip: ₹${activeCostSummary.slip.toLocaleString('en-IN', {
                           maximumFractionDigits: 2,
                         })}`
-                      : ''}
+                      : ' · Slip: ₹0'}
                   </span>
                 </button>
                 <div className="flex items-center gap-2">
@@ -851,44 +926,65 @@ export function BacktestResultsView({
               </div>
             </div>
 
-            {showChargesBreakdown && cb && (
-              <div className="grid grid-cols-2 gap-3 border-b border-slate-800 bg-[#0b1120] px-5 py-3 font-mono text-[11px] sm:grid-cols-5 lg:grid-cols-9">
-                <div>
-                  <span className="text-slate-500">Brokerage</span>
-                  <div className="text-slate-200">₹{cb.brokerage.toFixed(2)}</div>
+            {showChargesBreakdown && (
+              <div className="border-b border-slate-800 bg-[#0b1120] px-5 py-3 font-mono text-[11px]">
+                <div className="mb-2 flex flex-wrap items-center justify-between gap-2 text-[10px] text-slate-400">
+                  <span className="font-semibold uppercase tracking-wide text-sky-300">
+                    {activeCostSummary.scopeLabel} Cost &amp; Slippage Breakdown
+                  </span>
+                  <span className="text-amber-300/90">{activeSlippageExplain}</span>
                 </div>
-                <div>
-                  <span className="text-slate-500">STT</span>
-                  <div className="text-slate-200">₹{cb.stt.toFixed(2)}</div>
-                </div>
-                <div>
-                  <span className="text-slate-500">Exchange Txn</span>
-                  <div className="text-slate-200">₹{cb.exchange_txn.toFixed(2)}</div>
-                </div>
-                <div>
-                  <span className="text-slate-500">IPFT (NSE)</span>
-                  <div className="text-slate-200">₹{Number(cb.ipft ?? 0).toFixed(2)}</div>
-                </div>
-                <div>
-                  <span className="text-slate-500">Clearing</span>
-                  <div className="text-slate-200">₹{Number(cb.clearing_charges ?? 0).toFixed(2)}</div>
-                </div>
-                <div>
-                  <span className="text-slate-500">SEBI Fee</span>
-                  <div className="text-slate-200">₹{cb.sebi_fee.toFixed(2)}</div>
-                </div>
-                <div>
-                  <span className="text-slate-500">GST</span>
-                  <div className="text-slate-200">₹{cb.gst.toFixed(2)}</div>
-                </div>
-                <div>
-                  <span className="text-slate-500">Stamp + DP</span>
-                  <div className="text-slate-200">₹{(cb.stamp_duty + cb.dp_charges).toFixed(2)}</div>
-                </div>
-                <div>
-                  <span className="text-amber-400/90">Slippage (Est.)</span>
-                  <div className="text-amber-300">₹{cb.slippage_cost.toFixed(2)}</div>
-                </div>
+                {cb ? (
+                  <div className="grid grid-cols-2 gap-3 sm:grid-cols-5 lg:grid-cols-9">
+                    <div>
+                      <span className="text-slate-500">Brokerage</span>
+                      <div className="text-slate-200">₹{Number(cb.brokerage ?? 0).toFixed(2)}</div>
+                    </div>
+                    <div>
+                      <span className="text-slate-500">STT</span>
+                      <div className="text-slate-200">₹{Number(cb.stt ?? 0).toFixed(2)}</div>
+                    </div>
+                    <div>
+                      <span className="text-slate-500">Exchange Txn</span>
+                      <div className="text-slate-200">₹{Number(cb.exchange_txn ?? 0).toFixed(2)}</div>
+                    </div>
+                    <div>
+                      <span className="text-slate-500">IPFT (NSE)</span>
+                      <div className="text-slate-200">₹{Number(cb.ipft ?? 0).toFixed(2)}</div>
+                    </div>
+                    <div>
+                      <span className="text-slate-500">Clearing</span>
+                      <div className="text-slate-200">₹{Number(cb.clearing_charges ?? 0).toFixed(2)}</div>
+                    </div>
+                    <div>
+                      <span className="text-slate-500">SEBI Fee</span>
+                      <div className="text-slate-200">₹{Number(cb.sebi_fee ?? 0).toFixed(2)}</div>
+                    </div>
+                    <div>
+                      <span className="text-slate-500">GST</span>
+                      <div className="text-slate-200">₹{Number(cb.gst ?? 0).toFixed(2)}</div>
+                    </div>
+                    <div>
+                      <span className="text-slate-500">Stamp + DP</span>
+                      <div className="text-slate-200">₹{(Number(cb.stamp_duty ?? 0) + Number(cb.dp_charges ?? 0)).toFixed(2)}</div>
+                    </div>
+                    <div>
+                      <span className="text-amber-400/90">Slippage (Est.)</span>
+                      <div className="text-amber-300">₹{Number(cb.slippage_cost ?? activeCostSummary.slip).toFixed(2)}</div>
+                    </div>
+                  </div>
+                ) : (
+                  <div className="flex flex-wrap items-center gap-6 text-slate-300">
+                    <div>
+                      <span className="text-slate-500">Statutory &amp; Brokerage Total</span>
+                      <div>₹{activeCostSummary.statBrok.toFixed(2)}</div>
+                    </div>
+                    <div>
+                      <span className="text-amber-400/90">Slippage Total</span>
+                      <div className="text-amber-300">₹{activeCostSummary.slip.toFixed(2)}</div>
+                    </div>
+                  </div>
+                )}
               </div>
             )}
 
@@ -1233,19 +1329,38 @@ export function BacktestResultsView({
                     <th className="px-3 py-2.5 text-right">Entry</th>
                     <th className="px-3 py-2.5 text-right">Exit</th>
                     <th className="px-3 py-2.5 text-right">Charges</th>
+                    <th className="px-3 py-2.5 text-right">Slippage</th>
                     <th className="px-3 py-2.5 text-right">P&amp;L</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-800/70 font-mono tabular-nums">
                   {displayedTrades.length === 0 ? (
                     <tr>
-                      <td colSpan={10} className="px-4 py-6 text-center font-sans text-slate-500">
+                      <td colSpan={11} className="px-4 py-6 text-center font-sans text-slate-500">
                         No trades executed for this selection.
                       </td>
                     </tr>
                   ) : (
                     displayedTrades.map((tr, i) => {
                       const pnl = includeCharges ? tr.pnl : tr.gross_pnl;
+                      const slipVal = Number(tr.slippage_cost ?? 0);
+                      const slipBpsLabel =
+                        tr.slippage_bps !== undefined
+                          ? `${tr.slippage_bps} bps`
+                          : result.execution_assumptions?.slippage_bps !== undefined &&
+                              result.execution_assumptions?.slippage_bps !== null
+                            ? `${result.execution_assumptions.slippage_bps} bps`
+                            : '';
+                      const slipShortTag = tr.stop_slippage_applied
+                        ? `${slipBpsLabel || 'Slip'} · Stop`
+                        : tr.liquidity_tier
+                          ? `${slipBpsLabel || 'Slip'} · ${tr.liquidity_tier.replace(/_/g, ' ')}`
+                          : slipBpsLabel || (slipVal <= 0 ? '0 bps' : '');
+                      const slipTooltip =
+                        tr.slippage_reason ||
+                        (slipVal > 0
+                          ? `Modeled slippage ₹${slipVal.toFixed(2)} (${activeSlippageExplain})`
+                          : 'No modeled slippage attached');
                       const sideLabel = (tr.side || 'LONG').toUpperCase();
                       const reason = (tr.exit_reason || 'EXIT').toUpperCase();
                       const tagColor =
@@ -1273,6 +1388,19 @@ export function BacktestResultsView({
                           <td className="px-3 py-2 text-right text-slate-200">{tr.entry_price.toFixed(2)}</td>
                           <td className="px-3 py-2 text-right text-slate-200">{tr.exit_price.toFixed(2)}</td>
                           <td className="px-3 py-2 text-right text-slate-400">₹{tr.charges.toFixed(2)}</td>
+                          <td
+                            className="px-3 py-2 text-right"
+                            title={slipTooltip}
+                          >
+                            <div className={slipVal > 0 ? 'text-amber-300' : 'text-slate-500'}>
+                              ₹{slipVal.toFixed(2)}
+                            </div>
+                            {slipShortTag && (
+                              <div className="font-sans text-[10px] leading-tight text-slate-400">
+                                {slipShortTag}
+                              </div>
+                            )}
+                          </td>
                           <td
                             className={`px-3 py-2 text-right font-semibold ${
                               pnl >= 0 ? 'text-emerald-400' : 'text-red-400'

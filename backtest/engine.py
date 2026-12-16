@@ -380,7 +380,7 @@ class BacktestEngine:
                 instrument_type=instrument_type,
                 instrument_key=instrument_key,
                 fetcher=fetcher,
-                adjustment_mode="raw",
+                adjustment_mode=resolved_adj,
             )
             dl_meta = dict(dl_meta)
             dl_meta["api_calls_made"] = int(dl_meta.get("api_calls_made", 0)) + int(
@@ -991,6 +991,17 @@ class BacktestEngine:
                 cash += proceeds
                 denom = max(1.0, margin_blocked if is_futures_contract else (shares * entry_price))
                 ret_pct = (net_trade_pnl / denom) * 100.0
+                from execution.simulator import describe_trade_slippage
+
+                entry_slip_val = float(entry_leg_charges.slippage_cost) if entry_leg_charges is not None else 0.0
+                exit_slip_val = float(exit_leg.slippage_cost)
+                slip_meta = describe_trade_slippage(
+                    exec_cfg,
+                    entry_slippage_cost=entry_slip_val,
+                    exit_slippage_cost=exit_slip_val,
+                    exit_reason=reason,
+                    pre_slipped=pre_slipped,
+                )
                 trades.append(
                     {
                         "symbol": dl_meta["symbol"],
@@ -1007,6 +1018,7 @@ class BacktestEngine:
                         "gross_pnl": round(gross_trade_pnl, 2),
                         "charges": round(trade_chg.statutory_and_brokerage, 2),
                         "slippage_cost": round(trade_chg.slippage_cost, 2),
+                        **slip_meta,
                         "pnl": round(net_trade_pnl, 2),
                         "return_pct": round(ret_pct, 2),
                         "exit_reason": reason,

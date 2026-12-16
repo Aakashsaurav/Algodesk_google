@@ -582,8 +582,13 @@ class HistoricalStorageMixin:
         timeframe: str,
         start_d: date,
         end_d: date,
+        *,
+        provider: Optional[str] = None,
+        adjustment_mode: Optional[str] = None,
     ) -> Set[date]:
         today_ist = datetime.now(tz=IST_TZ).date()
+        eff_adj = str(adjustment_mode or "raw").strip().lower()
+        adj_present: Optional[Set[str]] = None
         with self._connect() as conn:
             rows = conn.execute(
                 """
@@ -593,6 +598,44 @@ class HistoricalStorageMixin:
                 """,
                 (symbol, exchange, timeframe, start_d.isoformat(), end_d.isoformat()),
             ).fetchall()
+            if eff_adj != "raw":
+                if self._parquet_available():
+                    adj_base_rows, _ = self._read_base_rows(
+                        symbol,
+                        exchange,
+                        timeframe,
+                        start_d.isoformat(),
+                        end_d.isoformat(),
+                        provider=provider,
+                        adjustment_mode=eff_adj,
+                    )
+                    adj_present = {
+                        str(r.get("trade_date") or "")
+                        for r in adj_base_rows
+                        if r.get("trade_date")
+                    }
+                elif provider:
+                    adj_rows = conn.execute(
+                        """
+                        SELECT DISTINCT trade_date FROM candles_adjusted
+                        WHERE symbol = ? AND exchange = ? AND timeframe = ?
+                          AND provider = ? AND adjustment_mode = ?
+                          AND trade_date >= ? AND trade_date <= ?
+                        """,
+                        (symbol, exchange, timeframe, provider, eff_adj, start_d.isoformat(), end_d.isoformat()),
+                    ).fetchall()
+                    adj_present = {str(r["trade_date"]) for r in adj_rows if r["trade_date"]}
+                else:
+                    adj_rows = conn.execute(
+                        """
+                        SELECT DISTINCT trade_date FROM candles_adjusted
+                        WHERE symbol = ? AND exchange = ? AND timeframe = ?
+                          AND adjustment_mode = ?
+                          AND trade_date >= ? AND trade_date <= ?
+                        """,
+                        (symbol, exchange, timeframe, eff_adj, start_d.isoformat(), end_d.isoformat()),
+                    ).fetchall()
+                    adj_present = {str(r["trade_date"]) for r in adj_rows if r["trade_date"]}
         covered: Set[date] = set()
         for r in rows:
             try:
@@ -607,9 +650,22 @@ class HistoricalStorageMixin:
                         continue
                     if not is_exchange_holiday(d_val, exchange):
                         continue
+                    covered.add(d_val)
+                    continue
+                if status == "no_history":
+                    covered.add(d_val)
+                    continue
+                if adj_present is not None and r["covered_date"] not in adj_present:
+                    continue
                 covered.add(d_val)
             except ValueError:
                 pass
+        if adj_present:
+            for d_str in adj_present:
+                try:
+                    covered.add(date.fromisoformat(d_str))
+                except ValueError:
+                    pass
         return covered
 
     # ── Provider Fetchers (single chunk HTTP) ─────────────────────────────

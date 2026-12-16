@@ -381,6 +381,14 @@ export interface BacktestTradeRow {
   gross_pnl: number;
   charges: number;
   slippage_cost?: number;
+  entry_slippage_cost?: number;
+  exit_slippage_cost?: number;
+  slippage_bps?: number;
+  spread_bps?: number;
+  liquidity_tier?: string;
+  execution_profile?: string;
+  stop_slippage_applied?: boolean;
+  slippage_reason?: string;
   total_cost_including_slippage?: number;
   pnl: number;
   return_pct: number;
@@ -570,6 +578,11 @@ export interface BacktestFullResult extends BacktestRunSummary {
     profit_factor_display?: string;
     gross_pnl: number;
     charges: number;
+    statutory_and_brokerage_charges?: number;
+    slippage_cost?: number;
+    total_cost_including_slippage?: number;
+    net_pnl_before_slippage?: number;
+    charges_breakdown?: ChargeBreakdown;
     net_pnl: number;
     return_pct?: number;
     contribution_pct?: number;

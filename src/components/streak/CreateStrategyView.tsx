@@ -139,6 +139,9 @@ export function CreateStrategyView({
     new Date(Date.now() - 180 * 86400_000).toISOString().slice(0, 10)
   );
   const [toDate, setToDate] = useState(() => new Date().toISOString().slice(0, 10));
+  const [executionProfile, setExecutionProfile] = useState<'realistic_nse' | 'conservative_intraday' | 'zero'>('realistic_nse');
+  const [customSlippageBps, setCustomSlippageBps] = useState<string>('');
+  const [customSpreadBps, setCustomSpreadBps] = useState<string>('');
 
   // Execution, Step 2 Modal, Delete confirmation & Result view
   const [saving, setSaving] = useState(false);
@@ -444,6 +447,19 @@ export function CreateStrategyView({
         trail_step_pct: trailStepPct,
         intraday_square_off_time: intradaySquareOffTime.trim() || undefined,
         charges_profile: chargesProfile,
+        execution_profile: executionProfile,
+        slippage_bps:
+          executionProfile === 'zero'
+            ? 0
+            : customSlippageBps.trim() !== '' && Number.isFinite(Number(customSlippageBps))
+              ? Math.max(0, Number(customSlippageBps))
+              : undefined,
+        spread_bps:
+          executionProfile === 'zero'
+            ? 0
+            : customSpreadBps.trim() !== '' && Number.isFinite(Number(customSpreadBps))
+              ? Math.max(0, Number(customSpreadBps))
+              : undefined,
         segment: effSegment,
       };
       const res = await apiFetch('/api/streak/backtest', {
@@ -612,6 +628,19 @@ export function CreateStrategyView({
         trail_step_pct: nextTrailStep,
         intraday_square_off_time: intradaySquareOffTime.trim() || undefined,
         charges_profile: chargesProfile,
+        execution_profile: executionProfile,
+        slippage_bps:
+          executionProfile === 'zero'
+            ? 0
+            : customSlippageBps.trim() !== '' && Number.isFinite(Number(customSlippageBps))
+              ? Math.max(0, Number(customSlippageBps))
+              : undefined,
+        spread_bps:
+          executionProfile === 'zero'
+            ? 0
+            : customSpreadBps.trim() !== '' && Number.isFinite(Number(customSpreadBps))
+              ? Math.max(0, Number(customSpreadBps))
+              : undefined,
         segment: effSegment,
       };
       const res = await apiFetch('/api/streak/backtest', {
@@ -1247,6 +1276,61 @@ export function CreateStrategyView({
                     />
                   </div>
                 </div>
+                <div>
+                  <label className="mb-1 block text-slate-400">Slippage Model</label>
+                  <select
+                    value={executionProfile}
+                    onChange={(e) => {
+                      const val = e.target.value as 'realistic_nse' | 'conservative_intraday' | 'zero';
+                      setExecutionProfile(val);
+                      if (val === 'zero') {
+                        setCustomSlippageBps('0');
+                        setCustomSpreadBps('0');
+                      } else if (customSlippageBps === '0' && customSpreadBps === '0') {
+                        setCustomSlippageBps('');
+                        setCustomSpreadBps('');
+                      }
+                    }}
+                    className="min-h-[36px] w-full rounded-lg border border-slate-700 bg-[#0b1120] px-2.5 text-slate-100"
+                  >
+                    <option value="realistic_nse">Realistic NSE (Auto: 3/8/15 bps)</option>
+                    <option value="conservative_intraday">Conservative Intraday (5+ bps · 2× Stop)</option>
+                    <option value="zero">Zero Slippage / Friction (0 bps)</option>
+                  </select>
+                </div>
+                <div>
+                  <label className="mb-1 block text-slate-400">Slippage (bps / leg)</label>
+                  <input
+                    type="number"
+                    min={0}
+                    max={500}
+                    step={0.5}
+                    disabled={executionProfile === 'zero'}
+                    placeholder="Auto (3/8/15)"
+                    value={executionProfile === 'zero' ? '0' : customSlippageBps}
+                    onChange={(e) => setCustomSlippageBps(e.target.value)}
+                    className="min-h-[36px] w-full rounded-lg border border-slate-700 bg-[#0b1120] px-2.5 font-mono text-slate-100 tabular-nums disabled:opacity-50"
+                  />
+                </div>
+                <div>
+                  <label className="mb-1 block text-slate-400">Bid-Ask Spread (bps)</label>
+                  <input
+                    type="number"
+                    min={0}
+                    max={500}
+                    step={0.5}
+                    disabled={executionProfile === 'zero'}
+                    placeholder="Auto (5/8/15)"
+                    value={executionProfile === 'zero' ? '0' : customSpreadBps}
+                    onChange={(e) => setCustomSpreadBps(e.target.value)}
+                    className="min-h-[36px] w-full rounded-lg border border-slate-700 bg-[#0b1120] px-2.5 font-mono text-slate-100 tabular-nums disabled:opacity-50"
+                  />
+                </div>
+                <div className="flex items-end">
+                  <p className="text-[11px] leading-snug text-slate-500">
+                    Leave bps blank for auto liquidity tiers (3 bps Large-Cap · 8 bps Mid-Cap · 15 bps Small-Cap), or enter 0 to disable.
+                  </p>
+                </div>
               </div>
             )}
           </div>
@@ -1697,6 +1781,58 @@ export function CreateStrategyView({
                       onChange={(e) => setMaxOpenPositions(Math.max(1, Math.min(50, Number(e.target.value) || 1)))}
                       className="min-h-[34px] w-full rounded-lg border border-slate-700 bg-[#0b1120] px-2.5 font-mono text-slate-100 tabular-nums"
                     />
+                  </div>
+                  <div>
+                    <label className="mb-1 block text-[11px] text-slate-400">Slippage Model</label>
+                    <select
+                      value={executionProfile}
+                      onChange={(e) => {
+                        const val = e.target.value as 'realistic_nse' | 'conservative_intraday' | 'zero';
+                        setExecutionProfile(val);
+                        if (val === 'zero') {
+                          setCustomSlippageBps('0');
+                          setCustomSpreadBps('0');
+                        } else if (customSlippageBps === '0' && customSpreadBps === '0') {
+                          setCustomSlippageBps('');
+                          setCustomSpreadBps('');
+                        }
+                      }}
+                      className="min-h-[34px] w-full rounded-lg border border-slate-700 bg-[#0b1120] px-2.5 text-slate-100"
+                    >
+                      <option value="realistic_nse">Realistic NSE (Auto 3/8/15 bps)</option>
+                      <option value="conservative_intraday">Conservative Intraday (5+ bps · 2× Stop)</option>
+                      <option value="zero">Zero Slippage / Friction (0 bps)</option>
+                    </select>
+                  </div>
+                  <div className="grid grid-cols-2 gap-2">
+                    <div>
+                      <label className="mb-1 block text-[11px] text-slate-400">Slippage (bps)</label>
+                      <input
+                        type="number"
+                        min={0}
+                        max={500}
+                        step={0.5}
+                        disabled={executionProfile === 'zero'}
+                        placeholder="Auto"
+                        value={executionProfile === 'zero' ? '0' : customSlippageBps}
+                        onChange={(e) => setCustomSlippageBps(e.target.value)}
+                        className="min-h-[34px] w-full rounded-lg border border-slate-700 bg-[#0b1120] px-2 font-mono text-slate-100 tabular-nums disabled:opacity-50"
+                      />
+                    </div>
+                    <div>
+                      <label className="mb-1 block text-[11px] text-slate-400">Spread (bps)</label>
+                      <input
+                        type="number"
+                        min={0}
+                        max={500}
+                        step={0.5}
+                        disabled={executionProfile === 'zero'}
+                        placeholder="Auto"
+                        value={executionProfile === 'zero' ? '0' : customSpreadBps}
+                        onChange={(e) => setCustomSpreadBps(e.target.value)}
+                        className="min-h-[34px] w-full rounded-lg border border-slate-700 bg-[#0b1120] px-2 font-mono text-slate-100 tabular-nums disabled:opacity-50"
+                      />
+                    </div>
                   </div>
                 </div>
               </div>

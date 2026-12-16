@@ -276,6 +276,61 @@ def resolve_execution_settings(
     )
 
 
+_TIER_DISPLAY_LABELS: Dict[str, str] = {
+    "large_cap": "Large-Cap",
+    "mid_cap": "Mid-Cap",
+    "small_cap": "Small-Cap",
+    "derivatives": "Derivatives",
+}
+
+
+def describe_trade_slippage(
+    exec_settings: ExecutionSettings,
+    *,
+    entry_slippage_cost: float,
+    exit_slippage_cost: float,
+    exit_reason: str = "",
+    pre_slipped: bool = False,
+) -> Dict[str, Any]:
+    """Build transparent per-trade slippage attribution fields and a human-readable explanation."""
+    slip_bps = round(max(0.0, float(exec_settings.slippage_bps or 0.0)), 2)
+    spr_bps = round(max(0.0, float(exec_settings.spread_bps or 0.0)), 2)
+    ent_slip = round(max(0.0, float(entry_slippage_cost or 0.0)), 2)
+    ext_slip = round(max(0.0, float(exit_slippage_cost or 0.0)), 2)
+    prof = str(exec_settings.profile or DEFAULT_EXECUTION_PROFILE)
+    tier = str(exec_settings.liquidity_tier or "large_cap")
+    tier_lbl = _TIER_DISPLAY_LABELS.get(tier, tier.replace("_", " ").title())
+    stop_mult = float(exec_settings.stop_slippage_multiplier or 1.0)
+    stop_applied = bool(pre_slipped and (stop_mult > 1.0 or float(exec_settings.min_stop_slippage_bps or 0.0) > 0.0))
+
+    if slip_bps <= 0.0 and spr_bps <= 0.0 and not stop_applied:
+        reason = "0 bps (Zero Friction profile)" if prof == "zero" else "0 bps (Custom slippage disabled)"
+    else:
+        source_lbl = f"{tier_lbl} auto" if exec_settings.use_liquidity_tiers else ("Zero profile" if prof == "zero" else "Custom rate")
+        parts: List[str] = []
+        if slip_bps > 0.0:
+            parts.append(f"{slip_bps:g} bps/leg ({source_lbl} · Entry ₹{ent_slip:,.2f} + Exit ₹{ext_slip:,.2f})")
+        else:
+            parts.append(f"0 bps impact ({source_lbl})")
+        if spr_bps > 0.0:
+            parts.append(f"{spr_bps / 2.0:g} bps/leg half-spread in fills")
+        if stop_applied:
+            reason_tag = str(exit_reason or "STOP").replace("_", " ")
+            parts.append(f"{stop_mult:g}× stop-market exit slip ({reason_tag})")
+        reason = " + ".join(parts)
+
+    return {
+        "entry_slippage_cost": ent_slip,
+        "exit_slippage_cost": ext_slip,
+        "slippage_bps": slip_bps,
+        "spread_bps": spr_bps,
+        "liquidity_tier": tier,
+        "execution_profile": prof,
+        "stop_slippage_applied": stop_applied,
+        "slippage_reason": reason,
+    }
+
+
 def compute_stop_fill_price(
     trigger_price: float,
     exit_side: str,

@@ -816,6 +816,207 @@ class TestVisualRulesAndFormulaRSIntegration(unittest.TestCase):
             self.assertEqual(res_fb["bars_evaluated"], expected_eval_bars)
             self.assertTrue(any("fell back" in w.lower() for w in res_fb["warnings"]))
 
+    def test_split_adjusted_warmup_populates_rs55_from_bar_zero_even_when_raw_prefix_cached(self) -> None:
+        import tempfile
+        from pathlib import Path
+        from backtest.portfolio import PortfolioBacktestEngine
+        from core.historical import HistoricalDataManager
+
+        n = 180
+        dates = _make_business_dates(n, start=date(2019, 10, 1))
+        stock_closes = [1000.0 + i * 2.5 + (10.0 if i % 7 == 0 else 0.0) for i in range(n)]
+        bench_closes = [11000.0 + i * 8.0 for i in range(n)]
+        stock_bars = _make_bars_from_closes(stock_closes, dates=dates)
+        bench_bars = _make_bars_from_closes(bench_closes, dates=dates)
+
+        eval_start = dates[110]
+        eval_end = dates[-1]
+        raw_prefix_end = dates[85]
+
+        def _fetcher(sym: str, exch: str, tf: str, start_d: Any, end_d: Any) -> List[Dict[str, Any]]:
+            s = start_d.isoformat() if hasattr(start_d, "isoformat") else str(start_d)[:10]
+            e = end_d.isoformat() if hasattr(end_d, "isoformat") else str(end_d)[:10]
+            src = bench_bars if "NIFTY" in sym.upper() else stock_bars
+            return [dict(b) for b in src if s <= b["trade_date"] <= e]
+
+        with tempfile.TemporaryDirectory() as td:
+            hist = HistoricalDataManager(db_path=Path(td) / "ohlcv_adj.db", parquet_dir=Path(td) / "parquet")
+            # Seed raw prefix first + split_adjusted tail later (exact cache state that caused late RS(55))
+            hist.download(
+                symbol="TCSTEST",
+                exchange="NSE",
+                timeframe="1day",
+                from_date=dates[0],
+                to_date=raw_prefix_end,
+                provider="upstox",
+                adjustment_mode="raw",
+                fetcher=_fetcher,
+            )
+            hist.download(
+                symbol="TCSTEST",
+                exchange="NSE",
+                timeframe="1day",
+                from_date=eval_start,
+                to_date=eval_end,
+                provider="upstox",
+                adjustment_mode="split_adjusted",
+                fetcher=_fetcher,
+            )
+
+            peng = PortfolioBacktestEngine(
+                hist_manager=hist,
+                single_engine=BacktestEngine(hist_manager=hist),
+            )
+            res = peng.run(
+                mode="portfolio",
+                symbols=["TCSTEST"],
+                exchange="NSE",
+                strategy="rs_supertrend_rsi_horizontal_breakout",
+                timeframe="1day",
+                from_date=eval_start,
+                to_date=eval_end,
+                provider="upstox",
+                adjustment_mode="split_adjusted",
+                charges_profile="zerodha",
+                execution_profile="realistic_nse",
+                enforce_min_warmup=True,
+                fetcher=_fetcher,
+                persist_run=True,
+            )
+            self.assertGreaterEqual(res["warmup_preloaded_bars"], 60)
+            chart = peng.get_chart_series(res["run_id"], "TCSTEST")
+            self.assertEqual(chart["bars"][0]["trade_date"], eval_start)
+            rs_series = next(
+                (s for s in chart["indicators"] if "RS(55" in str(s.get("label") or s.get("key") or "")),
+                None,
+            )
+            self.assertIsNotNone(rs_series, "RS(55) series missing from chart payload")
+            self.assertIsNotNone(
+                rs_series["values"][0],
+                f"RS(55) must be non-null on bar 0 ({eval_start}), got None",
+            )
+
+    def test_per_symbol_charges_slippage_breakdown_and_custom_slippage_attribution(self) -> None:
+        import tempfile
+        from pathlib import Path
+        from backtest.portfolio import PortfolioBacktestEngine
+        from core.historical import HistoricalDataManager
+
+        n = 160
+        dates = _make_business_dates(n, start=date(2020, 1, 1))
+        # Build two distinct oscillating series so both stocks produce multiple trades with different turnovers
+        closes_a = [500.0 + 35.0 * ((i % 24) - 12) / 12.0 + i * 0.5 for i in range(n)]
+        closes_b = [1200.0 + 90.0 * (((i + 7) % 20) - 10) / 10.0 + i * 0.8 for i in range(n)]
+        bars_by_sym = {
+            "TCS": _make_bars_from_closes(closes_a, dates=dates),
+            "INFY": _make_bars_from_closes(closes_b, dates=dates),
+        }
+        eval_start = dates[70]
+        eval_end = dates[-1]
+
+        def _fetcher(sym: str, exch: str, tf: str, start_d: Any, end_d: Any) -> List[Dict[str, Any]]:
+            s = start_d.isoformat() if hasattr(start_d, "isoformat") else str(start_d)[:10]
+            e = end_d.isoformat() if hasattr(end_d, "isoformat") else str(end_d)[:10]
+            return [dict(b) for b in bars_by_sym[sym.upper()] if s <= b["trade_date"] <= e]
+
+        with tempfile.TemporaryDirectory() as td:
+            hist = HistoricalDataManager(db_path=Path(td) / "ohlcv_slip.db", parquet_dir=Path(td) / "parquet")
+            peng = PortfolioBacktestEngine(
+                hist_manager=hist,
+                single_engine=BacktestEngine(hist_manager=hist),
+            )
+
+            for run_mode in ("portfolio", "individual"):
+                res_auto = peng.run(
+                    mode=run_mode,
+                    symbols=["TCS", "INFY"],
+                    exchange="NSE",
+                    strategy="ema_crossover",
+                    params={"fast_period": 5, "slow_period": 12},
+                    timeframe="1day",
+                    from_date=eval_start,
+                    to_date=eval_end,
+                    provider="upstox",
+                    adjustment_mode="raw",
+                    charges_profile="zerodha",
+                    execution_profile="realistic_nse",
+                    fetcher=_fetcher,
+                    persist_run=False,
+                )
+                self.assertGreaterEqual(len(res_auto["trades"]), 2)
+                per_sym = res_auto["per_symbol"]
+                self.assertEqual(len(per_sym), 2)
+                sum_stat = round(sum(float(r["statutory_and_brokerage_charges"]) for r in per_sym), 2)
+                sum_slip = round(sum(float(r["slippage_cost"]) for r in per_sym), 2)
+                self.assertAlmostEqual(sum_stat, float(res_auto["statutory_and_brokerage_charges"]), delta=0.05)
+                self.assertAlmostEqual(sum_slip, float(res_auto["slippage_cost"]), delta=0.05)
+                for row in per_sym:
+                    self.assertIn("charges_breakdown", row)
+                    self.assertIsInstance(row["charges_breakdown"], dict)
+                    self.assertAlmostEqual(
+                        float(row["charges_breakdown"]["slippage_cost"]),
+                        float(row["slippage_cost"]),
+                        delta=0.05,
+                    )
+                for tr in res_auto["trades"]:
+                    self.assertGreater(float(tr["slippage_cost"]), 0.0)
+                    self.assertEqual(float(tr["slippage_bps"]), 3.0)
+                    self.assertEqual(tr["liquidity_tier"], "large_cap")
+                    self.assertIn("3 bps/leg", tr["slippage_reason"])
+                    self.assertAlmostEqual(
+                        float(tr["entry_slippage_cost"]) + float(tr["exit_slippage_cost"]),
+                        float(tr["slippage_cost"]),
+                        delta=0.02,
+                    )
+
+            # Custom slippage override (12 bps) vs Zero Friction profile (0 bps)
+            res_custom = peng.run(
+                mode="portfolio",
+                symbols=["TCS", "INFY"],
+                exchange="NSE",
+                strategy="ema_crossover",
+                params={"fast_period": 5, "slow_period": 12},
+                timeframe="1day",
+                from_date=eval_start,
+                to_date=eval_end,
+                provider="upstox",
+                adjustment_mode="raw",
+                charges_profile="zerodha",
+                execution_profile="realistic_nse",
+                slippage_bps=12.0,
+                spread_bps=4.0,
+                fetcher=_fetcher,
+                persist_run=False,
+            )
+            self.assertGreater(float(res_custom["slippage_cost"]), 0.0)
+            for tr in res_custom["trades"]:
+                self.assertEqual(float(tr["slippage_bps"]), 12.0)
+                self.assertEqual(float(tr["spread_bps"]), 4.0)
+                self.assertIn("12 bps/leg", tr["slippage_reason"])
+
+            res_zero = peng.run(
+                mode="portfolio",
+                symbols=["TCS", "INFY"],
+                exchange="NSE",
+                strategy="ema_crossover",
+                params={"fast_period": 5, "slow_period": 12},
+                timeframe="1day",
+                from_date=eval_start,
+                to_date=eval_end,
+                provider="upstox",
+                adjustment_mode="raw",
+                charges_profile="zerodha",
+                execution_profile="zero",
+                fetcher=_fetcher,
+                persist_run=False,
+            )
+            self.assertEqual(float(res_zero["slippage_cost"]), 0.0)
+            for row in res_zero["per_symbol"]:
+                self.assertEqual(float(row["slippage_cost"]), 0.0)
+            for tr in res_zero["trades"]:
+                self.assertEqual(float(tr["slippage_cost"]), 0.0)
+                self.assertIn("Zero Friction", tr["slippage_reason"])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1173,6 +1173,12 @@ class PortfolioBacktestEngine:
                         slippage_cost=float(cb.get("slippage_cost", 0.0)),
                     )
                 )
+                sym_stat_chg = float(res.get("statutory_and_brokerage_charges", res.get("total_charges", 0.0)))
+                sym_slip_cost = float(res.get("slippage_cost", cb.get("slippage_cost", 0.0)))
+                sym_total_cost = float(
+                    res.get("total_cost_including_slippage", sym_stat_chg + sym_slip_cost)
+                )
+                sym_gross_pnl = float(res.get("gross_pnl", 0.0))
                 per_symbol.append(
                     {
                         "symbol": res["symbol"],
@@ -1184,8 +1190,13 @@ class PortfolioBacktestEngine:
                         "win_rate_pct": res["win_rate_pct"],
                         "max_win_streak": res.get("max_winning_streak", 0),
                         "max_loss_streak": res.get("max_losing_streak", 0),
-                        "gross_pnl": res["gross_pnl"],
-                        "charges": res["total_charges"],
+                        "gross_pnl": sym_gross_pnl,
+                        "charges": round(sym_stat_chg, 2),
+                        "statutory_and_brokerage_charges": round(sym_stat_chg, 2),
+                        "slippage_cost": round(sym_slip_cost, 2),
+                        "total_cost_including_slippage": round(sym_total_cost, 2),
+                        "net_pnl_before_slippage": round(sym_gross_pnl - sym_stat_chg, 2),
+                        "charges_breakdown": cb,
                         "net_pnl": res["net_pnl"],
                         "return_pct": res["total_return_pct"],
                         "cagr_pct": res["cagr_pct"],
@@ -1892,6 +1903,7 @@ class PortfolioBacktestEngine:
         raw_curve_gross: List[Dict[str, Any]] = []
         cum_charges_paid = 0.0
         agg_charges = ChargeBreakdown()
+        sym_charge_breakdowns: Dict[str, ChargeBreakdown] = {s: ChargeBreakdown() for s in active_syms}
         sym_stats: Dict[str, Dict[str, Any]] = {
             s: {"symbol": s, "bars": sym_series[s]["bars_count"], "trades": 0, "wins": 0, "gross_pnl": 0.0, "charges": 0.0, "slippage_cost": 0.0, "net_pnl": 0.0}
             for s in active_syms
@@ -1986,6 +1998,8 @@ class PortfolioBacktestEngine:
             trade_chg.add(pos["entry_leg"])
             trade_chg.add(exit_leg)
             agg_charges.add(trade_chg)
+            if psym in sym_charge_breakdowns:
+                sym_charge_breakdowns[psym].add(trade_chg)
 
             net_pnl = gross_pnl - trade_chg.total_cost_including_slippage
             if pos.get("is_futures"):
@@ -2000,6 +2014,16 @@ class PortfolioBacktestEngine:
             ret_pct = (net_pnl / denom) * 100.0
             exit_px = exit_px_eff
 
+            from execution.simulator import describe_trade_slippage
+
+            eff_sym_ex = sym_ex if sym_ex is not None else exec_cfg
+            slip_meta = describe_trade_slippage(
+                eff_sym_ex,
+                entry_slippage_cost=float(pos["entry_leg"].slippage_cost),
+                exit_slippage_cost=float(exit_leg.slippage_cost),
+                exit_reason=reason,
+                pre_slipped=pre_slipped,
+            )
             trade_rec: Dict[str, Any] = {
                 "symbol": psym,
                 "side": pos["side"],
@@ -2014,6 +2038,7 @@ class PortfolioBacktestEngine:
                 "charges": round(trade_chg.statutory_and_brokerage, 2),
                 "slippage_cost": round(trade_chg.slippage_cost, 2),
                 "total_cost_including_slippage": round(trade_chg.total_cost_including_slippage, 2),
+                **slip_meta,
                 "pnl": round(net_pnl, 2),
                 "return_pct": round(ret_pct, 2),
                 "exit_reason": reason,
@@ -2618,6 +2643,11 @@ class PortfolioBacktestEngine:
             )
             s_monthly = compute_monthly_returns(s_curve, s_trades, initial_capital)
             s_monthly_gross = compute_monthly_returns(s_curve_gross, s_trades, initial_capital)
+            s_cb = sym_charge_breakdowns.get(s)
+            s_cb_dict = s_cb.to_dict() if s_cb is not None else ChargeBreakdown().to_dict()
+            s_stat_chg = round(float(st["charges"]), 2)
+            s_slip_cost = round(float(st["slippage_cost"]), 2)
+            s_gross = round(float(st["gross_pnl"]), 2)
             per_symbol_rows.append(
                 {
                     "symbol": s,
@@ -2631,8 +2661,13 @@ class PortfolioBacktestEngine:
                     "max_loss_streak": s_stats["max_losing_streak"],
                     "profit_factor": s_stats["profit_factor"],
                     "max_drawdown_pct": round(s_max_dd, 2),
-                    "gross_pnl": round(st["gross_pnl"], 2),
-                    "charges": round(st["charges"], 2),
+                    "gross_pnl": s_gross,
+                    "charges": s_stat_chg,
+                    "statutory_and_brokerage_charges": s_stat_chg,
+                    "slippage_cost": s_slip_cost,
+                    "total_cost_including_slippage": round(s_stat_chg + s_slip_cost, 2),
+                    "net_pnl_before_slippage": round(s_gross - s_stat_chg, 2),
+                    "charges_breakdown": s_cb_dict,
                     "net_pnl": round(st["net_pnl"], 2),
                     "return_pct": round((st["net_pnl"] / initial_capital) * 100.0, 2),
                     "contribution_pct": round((st["net_pnl"] / initial_capital) * 100.0, 2),

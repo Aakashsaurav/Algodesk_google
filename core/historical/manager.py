@@ -246,9 +246,17 @@ class HistoricalDataManager(
         if adj_mode == "raw":
             covered = self._get_covered_dates(clean_sym, clean_exch, base_tf, start_d, end_d)
         elif history_entry is not None:
-            # Only treat dates as covered for adjusted modes when an asset_data_history
-            # row exists for this exact (provider, adjustment_mode) and was not invalidated!
-            covered = self._get_covered_dates(clean_sym, clean_exch, base_tf, start_d, end_d)
+            # Only treat dates as covered for adjusted modes when rows actually exist
+            # in candles_adjusted for this exact (provider, adjustment_mode)!
+            covered = self._get_covered_dates(
+                clean_sym,
+                clean_exch,
+                base_tf,
+                start_d,
+                end_d,
+                provider=eff_provider,
+                adjustment_mode=adj_mode,
+            )
         else:
             covered = set()
         if ws_live_covered:

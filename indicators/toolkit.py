@@ -1008,19 +1008,53 @@ def make_historical_benchmark_resolver(
                     return []
             return []
 
-        # 1) Try primary provider download + read
-        rows = _try_load(primary_prov, adjustment_mode, do_download=True)
+        from datetime import date as _date, timedelta as _timedelta
 
-        # 2) If primary provider failed/returned empty (e.g. unauthenticated broker or missing index key),
-        #    check local cached records across any provider first, then fall back to yfinance.
-        if not rows:
-            rows = _try_load(None, adjustment_mode, do_download=False)
-        if not rows and adjustment_mode not in (None, "raw"):
-            rows = _try_load(None, "raw", do_download=False)
-        if not rows and primary_prov != "yfinance":
-            rows = _try_load("yfinance", adjustment_mode, do_download=True)
-        if not rows and primary_prov != "yfinance" and adjustment_mode not in (None, "raw"):
-            rows = _try_load("yfinance", "raw", do_download=True)
+        try:
+            _start_cutoff = (_date.fromisoformat(str(from_date)[:10]) + _timedelta(days=14)).isoformat()
+        except Exception:
+            _start_cutoff = str(from_date)[:10]
+
+        def _first_day(cand: List[Dict[str, Any]]) -> str:
+            if not cand:
+                return "9999-12-31"
+            return str(cand[0].get("trade_date") or cand[0].get("ts_ist") or "9999-12-31")[:10]
+
+        def _covers_start(cand: List[Dict[str, Any]]) -> bool:
+            return bool(cand) and _first_day(cand) <= _start_cutoff
+
+        def _pick_better(cur: List[Dict[str, Any]], cand: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+            if not cand:
+                return cur
+            if not cur:
+                return cand
+            cur_first, cand_first = _first_day(cur), _first_day(cand)
+            if cand_first < cur_first:
+                return cand
+            if cand_first == cur_first and len(cand) > len(cur):
+                return cand
+            return cur
+
+        # Benchmarks that are pure price indices (NIFTY 50, NIFTY 500, etc.) do not split; prefer raw table consistency.
+        bench_adj = "raw" if norm in SUPPORTED_RS_BENCHMARKS else adjustment_mode
+
+        # 1) Try primary provider download + read
+        rows = _try_load(primary_prov, bench_adj, do_download=True)
+        if not _covers_start(rows) and bench_adj != adjustment_mode:
+            rows = _pick_better(rows, _try_load(primary_prov, adjustment_mode, do_download=True))
+
+        # 2) If primary provider failed or has incomplete pre-window coverage,
+        #    check local cached records across any provider first, then fall back to yfinance download.
+        if not _covers_start(rows):
+            rows = _pick_better(rows, _try_load(None, bench_adj, do_download=False))
+        if not _covers_start(rows) and bench_adj not in (None, "raw"):
+            rows = _pick_better(rows, _try_load(None, "raw", do_download=False))
+        if not _covers_start(rows) and adjustment_mode not in (None, bench_adj):
+            rows = _pick_better(rows, _try_load(None, adjustment_mode, do_download=False))
+        if not _covers_start(rows) and primary_prov != "yfinance":
+            rows = _pick_better(rows, _try_load("yfinance", bench_adj, do_download=True))
+        if not _covers_start(rows) and primary_prov != "yfinance" and bench_adj not in (None, "raw"):
+            rows = _pick_better(rows, _try_load("yfinance", "raw", do_download=True))
 
         if post_filter is not None and rows:
             try:
