@@ -141,9 +141,21 @@ class IndicatorRegistry:
                 self._file_to_ids[fpath] = []
                 return
 
+        from web.security import is_python_plugin_execution_allowed, validate_python_plugin_ast
+
         base_cls = getattr(_ind_base_mod, "BaseIndicator")
         mod_name = f"algodesk_indicator_{fpath.stem}_{mtime}"
         try:
+            if not is_python_plugin_execution_allowed(fpath):
+                raise PermissionError(
+                    f"Python indicator plugin execution is disabled in cloud/restricted mode ({fpath.name})."
+                )
+            src_code = fpath.read_text(encoding="utf-8", errors="ignore")
+            ast_violations = validate_python_plugin_ast(src_code, filename=fpath.name)
+            if ast_violations:
+                raise ValueError(
+                    f"Indicator plugin '{fpath.name}' rejected by AST security policy: {'; '.join(ast_violations)}"
+                )
             spec = importlib.util.spec_from_file_location(mod_name, str(fpath))
             if spec is None or spec.loader is None:
                 raise ImportError(f"Could not create import spec for {fpath.name}")

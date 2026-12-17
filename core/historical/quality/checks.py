@@ -223,11 +223,23 @@ def _trading_weekday_index(d: date) -> int:
     return weeks * 5 + min(dow, 4)
 
 
+def _count_session_weekdays(start_d: date, end_d: date, exchange: str) -> int:
+    cnt = 0
+    cur = start_d
+    while cur <= end_d:
+        if cur.weekday() < 5 and not is_exchange_holiday(cur, exchange):
+            cnt += 1
+        cur += timedelta(days=1)
+    return max(1, cnt)
+
+
 def resample_ohlcv_rows(
     rows: List[Dict[str, Any]],
     timeframe: str,
     *,
     exchange: str = "NSE",
+    drop_incomplete: bool = False,
+    as_of_ist: Optional[datetime] = None,
 ) -> List[Dict[str, Any]]:
     """
     Resample canonical '1minute' or '1day' OHLCV+OI rows into any derived timeframe.
@@ -240,6 +252,9 @@ def resample_ohlcv_rows(
       (`core.calendar` 2024-2027 + custom overrides) so trading-session buckets
       stay contiguous across exchange holidays regardless of `from_date`.
     - Calendar (`1week`, `1month`): Grouped by ISO week (Mon-Fri) or calendar month.
+    - Completeness (`I-04`): Each emitted bucket records `bar_count`, `expected_bars`,
+      and `is_complete`. When `drop_incomplete=True`, partial/still-forming buckets
+      are excluded so incomplete bars never leak into warmup or indicator signals.
     - Aggregation: open=first, high=max, low=min, close=last, volume=sum, oi=last.
     """
     count, unit = parse_timeframe(timeframe)
@@ -251,9 +266,13 @@ def resample_ohlcv_rows(
     clean_exch = (exchange or "NSE").strip().upper()
     anchor_minute_of_day = 9 * 60 if clean_exch in {"MCX", "MCX_FO"} else (9 * 60 + 15)
     weekday_hols = _weekday_holiday_dates(clean_exch) if unit == "day" else []
+    as_of_ref = (
+        as_of_ist.astimezone(IST_TZ) if as_of_ist.tzinfo else as_of_ist.replace(tzinfo=IST_TZ)
+    ) if as_of_ist is not None else None
 
     ordered = sorted(rows, key=lambda r: str(r.get("ts_ist") or ""))
     buckets: Dict[Any, Dict[str, Any]] = {}
+    bucket_meta: Dict[Any, Dict[str, Any]] = {}
     bucket_order: List[Any] = []
 
     for row in ordered:
@@ -266,6 +285,7 @@ def resample_ohlcv_rows(
         else:
             dt = dt.astimezone(IST_TZ)
 
+        b_end_dt: Optional[datetime] = None
         if unit == "minute":
             step = count
             mod = dt.hour * 60 + dt.minute
@@ -276,26 +296,37 @@ def resample_ohlcv_rows(
                 bucket_mod = (mod // step) * step
             b_hr, b_min = divmod(min(bucket_mod, 23 * 60 + 59), 60)
             b_dt = datetime(dt.year, dt.month, dt.day, b_hr, b_min, 0, tzinfo=IST_TZ)
+            b_end_dt = b_dt + timedelta(minutes=count)
             b_key: Any = b_dt.isoformat(timespec="seconds")
             b_ts_ist = str(b_key)
             b_trade_date = dt.date().isoformat()
+            exp_bars = count
         elif unit == "day":
             b_key = _trading_session_index(dt.date(), exchange=clean_exch, weekday_holidays=weekday_hols) // count
             b_ts_ist = ts_raw
             b_trade_date = dt.date().isoformat()
+            exp_bars = count
         elif tf == "1week":
             iso_yr, iso_wk, _ = dt.isocalendar()
             b_key = (iso_yr, iso_wk)
             b_ts_ist = ts_raw
             b_trade_date = dt.date().isoformat()
+            mon_d = date.fromisocalendar(iso_yr, iso_wk, 1)
+            fri_d = date.fromisocalendar(iso_yr, iso_wk, 5)
+            exp_bars = _count_session_weekdays(mon_d, fri_d, clean_exch)
         elif tf == "1month":
             b_key = (dt.year, dt.month)
             b_ts_ist = ts_raw
             b_trade_date = dt.date().isoformat()
+            first_m = date(dt.year, dt.month, 1)
+            next_m = date(dt.year + (1 if dt.month == 12 else 0), (1 if dt.month == 12 else dt.month + 1), 1)
+            last_m = next_m - timedelta(days=1)
+            exp_bars = _count_session_weekdays(first_m, last_m, clean_exch)
         else:
             b_key = ts_raw
             b_ts_ist = ts_raw
             b_trade_date = dt.date().isoformat()
+            exp_bars = 1
 
         o_v = float(row["open"])
         h_v = float(row["high"])
@@ -317,7 +348,11 @@ def resample_ohlcv_rows(
                 "volume": vol_v,
                 "oi": oi_v,
                 "source": src_v,
+                "bar_count": 1,
+                "expected_bars": exp_bars,
+                "is_complete": True,
             }
+            bucket_meta[b_key] = {"end_dt": b_end_dt, "last_date": dt.date()}
             bucket_order.append(b_key)
         else:
             if h_v > existing["high"]:
@@ -327,13 +362,29 @@ def resample_ohlcv_rows(
             existing["close"] = c_v
             existing["volume"] += vol_v
             existing["oi"] = oi_v
+            existing["bar_count"] = int(existing["bar_count"]) + 1
+            bucket_meta[b_key]["last_date"] = max(bucket_meta[b_key]["last_date"], dt.date())
             if unit in {"day", "week", "month"}:
                 existing["trade_date"] = b_trade_date
                 existing["ts_ist"] = b_ts_ist
             if src_v:
                 existing["source"] = src_v
 
-    return [buckets[k] for k in bucket_order]
+    out: List[Dict[str, Any]] = []
+    for k in bucket_order:
+        b = buckets[k]
+        meta = bucket_meta[k]
+        complete = int(b["bar_count"]) >= int(b["expected_bars"])
+        if as_of_ref is not None:
+            if meta["end_dt"] is not None and meta["end_dt"] > as_of_ref:
+                complete = False
+            elif unit in {"day", "week", "month"} and meta["last_date"] > as_of_ref.date():
+                complete = False
+        b["is_complete"] = bool(complete)
+        if drop_incomplete and not complete:
+            continue
+        out.append(b)
+    return out
 
 
 def _parse_iso_date(raw: Optional[str], default: Optional[date] = None) -> date:

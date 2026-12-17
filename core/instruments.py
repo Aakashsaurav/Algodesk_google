@@ -208,6 +208,29 @@ class InstrumentIndex:
         conn.execute(
             "CREATE TABLE IF NOT EXISTS index_meta (broker_id TEXT PRIMARY KEY, last_synced_at TEXT, row_count INTEGER);"
         )
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS contract_history (
+                exchange TEXT NOT NULL,
+                trading_symbol TEXT NOT NULL,
+                asset_symbol TEXT NOT NULL DEFAULT '',
+                instrument_type TEXT NOT NULL DEFAULT 'FUT',
+                lot_size INTEGER NOT NULL DEFAULT 1,
+                tick_size REAL NOT NULL DEFAULT 0.05,
+                expiry TEXT,
+                strike REAL,
+                valid_from TEXT NOT NULL DEFAULT '1970-01-01',
+                valid_to TEXT NOT NULL DEFAULT '9999-12-31',
+                broker_keys_json TEXT NOT NULL DEFAULT '{}',
+                updated_at TEXT NOT NULL,
+                PRIMARY KEY (exchange, trading_symbol, valid_from)
+            );
+            """
+        )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_contract_hist_lookup "
+            "ON contract_history (trading_symbol COLLATE NOCASE, exchange, valid_from, valid_to);"
+        )
 
         # Normalize legacy Upstox F&O exchange label if upgrading existing DB on disk
         conn.execute(
@@ -1067,6 +1090,87 @@ class InstrumentIndex:
             return val if val.isdigit() else ""
         return val
 
+    @staticmethod
+    def _extract_isin(raw_key: Optional[str]) -> Optional[str]:
+        txt = str(raw_key or "").strip()
+        if "|" in txt:
+            part = txt.split("|", 1)[1].strip().upper()
+            if len(part) == 12 and part.startswith("IN") and part[2:].isalnum():
+                return part
+        return None
+
+    def resolve_canonical_id(
+        self,
+        trading_symbol: str,
+        exchange: str = "NSE",
+        instrument_type: Optional[str] = None,
+        instrument_key: Optional[str] = None,
+    ) -> str:
+        """
+        Resolve a stable canonical instrument_id (ISIN-backed when available, else
+        `EXCHANGE:SYMBOL`) so OHLCV rows survive symbol renames and provider switches (I-05).
+        """
+        sym = (trading_symbol or "").strip().upper()
+        exch = (exchange or "NSE").strip().upper()
+        isin = self._extract_isin(instrument_key)
+        if isin:
+            return f"ISIN:{isin}"
+        try:
+            row = self.find_exact(sym, exchange=exch, instrument_type=instrument_type)
+            if row:
+                row_isin = self._extract_isin(row.get("instrument_key"))
+                if row_isin:
+                    return f"ISIN:{row_isin}"
+        except Exception:
+            pass
+        return f"{exch}:{sym}"
+
+    def record_contract_snapshot(
+        self,
+        *,
+        trading_symbol: str,
+        exchange: str = "NFO",
+        asset_symbol: str = "",
+        instrument_type: str = "FUT",
+        lot_size: int = 1,
+        tick_size: float = 0.05,
+        expiry: Optional[str] = None,
+        strike: Optional[float] = None,
+        valid_from: str = "1970-01-01",
+        valid_to: str = "9999-12-31",
+        broker_keys: Optional[Dict[str, str]] = None,
+    ) -> None:
+        """Persist a dated historical contract specification for expired/past futures & options (I-07)."""
+        sym = (trading_symbol or "").strip().upper()
+        exch = (exchange or "NFO").strip().upper()
+        vf = str(valid_from or "1970-01-01").strip()[:10]
+        vt = str(valid_to or "9999-12-31").strip()[:10]
+        now_ist = datetime.now(tz=IST_TZ).isoformat(timespec="seconds")
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT OR REPLACE INTO contract_history
+                (exchange, trading_symbol, asset_symbol, instrument_type, lot_size, tick_size,
+                 expiry, strike, valid_from, valid_to, broker_keys_json, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    exch,
+                    sym,
+                    (asset_symbol or sym).strip().upper(),
+                    (instrument_type or "FUT").strip().upper(),
+                    max(1, int(lot_size or 1)),
+                    float(tick_size or 0.05),
+                    _normalize_expiry(expiry),
+                    float(strike) if strike is not None else None,
+                    vf,
+                    vt,
+                    json.dumps(dict(broker_keys or {}), sort_keys=True),
+                    now_ist,
+                ),
+            )
+            conn.commit()
+
     def get_contract(
         self,
         trading_symbol: str,
@@ -1075,6 +1179,7 @@ class InstrumentIndex:
         *,
         require_verified_derivative: bool = False,
         broker_id: Optional[str] = None,
+        as_of_date: Optional[str] = None,
     ) -> "InstrumentContract":
         """
         Resolve a canonical `InstrumentContract` (lot_size, tick_size, expiry, strike,
@@ -1086,6 +1191,45 @@ class InstrumentIndex:
         """
         sym = (trading_symbol or "").strip().upper()
         exch = (exchange or "NSE").strip().upper()
+        if as_of_date:
+            as_of_iso = str(as_of_date).strip()[:10]
+            with self._connect() as conn:
+                hist_row = conn.execute(
+                    """
+                    SELECT * FROM contract_history
+                    WHERE UPPER(trading_symbol) = ?
+                      AND UPPER(exchange) = ?
+                      AND valid_from <= ?
+                      AND valid_to >= ?
+                    ORDER BY valid_from DESC
+                    LIMIT 1
+                    """,
+                    (sym, exch, as_of_iso, as_of_iso),
+                ).fetchone()
+            if hist_row is not None:
+                h_it = str(hist_row["instrument_type"] or "FUT").strip().upper()
+                h_opt = h_it if h_it in {"CE", "PE"} else None
+                h_seg = "OPT" if h_opt else ("FUT" if h_it.startswith("FUT") else "EQUITY")
+                try:
+                    h_keys = json.loads(hist_row["broker_keys_json"] or "{}")
+                except Exception:
+                    h_keys = {}
+                h_lot = max(1, int(hist_row["lot_size"] or 1))
+                h_tick = float(hist_row["tick_size"] or 0.05)
+                h_contract = InstrumentContract(
+                    symbol=str(hist_row["trading_symbol"] or sym).upper(),
+                    exchange=str(hist_row["exchange"] or exch).upper(),
+                    segment=h_seg,
+                    lot_size=h_lot,
+                    tick_size=h_tick if h_tick > 0 else 0.05,
+                    multiplier=1.0,
+                    expiry=_normalize_expiry(hist_row["expiry"]),
+                    strike=float(hist_row["strike"]) if hist_row["strike"] is not None else None,
+                    option_type=h_opt,
+                    broker_keys=dict(h_keys) if isinstance(h_keys, dict) else {},
+                    metadata_verified=True,
+                )
+                return h_contract
         row = self.find_exact(sym, exchange=exch, instrument_type=instrument_type)
         if row:
             raw_it = str(row.get("instrument_type") or "").strip().upper()

@@ -1171,6 +1171,11 @@ def _compute_multiple_testing_diagnostics(
             f"(DSR={dsr:.2f}, {pbo_label}). Prefer broader parameter plateaus and untouched holdout checks."
         )
 
+    bonferroni_alpha = round(0.05 / float(max(1, n_trials)), 6)
+    z_stat = max(0.0, float(obs_sr)) * math.sqrt(max(2, obs_n) / 252.0)
+    raw_p_value = round(math.erfc(z_stat / math.sqrt(2.0)) if z_stat > 0 else 1.0, 6)
+    passes_bonferroni = bool(obs_sr > 0 and raw_p_value <= bonferroni_alpha)
+
     return {
         "evaluated_trials": n_trials,
         "observed_sharpe": round(obs_sr, 4),
@@ -1179,6 +1184,9 @@ def _compute_multiple_testing_diagnostics(
         "deflated_sharpe_ratio": dsr,
         "dsr_method": dsr_method,
         "dsr_gaussian_approx": dsr_gauss,
+        "bonferroni_alpha": bonferroni_alpha,
+        "raw_p_value": raw_p_value,
+        "passes_bonferroni": passes_bonferroni,
         "return_skewness": skew_out,
         "return_excess_kurtosis": excess_kurt,
         "sample_observations": obs_n,
@@ -1967,7 +1975,7 @@ class BacktestOptimizer:
             spread_bps=base_cfg.get("spread_bps"),
             max_volume_participation_pct=base_cfg.get("max_volume_participation_pct"),
             execution_profile=str(base_cfg.get("execution_profile", "realistic_nse")),
-            provider=str(base_cfg.get("provider", "yfinance")),
+            provider=base_cfg.get("provider"),
             backend=str(base_cfg.get("backend", "builtin")),
             adjustment_mode=base_cfg.get("adjustment_mode"),
             fetcher=mem_fetcher,
@@ -2057,12 +2065,14 @@ class BacktestOptimizer:
         if eff_wf_mode not in VALID_WF_MODES:
             eff_wf_mode = "rolling"
 
+        from broker.registry import resolve_default_data_provider
+
         clean_exch = (exchange or "NSE").strip().upper()
         tf = normalize_timeframe(timeframe)
         today_ist = datetime.now(tz=IST_TZ).date()
         end_str = (to_date or "").strip() or today_ist.isoformat()
         start_str = (from_date or "").strip() or (today_ist - timedelta(days=365)).isoformat()
-        eff_provider = (provider or config.ACTIVE_DATA_CONNECTION or "yfinance").strip().lower()
+        eff_provider = resolve_default_data_provider(provider)
 
         probe_strat, strat_mode = self._engine._resolve_strategy(strategy, rule_def=rule_def)
 

@@ -352,8 +352,9 @@ async function bootstrap(): Promise<void> {
   });
 
   const server = http.createServer(app);
-  let viteServer: { middlewares: express.RequestHandler; close: () => Promise<void> } | null = null;
-
+  type ViteDevServerHandle = { middlewares: express.RequestHandler; close: () => Promise<void> };
+  let viteServer: ViteDevServerHandle | null = null;
+  let getViteServer: (() => Promise<ViteDevServerHandle>) | null = null;
   let viteWarmupPromise: Promise<unknown> = Promise.resolve();
 
   if (!IS_PROD) {
@@ -410,9 +411,8 @@ export class ErrorOverlay extends HTMLElement {}
       });
     }
 
-    type ViteDevServerHandle = { middlewares: express.RequestHandler; close: () => Promise<void> };
     let vitePromise: Promise<ViteDevServerHandle> | null = null;
-    const getViteServer = (): Promise<ViteDevServerHandle> => {
+    getViteServer = (): Promise<ViteDevServerHandle> => {
       if (viteServer) {
         return Promise.resolve(viteServer);
       }
@@ -443,9 +443,6 @@ export class ErrorOverlay extends HTMLElement {}
       return vitePromise;
     };
 
-    // Start warming up Vite in the background immediately with full CPU headroom.
-    viteWarmupPromise = getViteServer().catch(() => {});
-
     // Answer HEAD / immediately so platform readiness checks never wait on cold Vite warmup.
     app.head('/', (_req, res) => {
       res.status(200).end();
@@ -453,6 +450,9 @@ export class ErrorOverlay extends HTMLElement {}
 
     app.use(async (req, res, next) => {
       try {
+        if (!getViteServer) {
+          return next();
+        }
         const vite = await getViteServer();
         vite.middlewares(req, res, next);
       } catch (err) {
@@ -475,6 +475,14 @@ export class ErrorOverlay extends HTMLElement {}
   // Bind HTTP port immediately so platform health checks pass without waiting on Vite/Python cold boot.
   server.listen(PORT, HOST, () => {
     console.log(`AlgoDesk server listening on http://${HOST}:${PORT}`);
+    if (!IS_PROD && getViteServer) {
+      const warmup = getViteServer;
+      viteWarmupPromise = new Promise<void>((resolve) => {
+        setImmediate(() => {
+          void warmup().catch(() => {}).finally(resolve);
+        });
+      });
+    }
     // Wait for Vite warmup (capped at 8s) before auto-starting the Python Hub so cold boot has
     // zero CPU contention; /api/* and /ws/* requests still launch Python immediately on demand.
     const capTimer = new Promise<void>((resolve) => {

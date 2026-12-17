@@ -21,21 +21,18 @@ from __future__ import annotations
 import math
 import threading
 from datetime import date, datetime, timedelta
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 from backtest.base import BacktestStrategy
 from backtest.registry import StrategyRegistry, strategy_registry
 from backtest.risk_rules import (
-    compute_step_trailing_stop,
-    format_step_stop_reason,
+    evaluate_bar_position_exit,
     initial_stop_price,
     is_at_or_after_squareoff,
     is_intraday_timeframe,
     parse_hhmm,
     resolve_effective_entry_side,
     round_fill_price,
-    round_stop_price,
-    round_target_price,
 )
 from charges.calculator import (
     ChargeBreakdown,
@@ -264,6 +261,102 @@ def collect_strategy_indicators(
     return merged
 
 
+def build_continuous_futures_series(
+    contract_segments: Sequence[Tuple[str, List[Dict[str, Any]]]],
+    *,
+    adjustment_method: str = "panama",
+    roll_days_before_expiry: int = 2,
+) -> Dict[str, Any]:
+    """
+    Stitch ordered expiring futures contract segments `[(expiry_iso, bars), ...]`
+    into a continuous series with Panama (additive) or ratio (multiplicative)
+    back-adjustment across expiry rolls so artificial roll gaps do not corrupt
+    returns or indicator calculations (I-07).
+    """
+    method = str(adjustment_method or "panama").strip().lower()
+    if method not in {"panama", "ratio", "unadjusted"}:
+        method = "panama"
+    roll_days = max(0, int(roll_days_before_expiry or 0))
+
+    cleaned: List[Tuple[str, List[Dict[str, Any]]]] = []
+    for exp_raw, seg_rows in contract_segments or []:
+        exp_iso = str(exp_raw or "").strip()[:10]
+        if exp_iso and seg_rows:
+            ordered_seg = sorted(seg_rows, key=lambda r: str(r.get("ts_ist") or r.get("trade_date") or ""))
+            cleaned.append((exp_iso, ordered_seg))
+    cleaned.sort(key=lambda item: item[0])
+
+    if not cleaned:
+        return {"rows": [], "roll_schedule": [], "adjustment_method": method}
+
+    stitched_segments: List[Tuple[str, List[Dict[str, Any]]]] = []
+    roll_schedule: List[Dict[str, Any]] = []
+    prev_cutoff = ""
+    for idx, (exp_iso, seg_rows) in enumerate(cleaned):
+        try:
+            roll_cutoff = (date.fromisoformat(exp_iso) - timedelta(days=roll_days)).isoformat()
+        except ValueError:
+            roll_cutoff = exp_iso
+        is_last = idx == len(cleaned) - 1
+        selected: List[Dict[str, Any]] = []
+        for r in seg_rows:
+            td = str(r.get("trade_date") or str(r.get("ts_ist") or "")[:10])[:10]
+            if prev_cutoff and td <= prev_cutoff:
+                continue
+            if not is_last and td > roll_cutoff:
+                continue
+            cp = dict(r)
+            cp["contract_expiry"] = exp_iso
+            cp["unadjusted_close"] = float(r["close"])
+            selected.append(cp)
+        if selected:
+            stitched_segments.append((exp_iso, selected))
+            prev_cutoff = roll_cutoff
+
+    if not stitched_segments:
+        return {"rows": [], "roll_schedule": [], "adjustment_method": method}
+
+    # Walk backwards from most recent segment to earlier segments so latest prices remain current
+    for idx in range(len(stitched_segments) - 2, -1, -1):
+        old_exp, old_rows = stitched_segments[idx]
+        new_exp, new_rows = stitched_segments[idx + 1]
+        old_last = float(old_rows[-1]["close"])
+        new_first = float(new_rows[0]["close"])
+        additive_shift = round(new_first - old_last, 6)
+        ratio_mult = (new_first / old_last) if old_last > 0 else 1.0
+        roll_schedule.append(
+            {
+                "roll_date": str(new_rows[0].get("trade_date") or "")[:10],
+                "from_expiry": old_exp,
+                "to_expiry": new_exp,
+                "old_close": round(old_last, 4),
+                "new_close": round(new_first, 4),
+                "additive_adjustment": round(additive_shift, 4),
+                "ratio_adjustment": round(ratio_mult, 6),
+            }
+        )
+        if method == "unadjusted":
+            continue
+        for j in range(0, idx + 1):
+            for bar in stitched_segments[j][1]:
+                if method == "panama":
+                    for col in ("open", "high", "low", "close"):
+                        bar[col] = round(float(bar[col]) + additive_shift, 4)
+                else:
+                    for col in ("open", "high", "low", "close"):
+                        bar[col] = round(float(bar[col]) * ratio_mult, 4)
+
+    flat_rows: List[Dict[str, Any]] = []
+    for _exp, seg in stitched_segments:
+        flat_rows.extend(seg)
+    roll_schedule.reverse()
+    return {
+        "rows": flat_rows,
+        "roll_schedule": roll_schedule,
+        "adjustment_method": method,
+    }
+
+
 class BacktestEngine:
     """Single-pass O(N) backtester with next-bar open fills, slippage, fees, SL/TP, and equity curve."""
 
@@ -453,6 +546,7 @@ class BacktestEngine:
         initial_capital: float = 500000.0,
         capital_per_trade: Optional[float] = None,
         max_position_pct: Optional[float] = None,
+        sizing_mode: str = "compounding_cash",
         slippage_bps: Optional[float] = None,
         spread_bps: Optional[float] = None,
         max_volume_participation_pct: Optional[float] = None,
@@ -537,6 +631,9 @@ class BacktestEngine:
             if max_position_pct not in (None, "") and float(max_position_pct) > 0
             else None
         )
+        eff_sizing_mode = str(sizing_mode or "compounding_cash").strip().lower()
+        if eff_sizing_mode not in {"compounding_cash", "initial_capital_cap", "fixed_capital"}:
+            eff_sizing_mode = "compounding_cash"
         eff_profile = (charges_profile if charges_profile is not None else "zerodha")
         ov = dict(charges_overrides or {})
         eff_slip_arg = (
@@ -557,15 +654,13 @@ class BacktestEngine:
         eff_spread_bps = exec_cfg.spread_bps
         half_spread_rate = (eff_spread_bps / 2.0) / 10000.0
         vol_cap_pct = exec_cfg.max_volume_participation_pct
-        cost_rate = max(0.0, (exec_cfg.slippage_bps + float(fee_bps or 0.0)) / 10000.0)
+        _unused_fee_bps = fee_bps
         sl_pct = max(0.0, float(stop_loss_pct or 0.0))
         tp_pct = max(0.0, float(take_profit_pct or 0.0))
         tsl_pct = max(0.0, float(trailing_sl_pct or 0.0))
         eff_trail_trigger = max(0.0, float(trail_trigger_pct or 0.0))
         eff_trail_step = max(0.0, float(trail_step_pct or 0.0))
-        use_step_trail = eff_trail_trigger > 0.0
 
-        use_real_charges = True
         ov["slippage_bps"] = float(exec_cfg.slippage_bps)
         charges_cfg = charges_engine.resolve_config(
             profile=str(eff_profile),
@@ -666,6 +761,14 @@ class BacktestEngine:
             )
 
         warnings: List[str] = list(param_warnings)
+        all_in_compounding = bool(
+            eff_sizing_mode == "compounding_cash" and eff_cap_per_trade is None and eff_max_pos_pct is None
+        )
+        if all_in_compounding:
+            warnings.append(
+                "Position sizing uses 100% available cash compounding (all-in equity); "
+                "set sizing_mode='initial_capital_cap', capital_per_trade, or max_position_pct to cap sizing."
+            )
         if preload_fallback_note:
             warnings.append(preload_fallback_note)
         if resolved_adj_mode == "raw" and disc_report.get("has_unadjusted_discontinuity"):
@@ -761,6 +864,7 @@ class BacktestEngine:
                 dl_meta["symbol"],
                 exchange=clean_exch,
                 instrument_type=instrument_type,
+                as_of_date=end_str,
             )
         except Exception:
             _contract_spec = None
@@ -859,19 +963,34 @@ class BacktestEngine:
             if _lot_size > 1 and max_vol_qty > 0:
                 max_vol_qty = (max_vol_qty // _lot_size) * _lot_size
 
-            # Optional per-trade capital cap (C-05: avoids forcing all-in compounding when configured)
+            # Optional per-trade capital cap & explicit sizing_mode control (I-13)
             alloc_budget = cash
+            if eff_sizing_mode in {"initial_capital_cap", "fixed_capital"}:
+                alloc_budget = min(alloc_budget, cap)
             if eff_cap_per_trade is not None:
                 alloc_budget = min(alloc_budget, eff_cap_per_trade)
             if eff_max_pos_pct is not None:
                 alloc_budget = min(alloc_budget, cash * (eff_max_pos_pct / 100.0))
 
-            if use_real_charges and charges_cfg is not None:
-                from charges.calculator import charges_engine
+            from charges.calculator import charges_engine
 
-                est_rate = (charges_cfg.slippage_bps / 10000.0) + charges_cfg.stt_buy_pct + charges_cfg.stamp_duty_buy_pct + 0.001
-                unit_cash_req = fill_px * (margin_rate + est_rate)
-                qty = int(max(0.0, alloc_budget - charges_cfg.brokerage_flat_per_order * 1.2) // max(0.05, unit_cash_req))
+            est_rate = (charges_cfg.slippage_bps / 10000.0) + charges_cfg.stt_buy_pct + charges_cfg.stamp_duty_buy_pct + 0.001
+            unit_cash_req = fill_px * (margin_rate + est_rate)
+            qty = int(max(0.0, alloc_budget - charges_cfg.brokerage_flat_per_order * 1.2) // max(0.05, unit_cash_req))
+            if max_vol_qty > 0:
+                qty = min(qty, max_vol_qty)
+            if _lot_size > 1:
+                qty = (qty // _lot_size) * _lot_size
+            if qty < _lot_size:
+                return False
+            leg = charges_engine.calculate_leg(
+                side=entry_side, price=fill_px, quantity=qty, cfg=charges_cfg, include_slippage=True
+            )
+            req_margin = (qty * fill_px) * margin_rate
+            leg_total_cost = leg.total_cost_including_slippage
+            total_outlay = req_margin + leg_total_cost
+            if total_outlay > cash and qty > _lot_size:
+                qty = int((cash - leg_total_cost) // max(0.05, fill_px * margin_rate))
                 if max_vol_qty > 0:
                     qty = min(qty, max_vol_qty)
                 if _lot_size > 1:
@@ -884,58 +1003,21 @@ class BacktestEngine:
                 req_margin = (qty * fill_px) * margin_rate
                 leg_total_cost = leg.total_cost_including_slippage
                 total_outlay = req_margin + leg_total_cost
-                if total_outlay > cash and qty > _lot_size:
-                    qty = int((cash - leg_total_cost) // max(0.05, fill_px * margin_rate))
-                    if max_vol_qty > 0:
-                        qty = min(qty, max_vol_qty)
-                    if _lot_size > 1:
-                        qty = (qty // _lot_size) * _lot_size
-                    if qty < _lot_size:
-                        return False
-                    leg = charges_engine.calculate_leg(
-                        side=entry_side, price=fill_px, quantity=qty, cfg=charges_cfg, include_slippage=True
-                    )
-                    req_margin = (qty * fill_px) * margin_rate
-                    leg_total_cost = leg.total_cost_including_slippage
-                    total_outlay = req_margin + leg_total_cost
-                if qty < _lot_size or total_outlay > cash:
-                    return False
-                shares = qty
-                pos_is_short = short_trade
-                entry_price = fill_px
-                entry_date = bar_ts
-                entry_bar_idx = bar_i
-                entry_cost = leg_total_cost
-                entry_leg_charges = leg
-                extreme_since_entry = fill_px
-                active_stop_lvl = initial_stop_price(fill_px, short_trade, sl_pct, tick_size=eff_tick_size)
-                trail_steps_armed = -1
-                margin_blocked = req_margin
-                cash -= total_outlay
-                cum_charges_paid += leg_total_cost
-            else:
-                buy_eff = fill_px * (margin_rate + cost_rate)
-                qty = int(alloc_budget // max(0.05, buy_eff))
-                if max_vol_qty > 0:
-                    qty = min(qty, max_vol_qty)
-                if _lot_size > 1:
-                    qty = (qty // _lot_size) * _lot_size
-                if qty < _lot_size:
-                    return False
-                shares = qty
-                pos_is_short = short_trade
-                entry_price = fill_px
-                entry_date = bar_ts
-                entry_bar_idx = bar_i
-                gross = shares * fill_px
-                req_margin = gross * margin_rate
-                entry_cost = gross * cost_rate
-                extreme_since_entry = fill_px
-                active_stop_lvl = initial_stop_price(fill_px, short_trade, sl_pct, tick_size=eff_tick_size)
-                trail_steps_armed = -1
-                margin_blocked = req_margin
-                cash -= req_margin + entry_cost
-                cum_charges_paid += entry_cost
+            if qty < _lot_size or total_outlay > cash:
+                return False
+            shares = qty
+            pos_is_short = short_trade
+            entry_price = fill_px
+            entry_date = bar_ts
+            entry_bar_idx = bar_i
+            entry_cost = leg_total_cost
+            entry_leg_charges = leg
+            extreme_since_entry = fill_px
+            active_stop_lvl = initial_stop_price(fill_px, short_trade, sl_pct, tick_size=eff_tick_size)
+            trail_steps_armed = -1
+            margin_blocked = req_margin
+            cash -= total_outlay
+            cum_charges_paid += leg_total_cost
             bar_order_action[bar_i] = entry_side
             bar_order_price[bar_i] = round(fill_px, 4)
             return True
@@ -955,7 +1037,6 @@ class BacktestEngine:
             if pre_slipped:
                 exit_px_eff = round_fill_price(exit_px_raw, exit_side, tick_size=eff_tick_size)
             else:
-                # Apply half-spread adversely on exit and align strictly to instrument tick size against the trader
                 exit_px_spread = (
                     exit_px_raw * (1.0 + half_spread_rate)
                     if pos_is_short
@@ -967,91 +1048,62 @@ class BacktestEngine:
             )
             gross_pnl_total += gross_trade_pnl
             exit_px_raw = exit_px_eff
-            if use_real_charges and charges_cfg is not None:
-                from charges.calculator import ChargeBreakdown, charges_engine
+            from charges.calculator import ChargeBreakdown, charges_engine
 
-                exit_leg = charges_engine.calculate_leg(
-                    side=exit_side, price=exit_px_raw, quantity=shares, cfg=charges_cfg, include_slippage=True
-                )
-                exit_total_cost = exit_leg.total_cost_including_slippage
-                cum_charges_paid += exit_total_cost
-                trade_chg = ChargeBreakdown()
-                if entry_leg_charges is not None:
-                    trade_chg.add(entry_leg_charges)
-                trade_chg.add(exit_leg)
-                if total_charges_acc is not None:
-                    total_charges_acc.add(trade_chg)
-                net_trade_pnl = gross_trade_pnl - trade_chg.total_cost_including_slippage
-                if is_futures_contract:
-                    proceeds = margin_blocked + gross_trade_pnl - exit_total_cost
-                elif pos_is_short:
-                    proceeds = (shares * entry_price) + gross_trade_pnl - exit_total_cost
-                else:
-                    proceeds = (shares * exit_px_raw) - exit_total_cost
-                cash += proceeds
-                denom = max(1.0, margin_blocked if is_futures_contract else (shares * entry_price))
-                ret_pct = (net_trade_pnl / denom) * 100.0
-                from execution.simulator import describe_trade_slippage
-
-                entry_slip_val = float(entry_leg_charges.slippage_cost) if entry_leg_charges is not None else 0.0
-                exit_slip_val = float(exit_leg.slippage_cost)
-                slip_meta = describe_trade_slippage(
-                    exec_cfg,
-                    entry_slippage_cost=entry_slip_val,
-                    exit_slippage_cost=exit_slip_val,
-                    exit_reason=reason,
-                    pre_slipped=pre_slipped,
-                )
-                trades.append(
-                    {
-                        "symbol": dl_meta["symbol"],
-                        "side": "SHORT" if pos_is_short else "LONG",
-                        "entry_date": entry_date,
-                        "exit_date": exit_date_str,
-                        "entry_bar_idx": entry_bar_idx,
-                        "exit_bar_idx": exit_bar_i,
-                        "qty": shares,
-                        "entry_price": round(entry_price, 2),
-                        "exit_price": round(exit_px_raw, 2),
-                        "notional_value": round(shares * entry_price, 2),
-                        "margin_blocked": round(margin_blocked, 2),
-                        "gross_pnl": round(gross_trade_pnl, 2),
-                        "charges": round(trade_chg.statutory_and_brokerage, 2),
-                        "slippage_cost": round(trade_chg.slippage_cost, 2),
-                        **slip_meta,
-                        "pnl": round(net_trade_pnl, 2),
-                        "return_pct": round(ret_pct, 2),
-                        "exit_reason": reason,
-                    }
-                )
+            exit_leg = charges_engine.calculate_leg(
+                side=exit_side, price=exit_px_raw, quantity=shares, cfg=charges_cfg, include_slippage=True
+            )
+            exit_total_cost = exit_leg.total_cost_including_slippage
+            cum_charges_paid += exit_total_cost
+            trade_chg = ChargeBreakdown()
+            if entry_leg_charges is not None:
+                trade_chg.add(entry_leg_charges)
+            trade_chg.add(exit_leg)
+            if total_charges_acc is not None:
+                total_charges_acc.add(trade_chg)
+            net_trade_pnl = gross_trade_pnl - trade_chg.total_cost_including_slippage
+            if is_futures_contract:
+                proceeds = margin_blocked + gross_trade_pnl - exit_total_cost
+            elif pos_is_short:
+                proceeds = (shares * entry_price) + gross_trade_pnl - exit_total_cost
             else:
-                exit_cost = (shares * exit_px_raw) * cost_rate
-                cum_charges_paid += exit_cost
-                pnl = gross_trade_pnl - entry_cost - exit_cost
-                denom = max(1.0, margin_blocked if is_futures_contract else (shares * entry_price))
-                ret_pct = (pnl / denom) * 100.0
-                cash += margin_blocked + gross_trade_pnl - exit_cost
-                trades.append(
-                    {
-                        "symbol": dl_meta["symbol"],
-                        "side": "SHORT" if pos_is_short else "LONG",
-                        "entry_date": entry_date,
-                        "exit_date": exit_date_str,
-                        "entry_bar_idx": entry_bar_idx,
-                        "exit_bar_idx": exit_bar_i,
-                        "qty": shares,
-                        "entry_price": round(entry_price, 2),
-                        "exit_price": round(exit_px_raw, 2),
-                        "notional_value": round(shares * entry_price, 2),
-                        "margin_blocked": round(margin_blocked, 2),
-                        "gross_pnl": round(gross_trade_pnl, 2),
-                        "charges": round(entry_cost + exit_cost, 2),
-                        "slippage_cost": 0.0,
-                        "pnl": round(pnl, 2),
-                        "return_pct": round(ret_pct, 2),
-                        "exit_reason": reason,
-                    }
-                )
+                proceeds = (shares * exit_px_raw) - exit_total_cost
+            cash += proceeds
+            denom = max(1.0, margin_blocked if is_futures_contract else (shares * entry_price))
+            ret_pct = (net_trade_pnl / denom) * 100.0
+            from execution.simulator import describe_trade_slippage
+
+            entry_slip_val = float(entry_leg_charges.slippage_cost) if entry_leg_charges is not None else 0.0
+            exit_slip_val = float(exit_leg.slippage_cost)
+            slip_meta = describe_trade_slippage(
+                exec_cfg,
+                entry_slippage_cost=entry_slip_val,
+                exit_slippage_cost=exit_slip_val,
+                exit_reason=reason,
+                pre_slipped=pre_slipped,
+            )
+            trades.append(
+                {
+                    "symbol": dl_meta["symbol"],
+                    "side": "SHORT" if pos_is_short else "LONG",
+                    "entry_date": entry_date,
+                    "exit_date": exit_date_str,
+                    "entry_bar_idx": entry_bar_idx,
+                    "exit_bar_idx": exit_bar_i,
+                    "qty": shares,
+                    "entry_price": round(entry_price, 2),
+                    "exit_price": round(exit_px_raw, 2),
+                    "notional_value": round(shares * entry_price, 2),
+                    "margin_blocked": round(margin_blocked, 2),
+                    "gross_pnl": round(gross_trade_pnl, 2),
+                    "charges": round(trade_chg.statutory_and_brokerage, 2),
+                    "slippage_cost": round(trade_chg.slippage_cost, 2),
+                    **slip_meta,
+                    "pnl": round(net_trade_pnl, 2),
+                    "return_pct": round(ret_pct, 2),
+                    "exit_reason": reason,
+                }
+            )
             bar_order_action[exit_bar_i] = exit_side
             bar_order_price[exit_bar_i] = round(exit_px_raw, 4)
             bar_exit_reason[exit_bar_i] = reason
@@ -1110,189 +1162,36 @@ class BacktestEngine:
 
             # 3) Intrabar SL / Step-Trailing SL / TSL / TP / MIS EOD square-off
             if shares > 0:
-                exit_reason = ""
-                exit_px = bar_close
-                stop_triggered = False
-                if not pos_is_short:
-                    tp_lvl = round_target_price(entry_price * (1.0 + tp_pct / 100.0), is_short=False, tick_size=eff_tick_size)
-                    if use_step_trail:
-                        cur_stop = active_stop_lvl
-                        if cur_stop is not None and bar_low <= cur_stop:
-                            exit_px = compute_stop_fill_price(
-                                cur_stop,
-                                "SELL",
-                                tick_size=eff_tick_size,
-                                slippage_bps=exec_cfg.slippage_bps,
-                                spread_bps=eff_spread_bps,
-                                stop_slippage_multiplier=exec_cfg.stop_slippage_multiplier,
-                                min_stop_slippage_bps=exec_cfg.min_stop_slippage_bps,
-                                is_intraday=is_intraday_tf,
-                                bar_open=bar_open,
-                                bar_low=bar_low,
-                                bar_high=bar_high,
-                                entered_same_bar=entered_this_bar,
-                            )
-                            stop_triggered = True
-                            exit_reason = format_step_stop_reason(trail_steps_armed, sl_pct, eff_trail_step)
-                        elif tp_pct > 0 and bar_high >= tp_lvl:
-                            exit_px = max(bar_open, tp_lvl) if (not entered_this_bar and bar_open > tp_lvl) else tp_lvl
-                            exit_reason = f"TAKE_PROFIT (+{tp_pct:.1f}%)"
-                        elif is_session_last_bar:
-                            exit_px = bar_close
-                            exit_reason = "MIS_EOD_SQUAREOFF"
-                        else:
-                            if bar_high > extreme_since_entry:
-                                extreme_since_entry = bar_high
-                            trail_st = compute_step_trailing_stop(
-                                entry_price=entry_price,
-                                is_short=False,
-                                extreme_price=extreme_since_entry,
-                                sl_pct=sl_pct,
-                                trail_trigger_pct=eff_trail_trigger,
-                                trail_step_pct=eff_trail_step,
-                                prev_active_stop=active_stop_lvl,
-                                prev_trail_steps=trail_steps_armed,
-                                tick_size=eff_tick_size,
-                            )
-                            active_stop_lvl = trail_st.active_stop
-                            trail_steps_armed = trail_st.trail_steps
-                    else:
-                        # C-08 consistent intrabar ordering: test TSL against previous bar's extreme,
-                        # and update `extreme_since_entry` ONLY after bar exit checks pass.
-                        stop_lvl = round_stop_price(entry_price * (1.0 - sl_pct / 100.0), is_short=False, tick_size=eff_tick_size)
-                        tsl_lvl = round_stop_price(extreme_since_entry * (1.0 - tsl_pct / 100.0), is_short=False, tick_size=eff_tick_size)
-                        if sl_pct > 0 and bar_low <= stop_lvl:
-                            exit_px = compute_stop_fill_price(
-                                stop_lvl,
-                                "SELL",
-                                tick_size=eff_tick_size,
-                                slippage_bps=exec_cfg.slippage_bps,
-                                spread_bps=eff_spread_bps,
-                                stop_slippage_multiplier=exec_cfg.stop_slippage_multiplier,
-                                min_stop_slippage_bps=exec_cfg.min_stop_slippage_bps,
-                                is_intraday=is_intraday_tf,
-                                bar_open=bar_open,
-                                bar_low=bar_low,
-                                bar_high=bar_high,
-                                entered_same_bar=entered_this_bar,
-                            )
-                            stop_triggered = True
-                            exit_reason = f"STOP_LOSS (-{sl_pct:.1f}%)"
-                        elif tsl_pct > 0 and (not entered_this_bar) and extreme_since_entry > entry_price and bar_low <= tsl_lvl:
-                            exit_px = compute_stop_fill_price(
-                                tsl_lvl,
-                                "SELL",
-                                tick_size=eff_tick_size,
-                                slippage_bps=exec_cfg.slippage_bps,
-                                spread_bps=eff_spread_bps,
-                                stop_slippage_multiplier=exec_cfg.stop_slippage_multiplier,
-                                min_stop_slippage_bps=exec_cfg.min_stop_slippage_bps,
-                                is_intraday=is_intraday_tf,
-                                bar_open=bar_open,
-                                bar_low=bar_low,
-                                bar_high=bar_high,
-                                entered_same_bar=False,
-                            )
-                            stop_triggered = True
-                            exit_reason = f"TRAILING_SL (-{tsl_pct:.1f}%)"
-                        elif tp_pct > 0 and bar_high >= tp_lvl:
-                            exit_px = max(bar_open, tp_lvl) if (not entered_this_bar and bar_open > tp_lvl) else tp_lvl
-                            exit_reason = f"TAKE_PROFIT (+{tp_pct:.1f}%)"
-                        elif is_session_last_bar:
-                            exit_px = bar_close
-                            exit_reason = "MIS_EOD_SQUAREOFF"
-                        elif bar_high > extreme_since_entry:
-                            extreme_since_entry = bar_high
-                else:
-                    tp_lvl = round_target_price(entry_price * (1.0 - tp_pct / 100.0), is_short=True, tick_size=eff_tick_size)
-                    if use_step_trail:
-                        cur_stop = active_stop_lvl
-                        if cur_stop is not None and bar_high >= cur_stop:
-                            exit_px = compute_stop_fill_price(
-                                cur_stop,
-                                "BUY",
-                                tick_size=eff_tick_size,
-                                slippage_bps=exec_cfg.slippage_bps,
-                                spread_bps=eff_spread_bps,
-                                stop_slippage_multiplier=exec_cfg.stop_slippage_multiplier,
-                                min_stop_slippage_bps=exec_cfg.min_stop_slippage_bps,
-                                is_intraday=is_intraday_tf,
-                                bar_open=bar_open,
-                                bar_low=bar_low,
-                                bar_high=bar_high,
-                                entered_same_bar=entered_this_bar,
-                            )
-                            stop_triggered = True
-                            exit_reason = format_step_stop_reason(trail_steps_armed, sl_pct, eff_trail_step)
-                        elif tp_pct > 0 and bar_low <= tp_lvl:
-                            exit_px = min(bar_open, tp_lvl) if (not entered_this_bar and bar_open < tp_lvl) else tp_lvl
-                            exit_reason = f"TAKE_PROFIT (+{tp_pct:.1f}%)"
-                        elif is_session_last_bar:
-                            exit_px = bar_close
-                            exit_reason = "MIS_EOD_SQUAREOFF"
-                        else:
-                            if bar_low < extreme_since_entry:
-                                extreme_since_entry = bar_low
-                            trail_st = compute_step_trailing_stop(
-                                entry_price=entry_price,
-                                is_short=True,
-                                extreme_price=extreme_since_entry,
-                                sl_pct=sl_pct,
-                                trail_trigger_pct=eff_trail_trigger,
-                                trail_step_pct=eff_trail_step,
-                                prev_active_stop=active_stop_lvl,
-                                prev_trail_steps=trail_steps_armed,
-                                tick_size=eff_tick_size,
-                            )
-                            active_stop_lvl = trail_st.active_stop
-                            trail_steps_armed = trail_st.trail_steps
-                    else:
-                        # C-08 consistent intrabar ordering: test TSL against previous bar's extreme,
-                        # and update `extreme_since_entry` ONLY after bar exit checks pass.
-                        stop_lvl = round_stop_price(entry_price * (1.0 + sl_pct / 100.0), is_short=True, tick_size=eff_tick_size)
-                        tsl_lvl = round_stop_price(extreme_since_entry * (1.0 + tsl_pct / 100.0), is_short=True, tick_size=eff_tick_size)
-                        if sl_pct > 0 and bar_high >= stop_lvl:
-                            exit_px = compute_stop_fill_price(
-                                stop_lvl,
-                                "BUY",
-                                tick_size=eff_tick_size,
-                                slippage_bps=exec_cfg.slippage_bps,
-                                spread_bps=eff_spread_bps,
-                                stop_slippage_multiplier=exec_cfg.stop_slippage_multiplier,
-                                min_stop_slippage_bps=exec_cfg.min_stop_slippage_bps,
-                                is_intraday=is_intraday_tf,
-                                bar_open=bar_open,
-                                bar_low=bar_low,
-                                bar_high=bar_high,
-                                entered_same_bar=entered_this_bar,
-                            )
-                            stop_triggered = True
-                            exit_reason = f"STOP_LOSS (-{sl_pct:.1f}%)"
-                        elif tsl_pct > 0 and (not entered_this_bar) and extreme_since_entry < entry_price and bar_high >= tsl_lvl:
-                            exit_px = compute_stop_fill_price(
-                                tsl_lvl,
-                                "BUY",
-                                tick_size=eff_tick_size,
-                                slippage_bps=exec_cfg.slippage_bps,
-                                spread_bps=eff_spread_bps,
-                                stop_slippage_multiplier=exec_cfg.stop_slippage_multiplier,
-                                min_stop_slippage_bps=exec_cfg.min_stop_slippage_bps,
-                                is_intraday=is_intraday_tf,
-                                bar_open=bar_open,
-                                bar_low=bar_low,
-                                bar_high=bar_high,
-                                entered_same_bar=False,
-                            )
-                            stop_triggered = True
-                            exit_reason = f"TRAILING_SL (-{tsl_pct:.1f}%)"
-                        elif tp_pct > 0 and bar_low <= tp_lvl:
-                            exit_px = min(bar_open, tp_lvl) if (not entered_this_bar and bar_open < tp_lvl) else tp_lvl
-                            exit_reason = f"TAKE_PROFIT (+{tp_pct:.1f}%)"
-                        elif is_session_last_bar:
-                            exit_px = bar_close
-                            exit_reason = "MIS_EOD_SQUAREOFF"
-                        elif bar_low < extreme_since_entry:
-                            extreme_since_entry = bar_low
+                exit_eval = evaluate_bar_position_exit(
+                    entry_price=entry_price,
+                    is_short=pos_is_short,
+                    bar_open=bar_open,
+                    bar_high=bar_high,
+                    bar_low=bar_low,
+                    bar_close=bar_close,
+                    extreme_since_entry=extreme_since_entry,
+                    entered_same_bar=entered_this_bar,
+                    is_session_last_bar=is_session_last_bar,
+                    sl_pct=sl_pct,
+                    tp_pct=tp_pct,
+                    tsl_pct=tsl_pct,
+                    trail_trigger_pct=eff_trail_trigger,
+                    trail_step_pct=eff_trail_step,
+                    active_stop=active_stop_lvl,
+                    trail_steps=trail_steps_armed,
+                    tick_size=eff_tick_size,
+                    slippage_bps=exec_cfg.slippage_bps,
+                    spread_bps=eff_spread_bps,
+                    stop_slippage_multiplier=exec_cfg.stop_slippage_multiplier,
+                    min_stop_slippage_bps=exec_cfg.min_stop_slippage_bps,
+                    is_intraday=is_intraday_tf,
+                )
+                exit_reason = exit_eval.exit_reason
+                exit_px = exit_eval.exit_price
+                stop_triggered = exit_eval.stop_triggered
+                extreme_since_entry = exit_eval.extreme_since_entry
+                active_stop_lvl = exit_eval.active_stop
+                trail_steps_armed = exit_eval.trail_steps
 
                 # C-12: Continuous futures roll or contract expiry settlement
                 bar_day_str = str(bar.get("trade_date") or bar_ts)[:10]
@@ -1579,6 +1478,8 @@ class BacktestEngine:
                 "max_volume_participation_pct": vol_cap_pct,
                 "capital_per_trade": eff_cap_per_trade,
                 "max_position_pct": eff_max_pos_pct,
+                "sizing_mode": eff_sizing_mode,
+                "all_in_compounding": all_in_compounding,
                 "sharpe_method": canon["sharpe_method"],
                 "sharpe_bars_per_year": canon["sharpe_bars_per_year"],
                 "risk_free_rate_pct": canon["risk_free_rate_pct"],
@@ -1629,6 +1530,7 @@ __all__ = [
     "DEFAULT_WARMUP_PRELOAD_FLOOR_BARS",
     "MIN_SHARPE_TRADING_DAYS",
     "backtest_engine",
+    "build_continuous_futures_series",
     "collect_strategy_indicators",
     "compute_daily_weekday_summary",
     "compute_monthly_returns",

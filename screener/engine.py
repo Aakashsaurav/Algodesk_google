@@ -1229,8 +1229,10 @@ class ScreenerEngine:
             resolved_params = screen.resolve_params(params)
             param_warnings = []
 
+        from broker.registry import resolve_default_data_provider
+
         eff_exch = (exchange or "NSE").strip().upper()
-        eff_provider = (provider or config.ACTIVE_DATA_CONNECTION or "yfinance").strip().lower()
+        eff_provider = resolve_default_data_provider(provider)
 
         today_ist = datetime.now(tz=IST_TZ).date()
         eff_end_d, eff_as_of_time = parse_as_of_boundary(as_of_date, as_of_time, default_date=today_ist)

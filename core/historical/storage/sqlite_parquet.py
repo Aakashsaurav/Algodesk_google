@@ -136,17 +136,40 @@ class HistoricalStorageMixin:
         safe_tf = self._safe_token(timeframe.lower(), "1day")
         return self.parquet_dir / safe_exch / safe_tf / f"{safe_sym}.parquet"
 
+    def _resolve_instrument_id(
+        self,
+        symbol: str,
+        exchange: str = "NSE",
+        *,
+        instrument_type: Optional[str] = None,
+        instrument_key: Optional[str] = None,
+    ) -> str:
+        clean_sym = _normalize_symbol(symbol)
+        clean_exch = (exchange or "NSE").strip().upper()
+        try:
+            from core.instruments import instrument_index
+
+            return instrument_index.resolve_canonical_id(
+                clean_sym,
+                exchange=clean_exch,
+                instrument_type=instrument_type,
+                instrument_key=instrument_key,
+            )
+        except Exception:
+            return f"{clean_exch}:{clean_sym}"
+
     def _parquet_file(
         self,
         symbol: str,
         exchange: str,
         timeframe: str,
         *,
-        provider: str = "yfinance",
+        provider: Optional[str] = None,
         adjustment_mode: str = "raw",
         month_key: Optional[str] = None,
     ) -> Path:
-        safe_prov = self._safe_token(provider.lower(), "yfinance")
+        eff_prov = resolve_default_data_provider(provider)
+        safe_prov = self._safe_token(eff_prov.lower(), "default")
         safe_adj = _normalize_adjustment_mode(adjustment_mode)
         safe_exch = self._safe_token(exchange.upper(), "NSE")
         safe_tf = self._safe_token(timeframe.lower(), "1day")
@@ -161,10 +184,11 @@ class HistoricalStorageMixin:
         symbol: str,
         exchange: str,
         *,
-        provider: str = "yfinance",
+        provider: Optional[str] = None,
         adjustment_mode: str = "raw",
     ) -> Path:
-        safe_prov = self._safe_token(provider.lower(), "yfinance")
+        eff_prov = resolve_default_data_provider(provider)
+        safe_prov = self._safe_token(eff_prov.lower(), "default")
         safe_adj = _normalize_adjustment_mode(adjustment_mode)
         safe_exch = self._safe_token(exchange.upper(), "NSE")
         safe_sym = self._safe_token(symbol.upper(), "SYM")
@@ -209,11 +233,33 @@ class HistoricalStorageMixin:
     def _init_schema(self, conn: sqlite3.Connection) -> None:
         conn.execute("PRAGMA journal_mode=WAL;")
         conn.execute("PRAGMA synchronous=NORMAL;")
+
+        def _table_exists(name: str) -> bool:
+            r = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",
+                (name,),
+            ).fetchone()
+            return r is not None
+
+        def _pk_cols(name: str) -> List[str]:
+            rows = conn.execute(f"PRAGMA table_info({name})").fetchall()
+            ranked = sorted(
+                ((int(r["pk"]), str(r["name"])) for r in rows if int(r["pk"] or 0) > 0),
+                key=lambda x: x[0],
+            )
+            return [name for _, name in ranked]
+
+        if _table_exists("candles") and _pk_cols("candles") != ["instrument_id", "provider", "timeframe", "ts_ist"]:
+            conn.execute("DROP TABLE IF EXISTS _candles_legacy;")
+            conn.execute("ALTER TABLE candles RENAME TO _candles_legacy;")
+
         conn.execute(
             """
             CREATE TABLE IF NOT EXISTS candles (
+                instrument_id TEXT NOT NULL,
                 symbol TEXT NOT NULL,
                 exchange TEXT NOT NULL,
+                provider TEXT NOT NULL,
                 timeframe TEXT NOT NULL,
                 ts_ist TEXT NOT NULL,
                 trade_date TEXT NOT NULL,
@@ -224,29 +270,44 @@ class HistoricalStorageMixin:
                 volume INTEGER NOT NULL DEFAULT 0,
                 oi INTEGER NOT NULL DEFAULT 0,
                 source TEXT NOT NULL,
-                PRIMARY KEY (symbol, exchange, timeframe, ts_ist)
+                PRIMARY KEY (instrument_id, provider, timeframe, ts_ist)
             );
             """
         )
+        if _table_exists("_candles_legacy"):
+            conn.execute(
+                """
+                INSERT OR REPLACE INTO candles
+                (instrument_id, symbol, exchange, provider, timeframe, ts_ist, trade_date,
+                 open, high, low, close, volume, oi, source)
+                SELECT UPPER(exchange) || ':' || UPPER(symbol),
+                       symbol,
+                       exchange,
+                       LOWER(COALESCE(NULLIF(TRIM(source), ''), 'default')),
+                       timeframe,
+                       ts_ist,
+                       trade_date,
+                       open, high, low, close, volume, oi, source
+                FROM _candles_legacy;
+                """
+            )
+            conn.execute("DROP TABLE _candles_legacy;")
+
         conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_candles_lookup ON candles (symbol, exchange, timeframe, trade_date);"
         )
         conn.execute(
-            """
-            CREATE TABLE IF NOT EXISTS download_coverage (
-                symbol TEXT NOT NULL,
-                exchange TEXT NOT NULL,
-                timeframe TEXT NOT NULL,
-                covered_date TEXT NOT NULL,
-                status TEXT NOT NULL,
-                updated_at TEXT NOT NULL,
-                PRIMARY KEY (symbol, exchange, timeframe, covered_date)
-            );
-            """
+            "CREATE INDEX IF NOT EXISTS idx_candles_inst ON candles (instrument_id, provider, timeframe, trade_date);"
         )
+
+        if _table_exists("dataset_catalog") and _pk_cols("dataset_catalog") != ["instrument_id", "provider", "timeframe"]:
+            conn.execute("DROP TABLE IF EXISTS _dataset_catalog_legacy;")
+            conn.execute("ALTER TABLE dataset_catalog RENAME TO _dataset_catalog_legacy;")
+
         conn.execute(
             """
             CREATE TABLE IF NOT EXISTS dataset_catalog (
+                instrument_id TEXT NOT NULL,
                 symbol TEXT NOT NULL,
                 exchange TEXT NOT NULL,
                 timeframe TEXT NOT NULL,
@@ -256,13 +317,92 @@ class HistoricalStorageMixin:
                 provider TEXT NOT NULL,
                 storage_backend TEXT NOT NULL DEFAULT 'sqlite',
                 updated_at TEXT NOT NULL,
-                PRIMARY KEY (symbol, exchange, timeframe)
+                PRIMARY KEY (instrument_id, provider, timeframe)
+            );
+            """
+        )
+
+        if _table_exists("download_coverage") and _pk_cols("download_coverage") != ["instrument_id", "provider", "timeframe", "covered_date"]:
+            conn.execute("DROP TABLE IF EXISTS _download_coverage_legacy;")
+            conn.execute("ALTER TABLE download_coverage RENAME TO _download_coverage_legacy;")
+
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS download_coverage (
+                instrument_id TEXT NOT NULL,
+                symbol TEXT NOT NULL,
+                exchange TEXT NOT NULL,
+                provider TEXT NOT NULL,
+                timeframe TEXT NOT NULL,
+                covered_date TEXT NOT NULL,
+                status TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                PRIMARY KEY (instrument_id, provider, timeframe, covered_date)
             );
             """
         )
         conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_coverage_lookup ON download_coverage (symbol, exchange, timeframe, provider, covered_date);"
+        )
+
+        if _table_exists("_download_coverage_legacy"):
+            if _table_exists("_dataset_catalog_legacy"):
+                conn.execute(
+                    """
+                    INSERT OR REPLACE INTO download_coverage
+                    (instrument_id, symbol, exchange, provider, timeframe, covered_date, status, updated_at)
+                    SELECT UPPER(dc.exchange) || ':' || UPPER(dc.symbol),
+                           dc.symbol,
+                           dc.exchange,
+                           LOWER(COALESCE((
+                               SELECT NULLIF(TRIM(c.provider), '')
+                               FROM _dataset_catalog_legacy c
+                               WHERE c.symbol = dc.symbol AND c.exchange = dc.exchange AND c.timeframe = dc.timeframe
+                               LIMIT 1
+                           ), 'default')),
+                           dc.timeframe,
+                           dc.covered_date,
+                           dc.status,
+                           dc.updated_at
+                    FROM _download_coverage_legacy dc;
+                    """
+                )
+            else:
+                conn.execute(
+                    """
+                    INSERT OR REPLACE INTO download_coverage
+                    (instrument_id, symbol, exchange, provider, timeframe, covered_date, status, updated_at)
+                    SELECT UPPER(exchange) || ':' || UPPER(symbol),
+                           symbol, exchange, 'default', timeframe, covered_date, status, updated_at
+                    FROM _download_coverage_legacy;
+                    """
+                )
+            conn.execute("DROP TABLE _download_coverage_legacy;")
+
+        if _table_exists("_dataset_catalog_legacy"):
+            conn.execute(
+                """
+                INSERT OR REPLACE INTO dataset_catalog
+                (instrument_id, symbol, exchange, timeframe, row_count, start_date, end_date, provider, storage_backend, updated_at)
+                SELECT UPPER(exchange) || ':' || UPPER(symbol),
+                       symbol,
+                       exchange,
+                       timeframe,
+                       row_count,
+                       start_date,
+                       end_date,
+                       LOWER(COALESCE(NULLIF(TRIM(provider), ''), 'default')),
+                       storage_backend,
+                       updated_at
+                FROM _dataset_catalog_legacy;
+                """
+            )
+            conn.execute("DROP TABLE _dataset_catalog_legacy;")
+
+        conn.execute(
             """
             CREATE TABLE IF NOT EXISTS asset_data_history (
+                instrument_id TEXT NOT NULL DEFAULT '',
                 symbol TEXT NOT NULL,
                 exchange TEXT NOT NULL,
                 timeframe TEXT NOT NULL,
@@ -280,8 +420,20 @@ class HistoricalStorageMixin:
             );
             """
         )
+        adh_cols = {
+            str(r["name"])
+            for r in conn.execute("PRAGMA table_info(asset_data_history)").fetchall()
+        }
+        if "instrument_id" not in adh_cols:
+            conn.execute("ALTER TABLE asset_data_history ADD COLUMN instrument_id TEXT NOT NULL DEFAULT '';")
+            conn.execute(
+                "UPDATE asset_data_history SET instrument_id = UPPER(exchange) || ':' || UPPER(symbol) WHERE instrument_id = '';"
+            )
         conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_asset_history_lookup ON asset_data_history (symbol, exchange, timeframe);"
+        )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_asset_history_inst ON asset_data_history (instrument_id, timeframe, provider);"
         )
         conn.execute(
             """
@@ -331,6 +483,7 @@ class HistoricalStorageMixin:
         conn.execute(
             """
             CREATE TABLE IF NOT EXISTS candles_adjusted (
+                instrument_id TEXT NOT NULL DEFAULT '',
                 symbol TEXT NOT NULL,
                 exchange TEXT NOT NULL,
                 timeframe TEXT NOT NULL,
@@ -349,12 +502,20 @@ class HistoricalStorageMixin:
             );
             """
         )
+        ca_adj_cols = {
+            str(r["name"])
+            for r in conn.execute("PRAGMA table_info(candles_adjusted)").fetchall()
+        }
+        if "instrument_id" not in ca_adj_cols:
+            conn.execute("ALTER TABLE candles_adjusted ADD COLUMN instrument_id TEXT NOT NULL DEFAULT '';")
+            conn.execute(
+                "UPDATE candles_adjusted SET instrument_id = UPPER(exchange) || ':' || UPPER(symbol) WHERE instrument_id = '';"
+            )
         conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_candles_adj_lookup "
             "ON candles_adjusted (symbol, exchange, timeframe, provider, adjustment_mode, trade_date);"
         )
         conn.commit()
-
 
     def _row_to_history_dict(self, row: sqlite3.Row) -> Dict[str, Any]:
         try:
@@ -369,7 +530,13 @@ class HistoricalStorageMixin:
             parquet_months = json.loads(row["parquet_months_json"] or "[]")
         except Exception:
             parquet_months = []
+        inst_id = ""
+        try:
+            inst_id = str(row["instrument_id"] or "")
+        except Exception:
+            inst_id = ""
         return {
+            "instrument_id": inst_id or f"{row['exchange']}:{row['symbol']}",
             "symbol": str(row["symbol"]),
             "exchange": str(row["exchange"]),
             "timeframe": str(row["timeframe"]),
@@ -455,10 +622,12 @@ class HistoricalStorageMixin:
         observed_dates: Set[str],
         checked_start: date,
         checked_end: date,
+        instrument_id: Optional[str] = None,
         parquet_months: Optional[List[str]] = None,
         row_count_override: Optional[int] = None,
     ) -> Dict[str, Any]:
         """Recompute and persist the authoritative SQLite asset_data_history row."""
+        inst_id = instrument_id or self._resolve_instrument_id(symbol, exchange)
         existing = conn.execute(
             """
             SELECT * FROM asset_data_history
@@ -467,22 +636,19 @@ class HistoricalStorageMixin:
             (symbol, exchange, base_tf, provider, adjustment_mode),
         ).fetchone()
 
-        # Gather all dates that actually have data in download_coverage
+        # Gather all dates that actually have data in download_coverage for this instrument & provider
         cov_rows = conn.execute(
             """
             SELECT covered_date, status FROM download_coverage
-            WHERE symbol = ? AND exchange = ? AND timeframe = ?
+            WHERE instrument_id = ? AND provider = ? AND timeframe = ?
             """,
-            (symbol, exchange, base_tf),
+            (inst_id, provider, base_tf),
         ).fetchall()
         data_dates: Set[str] = set(observed_dates)
         for r in cov_rows:
             if str(r["status"]) == "data":
                 data_dates.add(str(r["covered_date"]))
 
-        # Determine overall start_date / end_date span from actual data (so pre-retention
-        # empty lookbacks do not pollute missing_dates, while mid-range and trailing
-        # provider outages are always recorded in missing_dates).
         data_span_candidates: List[str] = list(data_dates)
         if existing is not None:
             if existing["start_date"]:
@@ -500,8 +666,6 @@ class HistoricalStorageMixin:
         span_start = date.fromisoformat(span_start_str[:10])
         span_end = date.fromisoformat(span_end_str[:10])
 
-        # Compute exact missing_dates (trading weekdays in [span_start, span_end] without data
-        # and NOT verified exchange holidays) and verified_holidays.
         missing_dates: List[str] = []
         verified_holidays: List[str] = []
         cur = span_start
@@ -530,20 +694,21 @@ class HistoricalStorageMixin:
             total_rows = int(existing["row_count"] or 0)
         else:
             agg = conn.execute(
-                "SELECT COUNT(*) AS cnt FROM candles WHERE symbol = ? AND exchange = ? AND timeframe = ?",
-                (symbol, exchange, base_tf),
+                "SELECT COUNT(*) AS cnt FROM candles WHERE instrument_id = ? AND provider = ? AND timeframe = ?",
+                (inst_id, provider, base_tf),
             ).fetchone()
             total_rows = int(agg["cnt"] or 0) if agg else 0
 
         conn.execute(
             """
             INSERT OR REPLACE INTO asset_data_history
-            (symbol, exchange, timeframe, provider, adjustment_mode, start_date, end_date,
+            (instrument_id, symbol, exchange, timeframe, provider, adjustment_mode, start_date, end_date,
              missing_dates_json, verified_holidays_json, parquet_months_json,
              row_count, storage_backend, last_synced_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
+                inst_id,
                 symbol,
                 exchange,
                 base_tf,
@@ -560,6 +725,7 @@ class HistoricalStorageMixin:
             ),
         )
         return {
+            "instrument_id": inst_id,
             "symbol": symbol,
             "exchange": exchange,
             "timeframe": base_tf,
@@ -585,18 +751,34 @@ class HistoricalStorageMixin:
         *,
         provider: Optional[str] = None,
         adjustment_mode: Optional[str] = None,
+        instrument_id: Optional[str] = None,
     ) -> Set[date]:
         today_ist = datetime.now(tz=IST_TZ).date()
         eff_adj = str(adjustment_mode or "raw").strip().lower()
+        eff_prov = (provider or "").strip().lower()
+        inst_id = instrument_id or self._resolve_instrument_id(symbol, exchange)
         with self._connect() as conn:
-            rows = conn.execute(
-                """
-                SELECT covered_date, status FROM download_coverage
-                WHERE symbol = ? AND exchange = ? AND timeframe = ?
-                  AND covered_date >= ? AND covered_date <= ?
-                """,
-                (symbol, exchange, timeframe, start_d.isoformat(), end_d.isoformat()),
-            ).fetchall()
+            if eff_prov:
+                rows = conn.execute(
+                    """
+                    SELECT covered_date, status FROM download_coverage
+                    WHERE (instrument_id = ? OR (symbol = ? AND exchange = ?))
+                      AND provider = ?
+                      AND timeframe = ?
+                      AND covered_date >= ? AND covered_date <= ?
+                    """,
+                    (inst_id, symbol, exchange, eff_prov, timeframe, start_d.isoformat(), end_d.isoformat()),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    """
+                    SELECT covered_date, status FROM download_coverage
+                    WHERE (instrument_id = ? OR (symbol = ? AND exchange = ?))
+                      AND timeframe = ?
+                      AND covered_date >= ? AND covered_date <= ?
+                    """,
+                    (inst_id, symbol, exchange, timeframe, start_d.isoformat(), end_d.isoformat()),
+                ).fetchall()
 
         adj_present: Optional[Set[str]] = None
         if eff_adj != "raw":
@@ -699,7 +881,8 @@ class HistoricalStorageMixin:
         clean_exch = (exchange or "NSE").strip().upper()
         base_tf = "1minute"
         adj_mode = "raw"
-        eff_provider = (provider or config.ACTIVE_DATA_CONNECTION or "upstox").strip().lower()
+        eff_provider = resolve_default_data_provider(provider)
+        inst_id = self._resolve_instrument_id(clean_sym, clean_exch)
         now_ist_str = datetime.now(tz=IST_TZ).isoformat(timespec="seconds")
 
         normalized: List[Dict[str, Any]] = []
@@ -780,14 +963,16 @@ class HistoricalStorageMixin:
                 conn.executemany(
                     """
                     INSERT OR REPLACE INTO candles
-                    (symbol, exchange, timeframe, ts_ist, trade_date,
+                    (instrument_id, symbol, exchange, provider, timeframe, ts_ist, trade_date,
                      open, high, low, close, volume, oi, source)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     [
                         (
+                            inst_id,
                             clean_sym,
                             clean_exch,
+                            eff_provider,
                             base_tf,
                             c["ts_ist"],
                             c["trade_date"],
@@ -804,8 +989,8 @@ class HistoricalStorageMixin:
                 )
                 agg_cat = conn.execute(
                     "SELECT COUNT(*) AS cnt, MIN(trade_date) AS s_d, MAX(trade_date) AS e_d "
-                    "FROM candles WHERE symbol = ? AND exchange = ? AND timeframe = ?",
-                    (clean_sym, clean_exch, base_tf),
+                    "FROM candles WHERE instrument_id = ? AND provider = ? AND timeframe = ?",
+                    (inst_id, eff_provider, base_tf),
                 ).fetchone()
                 if agg_cat and int(agg_cat["cnt"] or 0) > 0:
                     parquet_meta = (int(agg_cat["cnt"]), str(agg_cat["s_d"]), str(agg_cat["e_d"]))
@@ -814,10 +999,11 @@ class HistoricalStorageMixin:
                 conn.execute(
                     """
                     INSERT OR REPLACE INTO dataset_catalog
-                    (symbol, exchange, timeframe, row_count, start_date, end_date, provider, storage_backend, updated_at)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    (instrument_id, symbol, exchange, timeframe, row_count, start_date, end_date, provider, storage_backend, updated_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
+                        inst_id,
                         clean_sym,
                         clean_exch,
                         base_tf,
@@ -834,11 +1020,11 @@ class HistoricalStorageMixin:
                 conn.executemany(
                     """
                     INSERT OR REPLACE INTO download_coverage
-                    (symbol, exchange, timeframe, covered_date, status, updated_at)
-                    VALUES (?, ?, ?, ?, ?, ?)
+                    (instrument_id, symbol, exchange, provider, timeframe, covered_date, status, updated_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     [
-                        (clean_sym, clean_exch, base_tf, d_iso, "data", now_ist_str)
+                        (inst_id, clean_sym, clean_exch, eff_provider, base_tf, d_iso, "data", now_ist_str)
                         for d_iso in sorted(dates_with_data)
                     ],
                 )
@@ -847,6 +1033,7 @@ class HistoricalStorageMixin:
             max_d = date.fromisoformat(max(dates_with_data))
             self._upsert_asset_history(
                 conn,
+                instrument_id=inst_id,
                 symbol=clean_sym,
                 exchange=clean_exch,
                 base_tf=base_tf,
@@ -949,17 +1136,18 @@ class HistoricalStorageMixin:
         # and adjusted (`candles_adjusted`) so switching modes never returns stale raw bars.
         eff_prov_sql = (provider or "").strip().lower()
         eff_adj_sql = _normalize_adjustment_mode(adjustment_mode) if adjustment_mode else ""
-        if not eff_adj_sql:
+        if not eff_adj_sql or not eff_prov_sql:
             hist_sql = self.get_asset_history(clean_sym, clean_exch, base_tf, provider=eff_prov_sql or None)
             if hist_sql:
-                eff_adj_sql = str(hist_sql.get("adjustment_mode") or "raw")
+                eff_adj_sql = eff_adj_sql or str(hist_sql.get("adjustment_mode") or "raw")
                 eff_prov_sql = eff_prov_sql or str(hist_sql.get("provider") or "")
             else:
-                eff_adj_sql = "raw"
+                eff_adj_sql = eff_adj_sql or "raw"
 
+        inst_id = self._resolve_instrument_id(clean_sym, clean_exch)
         if eff_adj_sql != "raw":
-            adj_clauses = ["symbol = ?", "exchange = ?", "timeframe = ?", "adjustment_mode = ?"]
-            adj_params: List[Any] = [clean_sym, clean_exch, base_tf, eff_adj_sql]
+            adj_clauses = ["(instrument_id = ? OR (symbol = ? AND exchange = ?))", "timeframe = ?", "adjustment_mode = ?"]
+            adj_params: List[Any] = [inst_id, clean_sym, clean_exch, base_tf, eff_adj_sql]
             if eff_prov_sql:
                 adj_clauses.append("provider = ?")
                 adj_params.append(eff_prov_sql)
@@ -981,12 +1169,14 @@ class HistoricalStorageMixin:
                 ]
             if adj_rows:
                 return adj_rows, "sqlite"
-            # If caller explicitly asked for an adjusted mode and no adjusted rows exist, do not leak raw rows
             if adjustment_mode is not None:
                 return [], "sqlite"
 
-        clauses = ["symbol = ?", "exchange = ?", "timeframe = ?"]
-        params: List[Any] = [clean_sym, clean_exch, base_tf]
+        clauses = ["(instrument_id = ? OR (symbol = ? AND exchange = ?))", "timeframe = ?"]
+        params: List[Any] = [inst_id, clean_sym, clean_exch, base_tf]
+        if eff_prov_sql:
+            clauses.append("provider = ?")
+            params.append(eff_prov_sql)
         if from_iso:
             clauses.append("trade_date >= ?")
             params.append(from_iso)
@@ -1185,33 +1375,32 @@ class HistoricalStorageMixin:
 
     def list_catalog(self) -> List[Dict[str, Any]]:
         """List all locally stored datasets (Parquet + SQLite + asset_data_history) without network calls."""
-        merged: Dict[Tuple[str, str, str], Dict[str, Any]] = {}
+        merged: Dict[Tuple[str, str, str, str], Dict[str, Any]] = {}
         with self._connect() as conn:
             sqlite_rows = conn.execute(
                 """
-                SELECT symbol, exchange, timeframe,
+                SELECT instrument_id, symbol, exchange, timeframe, provider,
                        COUNT(*) AS row_count,
                        MIN(trade_date) AS start_date,
-                       MAX(trade_date) AS end_date,
-                       MAX(source) AS provider
+                       MAX(trade_date) AS end_date
                 FROM candles
-                GROUP BY symbol, exchange, timeframe
+                GROUP BY instrument_id, provider, symbol, exchange, timeframe
                 """
             ).fetchall()
             for r in sqlite_rows:
                 item = dict(r)
                 item["storage_backend"] = "sqlite"
-                merged[(item["symbol"], item["exchange"], item["timeframe"])] = item
+                merged[(item["symbol"], item["exchange"], item["timeframe"], str(item.get("provider") or ""))] = item
 
             cat_rows = conn.execute(
                 """
-                SELECT symbol, exchange, timeframe, row_count, start_date, end_date, provider, storage_backend
+                SELECT instrument_id, symbol, exchange, timeframe, row_count, start_date, end_date, provider, storage_backend
                 FROM dataset_catalog
                 """
             ).fetchall()
             for r in cat_rows:
                 item = dict(r)
-                merged[(item["symbol"], item["exchange"], item["timeframe"])] = item
+                merged[(item["symbol"], item["exchange"], item["timeframe"], str(item.get("provider") or ""))] = item
 
             hist_rows = conn.execute(
                 """
@@ -1220,8 +1409,9 @@ class HistoricalStorageMixin:
             ).fetchall()
             for r in hist_rows:
                 h = self._row_to_history_dict(r)
-                key = (h["symbol"], h["exchange"], h["timeframe"])
+                key = (h["symbol"], h["exchange"], h["timeframe"], str(h.get("provider") or ""))
                 base = merged.get(key) or {
+                    "instrument_id": h.get("instrument_id") or f"{h['exchange']}:{h['symbol']}",
                     "symbol": h["symbol"],
                     "exchange": h["exchange"],
                     "timeframe": h["timeframe"],

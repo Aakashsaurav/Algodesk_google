@@ -47,7 +47,12 @@ from screener.nse_universe_sync import nse_universe_sync
 from screener.registry import screen_registry
 from screener.universes import DEFAULT_WATCHLIST, universe_resolver
 from technicals.analyzer import technicals_analyzer
-from web.security import PLUGIN_TRUST_NOTICE, validate_python_plugin_ast
+from web.security import (
+    PLUGIN_TRUST_NOTICE,
+    is_python_plugin_execution_allowed,
+    validate_python_plugin_ast,
+    verify_python_plugin_subprocess,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -1328,8 +1333,13 @@ class AnalyticsServiceMixin:
         if not stem or stem.startswith("_"):
             raise ValueError("Filename must start with a letter or digit (e.g. my_custom_screen.py).")
 
-        # Validate Python syntax AND static AST safety policy BEFORE writing to disk
-        ast_violations = validate_python_plugin_ast(raw_code, f"{stem}.py")
+        if not is_python_plugin_execution_allowed():
+            raise PermissionError(
+                "Custom Python plugin execution is disabled in cloud/restricted mode; use the Rule DSL."
+            )
+
+        # Validate Python syntax, static AST safety policy, AND resource-limited subprocess compile check BEFORE writing
+        ast_violations = verify_python_plugin_subprocess(raw_code, filename=f"{stem}.py")
         if ast_violations:
             raise ValueError("Plugin rejected by safety policy: " + "; ".join(ast_violations[:3]))
 

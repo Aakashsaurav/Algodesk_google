@@ -9,10 +9,13 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import threading
+import time
+from collections import deque
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Deque, Dict, List, Optional, Sequence, Set
 
 from broker.registry import BrokerRegistry
 from config import IST_TZ, config
@@ -40,10 +43,102 @@ class RiskLimitManager:
         self._audit = audit or audit_trail
         self._kill_switch = kill_switch or kill_switch_controller
         self._lock = threading.RLock()
+        self._entry_timestamps: Deque[float] = deque(maxlen=512)
+        self._restricted_symbols_override: Optional[Set[str]] = None
 
     @property
     def limits_file(self) -> Path:
         return self._explicit_path or config.RISK_LIMITS_FILE
+
+    @property
+    def guards_file(self) -> Path:
+        return self.limits_file.with_name("pretrade_guards.json")
+
+    def _guard_defaults(self, cap: Optional[float] = None, trade_pct: Optional[float] = None) -> Dict[str, Any]:
+        eff_cap = float(cap if cap is not None else (config.TOTAL_CAPITAL or 500000.0))
+        eff_pct = float(trade_pct if trade_pct is not None else 15.0)
+        return {
+            "max_price_deviation_pct": 5.0,
+            "max_order_qty": 100000,
+            "max_order_value_inr": compute_effective_max_order_value(eff_cap, eff_pct),
+            "max_orders_per_minute": 30,
+            "max_symbol_exposure_pct": 35.0,
+            "max_strategy_exposure_inr": round(eff_cap * 0.60, 2),
+            "restricted_symbols": [],
+        }
+
+    def load_pretrade_guards(self, limits: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+        with self._lock:
+            lim = limits or self.load_limits()
+            defaults = self._guard_defaults(
+                cap=float(lim.get("total_capital_inr") or config.TOTAL_CAPITAL or 500000.0),
+                trade_pct=float(lim.get("max_capital_per_trade_pct") or 15.0),
+            )
+            path = self.guards_file
+            if path.exists():
+                try:
+                    raw = json.loads(path.read_text(encoding="utf-8"))
+                    if isinstance(raw, dict):
+                        for k in (
+                            "max_price_deviation_pct",
+                            "max_order_qty",
+                            "max_order_value_inr",
+                            "max_orders_per_minute",
+                            "max_symbol_exposure_pct",
+                            "max_strategy_exposure_inr",
+                        ):
+                            if k in raw and raw[k] is not None:
+                                defaults[k] = raw[k]
+                        if isinstance(raw.get("restricted_symbols"), list):
+                            defaults["restricted_symbols"] = sorted(
+                                {str(s).strip().upper() for s in raw["restricted_symbols"] if str(s or "").strip()}
+                            )
+                except (OSError, json.JSONDecodeError):
+                    pass
+            if self._restricted_symbols_override is not None:
+                defaults["restricted_symbols"] = sorted(self._restricted_symbols_override)
+            return defaults
+
+    def save_pretrade_guards(self, updates: Dict[str, Any], actor: str = "operator") -> Dict[str, Any]:
+        with self._lock:
+            cur = self.load_pretrade_guards()
+            nxt = dict(cur)
+            for k in ("max_price_deviation_pct", "max_symbol_exposure_pct"):
+                if k in updates and updates[k] is not None:
+                    val = float(updates[k])
+                    if not math.isfinite(val) or val <= 0:
+                        raise ValueError(f"{k} must be > 0")
+                    nxt[k] = round(val, 4)
+            for k in ("max_order_qty", "max_orders_per_minute"):
+                if k in updates and updates[k] is not None:
+                    val_i = int(updates[k])
+                    if val_i <= 0:
+                        raise ValueError(f"{k} must be > 0")
+                    nxt[k] = val_i
+            for k in ("max_order_value_inr", "max_strategy_exposure_inr"):
+                if k in updates and updates[k] is not None:
+                    val_f = float(updates[k])
+                    if not math.isfinite(val_f) or val_f <= 0:
+                        raise ValueError(f"{k} must be > 0")
+                    nxt[k] = round(val_f, 2)
+            if "restricted_symbols" in updates and updates["restricted_symbols"] is not None:
+                cleaned_syms = sorted(
+                    {str(s).strip().upper() for s in (updates["restricted_symbols"] or []) if str(s or "").strip()}
+                )
+                nxt["restricted_symbols"] = cleaned_syms
+                self._restricted_symbols_override = set(cleaned_syms)
+            nxt["updated_at_ist"] = datetime.now(tz=IST_TZ).isoformat(timespec="seconds")
+            _atomic_write_json(self.guards_file, nxt)
+        self._audit.log(event_type="PRETRADE_GUARDS_UPDATED", actor=actor, payload=nxt)
+        return nxt
+
+    def set_restricted_symbols(self, symbols: Sequence[str], *, persist: bool = True, actor: str = "operator") -> List[str]:
+        cleaned = sorted({str(s).strip().upper() for s in (symbols or []) if str(s or "").strip()})
+        with self._lock:
+            self._restricted_symbols_override = set(cleaned)
+            if persist:
+                return self.save_pretrade_guards({"restricted_symbols": cleaned}, actor=actor)["restricted_symbols"]
+            return cleaned
 
     def _defaults(self) -> Dict[str, Any]:
         cap = float(config.TOTAL_CAPITAL or 500000.0)
@@ -133,18 +228,25 @@ class RiskLimitManager:
         tick_size: Optional[float] = None,
         contract: Optional[Any] = None,
         enforce_tick_size: bool = False,
+        limit_price: Optional[float] = None,
+        ltp: Optional[float] = None,
+        upper_circuit: Optional[float] = None,
+        lower_circuit: Optional[float] = None,
+        symbol_exposure_inr: Optional[float] = None,
+        strategy_id: Optional[str] = None,
+        strategy_exposure_inr: Optional[float] = None,
+        enforce_order_rate_limit: bool = True,
     ) -> Dict[str, Any]:
         """
         Fail-closed pre-trade risk gate for risk-increasing ENTRY orders (BUY / SHORT).
-        Enforces kill switch, watchdog health, valid finite positive reference price
-        (never bypassing exposure checks on missing/zero/NaN/inf prices), instrument
-        identity, contract lot-size & tick-size validation, daily loss cap, per-trade
-        notional cap, max open positions, account-wide gross + pending exposure cap,
-        and real-time available broker margin reserve sufficiency.
+        Enforces kill switch, watchdog health, ban/ASM blocklist, valid finite positive
+        reference price, fat-finger limit-price vs LTP & circuit bands, max order qty/value,
+        per-minute order throttle, symbol & strategy concentration caps, contract lot/tick
+        validation, daily loss cap, per-trade notional cap, max open positions, gross +
+        pending exposure cap, and real-time broker margin reserve sufficiency (I-03).
         """
-        import math
-
         limits = self.load_limits()
+        guards = self.load_pretrade_guards(limits=limits)
         reasons: List[str] = []
 
         if self._kill_switch.is_engaged():
@@ -156,10 +258,18 @@ class RiskLimitManager:
         sym_clean = str(symbol or "").strip().upper()
         if not sym_clean:
             reasons.append("Instrument symbol is required for risk-increasing entry orders.")
+        else:
+            restricted_set = {str(s).strip().upper() for s in (guards.get("restricted_symbols") or []) if str(s or "").strip()}
+            if sym_clean in restricted_set:
+                reasons.append(f"Symbol {sym_clean} is in the F&O ban / ASM restricted trading list.")
 
         qty = max(0, int(quantity or 0))
         if qty <= 0:
             reasons.append("Order quantity must be > 0.")
+
+        max_order_qty = int(guards.get("max_order_qty") or 100000)
+        if qty > max_order_qty:
+            reasons.append(f"Fat-finger guard: order quantity {qty} exceeds max_order_qty={max_order_qty}.")
 
         # Contract & lot-size validation (C-04 / Finding 1)
         eff_lot = int(lot_size or 0)
@@ -204,19 +314,83 @@ class RiskLimitManager:
                                 f"Order price {px} for {sym_clean} is not aligned to tick_size={ts} (nearest: {nearest:.4f})."
                             )
 
-        notional = (qty * px) if px_valid else 0.0
+        # Fat-finger limit vs LTP deviation + circuit price band checks (I-03)
+        eff_ltp: Optional[float] = None
+        if ltp is not None:
+            try:
+                ltp_f = float(ltp)
+                if math.isfinite(ltp_f) and ltp_f > 0:
+                    eff_ltp = ltp_f
+            except (TypeError, ValueError):
+                pass
+        elif px_valid:
+            eff_ltp = px
+
+        eff_limit_px: Optional[float] = None
+        if limit_price is not None:
+            try:
+                lim_f = float(limit_price)
+                if not math.isfinite(lim_f) or lim_f <= 0:
+                    reasons.append(f"Invalid limit price {limit_price!r} for {sym_clean or 'UNKNOWN'}.")
+                else:
+                    eff_limit_px = lim_f
+            except (TypeError, ValueError):
+                reasons.append(f"Non-numeric limit price {limit_price!r} for {sym_clean or 'UNKNOWN'}.")
+
+        max_dev_pct = float(guards.get("max_price_deviation_pct") or 5.0)
+        if eff_limit_px is not None and eff_ltp is not None and eff_ltp > 0:
+            dev_pct = abs(eff_limit_px - eff_ltp) / eff_ltp * 100.0
+            if dev_pct > max_dev_pct:
+                reasons.append(
+                    f"Fat-finger price guard: limit ₹{eff_limit_px:,.2f} deviates {dev_pct:.2f}% from LTP ₹{eff_ltp:,.2f} "
+                    f"(limit {max_dev_pct:.2f}%)."
+                )
+
+        band_px = eff_limit_px if eff_limit_px is not None else (px if px_valid else None)
+        if band_px is not None:
+            if upper_circuit is not None and float(upper_circuit) > 0 and band_px > float(upper_circuit):
+                reasons.append(
+                    f"Order price ₹{band_px:,.2f} exceeds upper circuit limit ₹{float(upper_circuit):,.2f}."
+                )
+            if lower_circuit is not None and float(lower_circuit) > 0 and band_px < float(lower_circuit):
+                reasons.append(
+                    f"Order price ₹{band_px:,.2f} breaches lower circuit limit ₹{float(lower_circuit):,.2f}."
+                )
+
+        notional = (qty * (eff_limit_px if eff_limit_px is not None else px)) if px_valid else 0.0
         cap = float(limits["total_capital_inr"])
         max_trade_notional = cap * (float(limits["max_capital_per_trade_pct"]) / 100.0)
+        guard_order_val = float(guards.get("max_order_value_inr") or max_trade_notional)
+        effective_trade_cap = min(max_trade_notional, guard_order_val)
 
         if daily_loss_inr is not None and float(daily_loss_inr) >= float(limits["max_daily_loss_inr"]):
             reasons.append(
                 f"Daily loss ₹{float(daily_loss_inr):,.2f} reached/exceeded cap ₹{limits['max_daily_loss_inr']:,.2f}."
             )
 
-        if px_valid and notional > max_trade_notional:
+        if px_valid and notional > effective_trade_cap:
             reasons.append(
-                f"Order notional ₹{notional:,.2f} exceeds per-trade cap ₹{max_trade_notional:,.2f} ({limits['max_capital_per_trade_pct']}%)."
+                f"Order notional ₹{notional:,.2f} exceeds per-trade/order value cap ₹{effective_trade_cap:,.2f} ({limits['max_capital_per_trade_pct']}%)."
             )
+
+        # Symbol & strategy concentration limits (I-03)
+        max_sym_pct = float(guards.get("max_symbol_exposure_pct") or 35.0)
+        max_sym_cap = cap * (max_sym_pct / 100.0)
+        if px_valid and symbol_exposure_inr is not None:
+            proj_sym_exp = max(0.0, float(symbol_exposure_inr)) + notional
+            if proj_sym_exp > max_sym_cap:
+                reasons.append(
+                    f"Symbol concentration guard: projected {sym_clean} exposure ₹{proj_sym_exp:,.2f} exceeds cap ₹{max_sym_cap:,.2f} ({max_sym_pct:.1f}%)."
+                )
+
+        if px_valid and strategy_exposure_inr is not None:
+            max_strat_cap = float(guards.get("max_strategy_exposure_inr") or round(cap * 0.60, 2))
+            proj_strat_exp = max(0.0, float(strategy_exposure_inr)) + notional
+            if proj_strat_exp > max_strat_cap:
+                strat_lbl = str(strategy_id or "strategy").strip()
+                reasons.append(
+                    f"Strategy exposure guard ({strat_lbl}): projected exposure ₹{proj_strat_exp:,.2f} exceeds cap ₹{max_strat_cap:,.2f}."
+                )
 
         if current_open_positions >= int(limits["max_open_positions"]):
             reasons.append(
@@ -240,6 +414,19 @@ class RiskLimitManager:
                     f"(available ₹{avail:,.2f} with {buf_pct:.1f}% reserve buffer)."
                 )
 
+        # Sliding-window order-rate throttle (I-03): prevent runaway signal/order loops
+        max_opm = int(guards.get("max_orders_per_minute") or 30)
+        now_mono = time.monotonic()
+        with self._lock:
+            while self._entry_timestamps and (now_mono - self._entry_timestamps[0]) > 60.0:
+                self._entry_timestamps.popleft()
+            if enforce_order_rate_limit and len(self._entry_timestamps) >= max_opm:
+                reasons.append(
+                    f"Order rate limit exceeded: {len(self._entry_timestamps)} entries in last 60s (max {max_opm}/min)."
+                )
+            elif len(reasons) == 0 and enforce_order_rate_limit:
+                self._entry_timestamps.append(now_mono)
+
         allowed = len(reasons) == 0
         if not allowed:
             try:
@@ -253,13 +440,14 @@ class RiskLimitManager:
                         "side": str(transaction_type).upper(),
                         "quantity": qty,
                         "price": px if px_valid else price,
+                        "limit_price": eff_limit_px,
                         "notional": round(notional, 2),
                         "reasons": reasons,
                     },
                 )
             except Exception:
                 pass
-        return {"allowed": allowed, "reasons": reasons, "limits": limits, "kind": "entry"}
+        return {"allowed": allowed, "reasons": reasons, "limits": limits, "guards": guards, "kind": "entry"}
 
     def check_exit(
         self,

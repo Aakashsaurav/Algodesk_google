@@ -9,6 +9,7 @@ OAuth reconnect hooks.
 from __future__ import annotations
 
 import importlib
+import inspect
 import json
 import logging
 import time
@@ -51,6 +52,16 @@ logger = logging.getLogger(__name__)
 
 def _utc_now() -> datetime:
     return datetime.now(timezone.utc)
+
+
+def _supports_kwarg(fn: Any, kwarg: str) -> bool:
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return False
+    if kwarg in sig.parameters:
+        return True
+    return any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
 
 
 def _safe_get(obj: Any, key: str, default: Any = None) -> Any:
@@ -415,6 +426,13 @@ class UpstoxBroker(BrokerBase):
         try:
             configuration = sdk.Configuration()
             configuration.access_token = self.access_token
+            # Enforce explicit default timeout on SDK configuration / rest client if supported (I-01)
+            for attr, val in (("timeout", 6.0), ("connection_pool_maxsize", 8)):
+                if hasattr(configuration, attr):
+                    try:
+                        setattr(configuration, attr, val)
+                    except Exception:
+                        pass
             self._api_client = sdk.ApiClient(configuration)
             self._order_api = self._build_api(sdk, ("OrderApiV3", "OrderApi"), self._api_client)
             self._portfolio_api = self._build_api(sdk, ("PortfolioApiV2", "PortfolioApi"), self._api_client)
@@ -565,14 +583,21 @@ class UpstoxBroker(BrokerBase):
                     if (not use_data_token) and resp.status_code in (401, 403):
                         self._mark_session_expired(reason=detail)
                     raise BrokerHttpError(resp.status_code, detail)
-                return resp.json() if resp.content else {}
+                # I-02: Response already succeeded (HTTP 2xx); separate body decoding from transport errors!
+                try:
+                    return resp.json() if resp.content else {}
+                except Exception as parse_exc:
+                    if method_u != "GET":
+                        raise AmbiguousSubmissionError(
+                            f"Upstox HTTP 2xx received for {method_u} {url}, but JSON parse failed: {parse_exc}"
+                        ) from parse_exc
+                    raise BrokerError(f"Upstox response JSON parse failed for {url}: {parse_exc}") from parse_exc
 
             data_bytes = json.dumps(payload).encode("utf-8") if payload is not None else None
             req = urllib.request.Request(url, data=data_bytes, headers=headers, method=method_u)
             try:
                 with urllib.request.urlopen(req, timeout=timeout) as resp:
                     raw = resp.read().decode("utf-8")
-                    return json.loads(raw) if raw.strip() else {}
             except urllib.error.HTTPError as exc:
                 if method_u == "GET" and exc.code in {429, 500, 502, 503, 504} and attempt < max_attempts - 1:
                     time.sleep(0.05 * (2 ** attempt))
@@ -591,6 +616,16 @@ class UpstoxBroker(BrokerBase):
                 if (not use_data_token) and exc.code in (401, 403):
                     self._mark_session_expired(reason=detail)
                 raise BrokerHttpError(exc.code, detail) from exc
+
+            # I-02: Parse HTTP 2xx body outside network except block so non-JSON 2xx is Ambiguous on mutations.
+            try:
+                return json.loads(raw) if raw.strip() else {}
+            except Exception as parse_exc:
+                if method_u != "GET":
+                    raise AmbiguousSubmissionError(
+                        f"Upstox HTTP 2xx received for {method_u} {url}, but JSON parse failed: {parse_exc}"
+                    ) from parse_exc
+                raise BrokerError(f"Upstox response JSON parse failed for {url}: {parse_exc}") from parse_exc
         raise BrokerError("Upstox HTTP request exhausted retry budget without response.")
 
     @staticmethod
@@ -664,8 +699,26 @@ class UpstoxBroker(BrokerBase):
 
         if self._sdk is not None and self._order_api is not None:
             self._rate_limiter.acquire(timeout=3.0)
+            # 1) Transport call only (I-01 timeout + I-02 transport vs parse isolation)
             try:
-                resp = self._order_api.place_order(payload)
+                if _supports_kwarg(self._order_api.place_order, "_request_timeout"):
+                    resp = self._order_api.place_order(payload, _request_timeout=(3.0, 6.0))
+                else:
+                    resp = self._order_api.place_order(payload)
+            except Exception as exc:
+                if self._is_ambiguous_exception(exc):
+                    raise AmbiguousSubmissionError(
+                        f"Upstox order submission uncertain for {order.client_order_id}: {exc}"
+                    ) from exc
+                return BrokerOrder(
+                    order_id=order.client_order_id,
+                    request=order,
+                    status=OrderStatus.REJECTED,
+                    rejection_reason=str(exc),
+                )
+
+            # 2) Post-2xx response parsing (any parse failure MUST be treated as ambiguous, never REJECTED)
+            try:
                 data_obj = _safe_get(resp, "data", resp)
                 raw_order_ids = _safe_get(data_obj, "order_ids")
                 all_ids = (
@@ -689,24 +742,30 @@ class UpstoxBroker(BrokerBase):
                     raw=raw_dict,
                     order_ids=all_ids,
                 )
-                self._orders.append(broker_order)
-                return broker_order
-            except Exception as exc:
-                if self._is_ambiguous_exception(exc):
-                    raise AmbiguousSubmissionError(
-                        f"Upstox order submission uncertain for {order.client_order_id}: {exc}"
-                    ) from exc
-                return BrokerOrder(
-                    order_id=order.client_order_id,
-                    request=order,
-                    status=OrderStatus.REJECTED,
-                    rejection_reason=str(exc),
-                )
+            except Exception as parse_exc:
+                raise AmbiguousSubmissionError(
+                    f"Upstox SDK response parse failed after dispatch for {order.client_order_id} (tag={unique_tag}): {parse_exc}"
+                ) from parse_exc
+            self._orders.append(broker_order)
+            return broker_order
 
         # Direct Upstox Order API V3 (HFT endpoint) fallback when SDK is not installed
         url = f"{config.UPSTOX_HFT_URL}/v3/order/place"
         try:
             raw_resp = self._rest_request_json(url, method="POST", payload=payload, timeout=6.0)
+        except Exception as exc:
+            if self._is_ambiguous_exception(exc):
+                raise AmbiguousSubmissionError(
+                    f"Upstox order submission uncertain for {order.client_order_id}: {exc}"
+                ) from exc
+            return BrokerOrder(
+                order_id=order.client_order_id,
+                request=order,
+                status=OrderStatus.REJECTED,
+                rejection_reason=str(exc),
+            )
+
+        try:
             data_obj = raw_resp.get("data") or {}
             raw_order_ids = data_obj.get("order_ids") or []
             all_ids = (
@@ -730,19 +789,12 @@ class UpstoxBroker(BrokerBase):
                 },
                 order_ids=all_ids,
             )
-            self._orders.append(broker_order)
-            return broker_order
-        except Exception as exc:
-            if self._is_ambiguous_exception(exc):
-                raise AmbiguousSubmissionError(
-                    f"Upstox order submission uncertain for {order.client_order_id}: {exc}"
-                ) from exc
-            return BrokerOrder(
-                order_id=order.client_order_id,
-                request=order,
-                status=OrderStatus.REJECTED,
-                rejection_reason=str(exc),
-            )
+        except Exception as parse_exc:
+            raise AmbiguousSubmissionError(
+                f"Upstox REST response parse failed after dispatch for {order.client_order_id} (tag={unique_tag}): {parse_exc}"
+            ) from parse_exc
+        self._orders.append(broker_order)
+        return broker_order
 
     def modify_order(
         self,
@@ -775,7 +827,10 @@ class UpstoxBroker(BrokerBase):
 
         if self._sdk is not None and self._order_api is not None and hasattr(self._order_api, "modify_order"):
             try:
-                self._order_api.modify_order(payload)
+                if _supports_kwarg(self._order_api.modify_order, "_request_timeout"):
+                    self._order_api.modify_order(payload, _request_timeout=(3.0, 6.0))
+                else:
+                    self._order_api.modify_order(payload)
                 return True
             except Exception as exc:
                 logger.error(
@@ -811,7 +866,10 @@ class UpstoxBroker(BrokerBase):
         cancelled = False
         if self._sdk is not None and self._order_api is not None:
             try:
-                self._order_api.cancel_order(order_id)
+                if _supports_kwarg(self._order_api.cancel_order, "_request_timeout"):
+                    self._order_api.cancel_order(order_id, _request_timeout=(3.0, 6.0))
+                else:
+                    self._order_api.cancel_order(order_id)
                 cancelled = True
             except Exception as exc:
                 logger.error(

@@ -25,7 +25,7 @@ from typing import Any, Callable, Dict, List, Optional, Set
 from backtest.registry import StrategyRegistry, strategy_registry
 from backtest.risk_rules import is_intraday_timeframe, parse_hhmm
 from broker.base import BrokerBase
-from broker.registry import BrokerRegistry, SelectionStore
+from broker.registry import BrokerRegistry, SelectionStore, resolve_default_data_provider
 from config import IST_TZ, config, is_live_trading_enabled
 from core.audit import AuditTrail, audit_trail
 from core.container import lazy_singleton as _lazy_singleton
@@ -36,6 +36,11 @@ from core.historical import (
     normalize_timeframe,
     resample_ohlcv_rows,
     resolve_base_timeframe,
+)
+from core.historical.adjustments.corporate_actions import (
+    _normalize_adjustment_mode,
+    apply_corporate_actions,
+    default_adjustment_mode,
 )
 from core.instruments import InstrumentIndex, instrument_index
 from core.preflight import KillSwitchController, kill_switch_controller
@@ -230,6 +235,7 @@ class DeploymentManager(
         evaluation_mode: str = "completed_bar",
         side: str = "BUY",
         provider: Optional[str] = None,
+        adjustment_mode: Optional[str] = None,
         poll_interval_sec: float = 2.0,
         max_quote_age_sec: float = 30.0,
         backtest_run_id: Optional[str] = None,
@@ -352,7 +358,12 @@ class DeploymentManager(
             "product": (product or ("CNC" if segment == "equity_delivery" else "MIS")).strip().upper(),
             "evaluation_mode": eval_mode,
             "side": (side or "BUY").strip().upper(),
-            "provider": (provider or self._selections.load().get("data_connection") or config.ACTIVE_DATA_CONNECTION or "yfinance").strip().lower(),
+            "provider": resolve_default_data_provider(
+                provider,
+                selection_store=self._selections,
+                require_realtime=(mode == "live_auto"),
+            ),
+            "adjustment_mode": _normalize_adjustment_mode(adjustment_mode) if adjustment_mode else None,
             "poll_interval_sec": max(1.0, min(30.0, float(poll_interval_sec or 2.0))),
             "max_quote_age_sec": max(1.0, float(max_quote_age_sec or 30.0)),
             "indicator_backend": resolved_dep_backend,
@@ -489,11 +500,17 @@ class DeploymentManager(
             syms = list(spec["symbols"])
             tf = rt["timeframe"]
             exch = rt["exchange"]
-            provider = str(spec.get("provider") or "yfinance")
+            mode = rt["exec_mode"]
+            provider = resolve_default_data_provider(
+                spec.get("provider"),
+                selection_store=self._selections,
+                require_realtime=(mode == "live_auto"),
+            )
             interval = float(spec.get("poll_interval_sec") or 2.0)
 
         # 1) Historical Warmup (0 REST API calls when Nifty 500 WS hub covers symbol)
-        today_ist = datetime.now(tz=IST_TZ).date()
+        now_ist_dt = datetime.now(tz=IST_TZ)
+        today_ist = now_ist_dt.date()
         to_date = today_ist.isoformat()
         target_warmup_bars = max(220, int(spec.get("warmup_bars_enforced") or 0) + 40)
         lookback_days = compute_auto_lookback_days(target_warmup_bars, tf)
@@ -506,6 +523,11 @@ class DeploymentManager(
             if stop_ev.is_set():
                 return
             try:
+                eff_adj = (
+                    _normalize_adjustment_mode(spec.get("adjustment_mode"))
+                    if spec.get("adjustment_mode")
+                    else default_adjustment_mode(sym, exch, tf)
+                )
                 bars: List[Dict[str, Any]] = []
                 ws_covered = False
                 if hist_fetcher is None:
@@ -524,14 +546,41 @@ class DeploymentManager(
                                     to_date=to_date,
                                     view="full",
                                     provider=provider,
-                                    adjustment_mode="raw",
+                                    adjustment_mode=eff_adj,
                                 )
+                                hist_1m_rows = list(rec_1m.get("rows", []))
+                                if not hist_1m_rows and eff_adj != "raw":
+                                    rec_1m_raw = self._hist.get_records(
+                                        symbol=sym,
+                                        exchange=exch,
+                                        timeframe="1minute",
+                                        from_date=None,
+                                        to_date=to_date,
+                                        view="full",
+                                        provider=provider,
+                                        adjustment_mode="raw",
+                                    )
+                                    hist_1m_rows = list(rec_1m_raw.get("rows", []))
+                                    if hist_1m_rows and hasattr(self._hist, "list_corporate_actions"):
+                                        actions = self._hist.list_corporate_actions(sym, exch)
+                                        if actions:
+                                            hist_1m_rows = apply_corporate_actions(hist_1m_rows, actions, eff_adj)
                                 raw_1m = intraday_ws_hub.merge_today_1m_bars(
-                                    rec_1m.get("rows", []),
+                                    hist_1m_rows,
                                     sym,
                                     include_forming=False,
                                 )
-                                bars = resample_ohlcv_rows(raw_1m, tf) if tf != "1minute" else raw_1m
+                                bars = (
+                                    resample_ohlcv_rows(
+                                        raw_1m,
+                                        tf,
+                                        exchange=exch,
+                                        drop_incomplete=True,
+                                        as_of_ist=now_ist_dt,
+                                    )
+                                    if tf != "1minute"
+                                    else raw_1m
+                                )
                             else:
                                 rec_1d = self._hist.get_records(
                                     symbol=sym,
@@ -541,6 +590,7 @@ class DeploymentManager(
                                     to_date=to_date,
                                     view="full",
                                     provider=provider,
+                                    adjustment_mode=eff_adj,
                                 )
                                 rows_1d = list(rec_1d.get("rows", []))
                                 rec_1m_today = self._hist.get_records(
@@ -551,14 +601,38 @@ class DeploymentManager(
                                     to_date=to_date,
                                     view="full",
                                     provider=provider,
-                                    adjustment_mode="raw",
+                                    adjustment_mode=eff_adj,
                                 )
-                                today_1d = intraday_ws_hub.synthesize_today_1d_bar(sym, rec_1m_today.get("rows", []))
+                                today_1d_rows = list(rec_1m_today.get("rows", []))
+                                if not today_1d_rows and eff_adj != "raw":
+                                    today_1d_rows = list(
+                                        self._hist.get_records(
+                                            symbol=sym,
+                                            exchange=exch,
+                                            timeframe="1minute",
+                                            from_date=to_date,
+                                            to_date=to_date,
+                                            view="full",
+                                            provider=provider,
+                                            adjustment_mode="raw",
+                                        ).get("rows", [])
+                                    )
+                                today_1d = intraday_ws_hub.synthesize_today_1d_bar(sym, today_1d_rows)
                                 if today_1d is not None:
                                     by_td = {str(r.get("trade_date") or str(r.get("ts_ist", ""))[:10])[:10]: r for r in rows_1d}
                                     by_td[to_date] = today_1d
                                     rows_1d = [by_td[k] for k in sorted(by_td.keys())]
-                                bars = resample_ohlcv_rows(rows_1d, tf) if tf != "1day" else rows_1d
+                                bars = (
+                                    resample_ohlcv_rows(
+                                        rows_1d,
+                                        tf,
+                                        exchange=exch,
+                                        drop_incomplete=True,
+                                        as_of_ist=now_ist_dt,
+                                    )
+                                    if tf != "1day"
+                                    else rows_1d
+                                )
                     except Exception:
                         ws_covered = False
 
@@ -570,6 +644,7 @@ class DeploymentManager(
                         from_date=from_date,
                         to_date=to_date,
                         provider=provider,
+                        adjustment_mode=eff_adj,
                         fetcher=hist_fetcher,
                         refresh_today_intraday=(hist_fetcher is None),
                     )
@@ -580,8 +655,12 @@ class DeploymentManager(
                         from_date=None,
                         to_date=to_date,
                         view="full",
+                        provider=dl_meta.get("provider") or provider,
+                        adjustment_mode=str(dl_meta.get("adjustment_mode") or eff_adj),
                     )
                     bars = rec.get("rows", [])
+                    while tf != base_tf and len(bars) > 1 and bars[-1].get("is_complete") is False:
+                        bars.pop()
                 if bars:
                     with self._lock:
                         rt["sym_state"][sym] = {

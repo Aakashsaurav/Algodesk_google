@@ -911,7 +911,13 @@ class LiveScreenerEngine:
                                     by_td[to_date] = today_1d
                                     rows_1d = [by_td[k] for k in sorted(by_td.keys())]
                                 bars = (
-                                    resample_ohlcv_rows(rows_1d, self._timeframe)
+                                    resample_ohlcv_rows(
+                                        rows_1d,
+                                        self._timeframe,
+                                        exchange=self._exchange,
+                                        drop_incomplete=True,
+                                        as_of_ist=datetime.now(tz=IST_TZ),
+                                    )
                                     if self._timeframe != "1day"
                                     else rows_1d
                                 )
@@ -948,7 +954,13 @@ class LiveScreenerEngine:
                                 exchange=self._exchange,
                             )
                         bars = (
-                            resample_ohlcv_rows(raw_1m, self._timeframe)
+                            resample_ohlcv_rows(
+                                raw_1m,
+                                self._timeframe,
+                                exchange=self._exchange,
+                                drop_incomplete=True,
+                                as_of_ist=datetime.now(tz=IST_TZ),
+                            )
                             if self._timeframe != "1minute"
                             else raw_1m
                         )

@@ -336,10 +336,205 @@ def format_step_stop_reason(trail_steps: int, sl_pct: float, trail_step_pct: flo
     return f"STEP_TRAILING_SL (+{locked:.1f}%)"
 
 
+@dataclass(frozen=True)
+class BarPositionExitResult:
+    exit_reason: str
+    exit_price: float
+    stop_triggered: bool
+    extreme_since_entry: float
+    active_stop: Optional[float]
+    trail_steps: int
+
+
+def evaluate_bar_position_exit(
+    *,
+    entry_price: float,
+    is_short: bool,
+    bar_open: float,
+    bar_high: float,
+    bar_low: float,
+    bar_close: float,
+    extreme_since_entry: float,
+    entered_same_bar: bool,
+    is_session_last_bar: bool,
+    sl_pct: float = 0.0,
+    tp_pct: float = 0.0,
+    tsl_pct: float = 0.0,
+    trail_trigger_pct: float = 0.0,
+    trail_step_pct: float = 0.0,
+    active_stop: Optional[float] = None,
+    trail_steps: int = -1,
+    tick_size: Optional[float] = None,
+    slippage_bps: float = 0.0,
+    spread_bps: float = 0.0,
+    stop_slippage_multiplier: float = 1.5,
+    min_stop_slippage_bps: float = 0.0,
+    is_intraday: bool = False,
+) -> BarPositionExitResult:
+    """
+    Shared deterministic intrabar SL / Step-Trailing SL / Trailing SL / TP / MIS EOD
+    exit evaluator used by both `backtest/engine.py` and `backtest/portfolio.py` (I-11).
+    """
+    from execution.simulator import compute_stop_fill_price
+
+    exit_reason = ""
+    exit_px = bar_close
+    stop_triggered = False
+    new_extreme = extreme_since_entry
+    new_active_stop = active_stop
+    new_trail_steps = int(trail_steps)
+    use_step_trail = float(trail_trigger_pct or 0.0) > 0.0
+    stop_side = "BUY" if is_short else "SELL"
+
+    tp_lvl = (
+        round_target_price(entry_price * (1.0 - tp_pct / 100.0), is_short=True, tick_size=tick_size)
+        if is_short
+        else round_target_price(entry_price * (1.0 + tp_pct / 100.0), is_short=False, tick_size=tick_size)
+    )
+
+    if use_step_trail:
+        stop_hit = (
+            (active_stop is not None and bar_high >= active_stop)
+            if is_short
+            else (active_stop is not None and bar_low <= active_stop)
+        )
+        tp_hit = (
+            (tp_pct > 0 and bar_low <= tp_lvl)
+            if is_short
+            else (tp_pct > 0 and bar_high >= tp_lvl)
+        )
+        if stop_hit and active_stop is not None:
+            exit_px = compute_stop_fill_price(
+                active_stop,
+                stop_side,
+                tick_size=tick_size,
+                slippage_bps=slippage_bps,
+                spread_bps=spread_bps,
+                stop_slippage_multiplier=stop_slippage_multiplier,
+                min_stop_slippage_bps=min_stop_slippage_bps,
+                is_intraday=is_intraday,
+                bar_open=bar_open,
+                bar_low=bar_low,
+                bar_high=bar_high,
+                entered_same_bar=entered_same_bar,
+            )
+            stop_triggered = True
+            exit_reason = format_step_stop_reason(new_trail_steps, sl_pct, trail_step_pct)
+        elif tp_hit:
+            if is_short:
+                exit_px = min(bar_open, tp_lvl) if (not entered_same_bar and bar_open < tp_lvl) else tp_lvl
+            else:
+                exit_px = max(bar_open, tp_lvl) if (not entered_same_bar and bar_open > tp_lvl) else tp_lvl
+            exit_reason = f"TAKE_PROFIT (+{tp_pct:.1f}%)"
+        elif is_session_last_bar:
+            exit_px = bar_close
+            exit_reason = "MIS_EOD_SQUAREOFF"
+        else:
+            if is_short and bar_low < new_extreme:
+                new_extreme = bar_low
+            elif (not is_short) and bar_high > new_extreme:
+                new_extreme = bar_high
+            trail_st = compute_step_trailing_stop(
+                entry_price=entry_price,
+                is_short=is_short,
+                extreme_price=new_extreme,
+                sl_pct=sl_pct,
+                trail_trigger_pct=trail_trigger_pct,
+                trail_step_pct=trail_step_pct,
+                prev_active_stop=active_stop,
+                prev_trail_steps=new_trail_steps,
+                tick_size=tick_size,
+            )
+            new_active_stop = trail_st.active_stop
+            new_trail_steps = trail_st.trail_steps
+    else:
+        stop_lvl = (
+            round_stop_price(entry_price * (1.0 + sl_pct / 100.0), is_short=True, tick_size=tick_size)
+            if is_short
+            else round_stop_price(entry_price * (1.0 - sl_pct / 100.0), is_short=False, tick_size=tick_size)
+        )
+        tsl_lvl = (
+            round_stop_price(extreme_since_entry * (1.0 + tsl_pct / 100.0), is_short=True, tick_size=tick_size)
+            if is_short
+            else round_stop_price(extreme_since_entry * (1.0 - tsl_pct / 100.0), is_short=False, tick_size=tick_size)
+        )
+        sl_hit = (sl_pct > 0 and bar_high >= stop_lvl) if is_short else (sl_pct > 0 and bar_low <= stop_lvl)
+        tsl_armed = (extreme_since_entry < entry_price) if is_short else (extreme_since_entry > entry_price)
+        tsl_hit = (
+            tsl_pct > 0
+            and (not entered_same_bar)
+            and tsl_armed
+            and (bar_high >= tsl_lvl if is_short else bar_low <= tsl_lvl)
+        )
+        tp_hit = (
+            (tp_pct > 0 and bar_low <= tp_lvl)
+            if is_short
+            else (tp_pct > 0 and bar_high >= tp_lvl)
+        )
+        if sl_hit:
+            exit_px = compute_stop_fill_price(
+                stop_lvl,
+                stop_side,
+                tick_size=tick_size,
+                slippage_bps=slippage_bps,
+                spread_bps=spread_bps,
+                stop_slippage_multiplier=stop_slippage_multiplier,
+                min_stop_slippage_bps=min_stop_slippage_bps,
+                is_intraday=is_intraday,
+                bar_open=bar_open,
+                bar_low=bar_low,
+                bar_high=bar_high,
+                entered_same_bar=entered_same_bar,
+            )
+            stop_triggered = True
+            exit_reason = f"STOP_LOSS (-{sl_pct:.1f}%)"
+        elif tsl_hit:
+            exit_px = compute_stop_fill_price(
+                tsl_lvl,
+                stop_side,
+                tick_size=tick_size,
+                slippage_bps=slippage_bps,
+                spread_bps=spread_bps,
+                stop_slippage_multiplier=stop_slippage_multiplier,
+                min_stop_slippage_bps=min_stop_slippage_bps,
+                is_intraday=is_intraday,
+                bar_open=bar_open,
+                bar_low=bar_low,
+                bar_high=bar_high,
+                entered_same_bar=False,
+            )
+            stop_triggered = True
+            exit_reason = f"TRAILING_SL (-{tsl_pct:.1f}%)"
+        elif tp_hit:
+            if is_short:
+                exit_px = min(bar_open, tp_lvl) if (not entered_same_bar and bar_open < tp_lvl) else tp_lvl
+            else:
+                exit_px = max(bar_open, tp_lvl) if (not entered_same_bar and bar_open > tp_lvl) else tp_lvl
+            exit_reason = f"TAKE_PROFIT (+{tp_pct:.1f}%)"
+        elif is_session_last_bar:
+            exit_px = bar_close
+            exit_reason = "MIS_EOD_SQUAREOFF"
+        elif is_short and bar_low < new_extreme:
+            new_extreme = bar_low
+        elif (not is_short) and bar_high > new_extreme:
+            new_extreme = bar_high
+
+    return BarPositionExitResult(
+        exit_reason=exit_reason,
+        exit_price=exit_px,
+        stop_triggered=stop_triggered,
+        extreme_since_entry=new_extreme,
+        active_stop=new_active_stop,
+        trail_steps=new_trail_steps,
+    )
+
+
 __all__ = [
+    "BarPositionExitResult",
     "NON_INTRADAY_TIMEFRAMES",
     "StepTrailState",
     "compute_step_trailing_stop",
+    "evaluate_bar_position_exit",
     "extract_bar_hhmm_ist",
     "format_step_stop_reason",
     "initial_stop_price",

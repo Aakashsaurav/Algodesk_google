@@ -147,10 +147,21 @@ class StrategyRegistry:
                 return
 
         from indicators.contracts import run_strategy_contracts
+        from web.security import is_python_plugin_execution_allowed, validate_python_plugin_ast
 
         base_cls = getattr(_backtest_base_mod, "BacktestStrategy")
         mod_name = f"algodesk_strategy_{fpath.stem}_{mtime}"
         try:
+            if not is_python_plugin_execution_allowed(fpath):
+                raise PermissionError(
+                    f"Python strategy plugin execution is disabled in cloud/restricted mode ({fpath.name}); use the Rule DSL."
+                )
+            src_code = fpath.read_text(encoding="utf-8", errors="ignore")
+            ast_violations = validate_python_plugin_ast(src_code, filename=fpath.name)
+            if ast_violations:
+                raise ValueError(
+                    f"Strategy plugin '{fpath.name}' rejected by AST security policy: {'; '.join(ast_violations)}"
+                )
             spec = importlib.util.spec_from_file_location(mod_name, str(fpath))
             if spec is None or spec.loader is None:
                 raise ImportError(f"Could not load strategy spec for {fpath.name}")

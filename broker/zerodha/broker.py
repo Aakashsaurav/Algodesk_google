@@ -281,7 +281,10 @@ class ZerodhaBroker(BrokerBase):
             kc = importlib.import_module("kiteconnect")
             kite_cls = getattr(kc, "KiteConnect", None)
             if kite_cls is not None:
-                kite = kite_cls(api_key=zerodha_auth_manager.api_key)
+                try:
+                    kite = kite_cls(api_key=zerodha_auth_manager.api_key, timeout=6)
+                except TypeError:
+                    kite = kite_cls(api_key=zerodha_auth_manager.api_key)
                 kite.set_access_token(self.access_token)
                 self._kite = kite
         except Exception:
@@ -379,7 +382,15 @@ class ZerodhaBroker(BrokerBase):
                     if resp.status_code in (401, 403):
                         self._mark_session_expired(reason=detail)
                     raise BrokerHttpError(resp.status_code, detail)
-                return resp.json() if resp.content else {}
+                # I-02: Isolate HTTP 2xx JSON decoding from transport errors
+                try:
+                    return resp.json() if resp.content else {}
+                except Exception as parse_exc:
+                    if method_u != "GET":
+                        raise AmbiguousSubmissionError(
+                            f"Zerodha HTTP 2xx received for {method_u} {url}, but JSON parse failed: {parse_exc}"
+                        ) from parse_exc
+                    raise BrokerError(f"Zerodha response JSON parse failed for {url}: {parse_exc}") from parse_exc
 
             req_headers = dict(headers)
             data_bytes = None
@@ -393,7 +404,6 @@ class ZerodhaBroker(BrokerBase):
             try:
                 with urllib.request.urlopen(req, timeout=timeout) as resp:
                     raw = resp.read().decode("utf-8")
-                    return json.loads(raw) if raw.strip() else {}
             except urllib.error.HTTPError as exc:
                 if method_u == "GET" and exc.code in {429, 500, 502, 503, 504} and attempt < max_attempts - 1:
                     time.sleep(0.05 * (2 ** attempt))
@@ -410,6 +420,15 @@ class ZerodhaBroker(BrokerBase):
                 if exc.code in (401, 403):
                     self._mark_session_expired(reason=detail)
                 raise BrokerHttpError(exc.code, detail) from exc
+
+            try:
+                return json.loads(raw) if raw.strip() else {}
+            except Exception as parse_exc:
+                if method_u != "GET":
+                    raise AmbiguousSubmissionError(
+                        f"Zerodha HTTP 2xx received for {method_u} {url}, but JSON parse failed: {parse_exc}"
+                    ) from parse_exc
+                raise BrokerError(f"Zerodha response JSON parse failed for {url}: {parse_exc}") from parse_exc
         raise BrokerError("Zerodha Kite HTTP request exhausted retry budget without response.")
 
     @staticmethod
@@ -468,27 +487,46 @@ class ZerodhaBroker(BrokerBase):
 
         if self._kite is not None:
             self._rate_limiter.acquire(timeout=3.0)
+            sdk_kwargs: Dict[str, Any] = {
+                "variety": self._kite.VARIETY_REGULAR,
+                "exchange": exchange,
+                "tradingsymbol": order.symbol,
+                "transaction_type": txn_type,
+                "quantity": int(order.quantity),
+                "product": normalized_product,
+                "order_type": order.order_type,
+                "price": float(order.price) if order.price is not None else None,
+                "trigger_price": float(order.trigger_price) if order.trigger_price is not None else None,
+                "validity": order.validity,
+                "tag": kite_tag,
+            }
+            if mp_val is not None:
+                sdk_kwargs["market_protection"] = float(mp_val)
             try:
-                sdk_kwargs: Dict[str, Any] = {
-                    "variety": self._kite.VARIETY_REGULAR,
-                    "exchange": exchange,
-                    "tradingsymbol": order.symbol,
-                    "transaction_type": txn_type,
-                    "quantity": int(order.quantity),
-                    "product": normalized_product,
-                    "order_type": order.order_type,
-                    "price": float(order.price) if order.price is not None else None,
-                    "trigger_price": float(order.trigger_price) if order.trigger_price is not None else None,
-                    "validity": order.validity,
-                    "tag": kite_tag,
-                }
-                if mp_val is not None:
-                    sdk_kwargs["market_protection"] = float(mp_val)
                 try:
-                    oid = str(self._kite.place_order(**sdk_kwargs))
+                    raw_oid = self._kite.place_order(**sdk_kwargs)
                 except TypeError:
                     sdk_kwargs.pop("market_protection", None)
-                    oid = str(self._kite.place_order(**sdk_kwargs))
+                    raw_oid = self._kite.place_order(**sdk_kwargs)
+            except Exception as exc:
+                if self._is_ambiguous_exception(exc):
+                    raise AmbiguousSubmissionError(
+                        f"Zerodha order submission uncertain for {order.client_order_id}: {exc}"
+                    ) from exc
+                return BrokerOrder(
+                    order_id=order.client_order_id,
+                    request=order,
+                    status=OrderStatus.REJECTED,
+                    rejection_reason=str(exc),
+                )
+
+            try:
+                if isinstance(raw_oid, dict):
+                    oid = str(raw_oid.get("order_id") or (raw_oid.get("data") or {}).get("order_id") or order.client_order_id)
+                elif raw_oid is None or not str(raw_oid).strip():
+                    raise ValueError(f"Unexpected empty SDK order_id response: {raw_oid!r}")
+                else:
+                    oid = str(raw_oid).strip()
                 placed = BrokerOrder(
                     order_id=oid,
                     request=order,
@@ -501,19 +539,12 @@ class ZerodhaBroker(BrokerBase):
                         "market_protection": float(mp_val) if mp_val is not None else None,
                     },
                 )
-                self._orders.append(placed)
-                return placed
-            except Exception as exc:
-                if self._is_ambiguous_exception(exc):
-                    raise AmbiguousSubmissionError(
-                        f"Zerodha order submission uncertain for {order.client_order_id}: {exc}"
-                    ) from exc
-                return BrokerOrder(
-                    order_id=order.client_order_id,
-                    request=order,
-                    status=OrderStatus.REJECTED,
-                    rejection_reason=str(exc),
-                )
+            except Exception as parse_exc:
+                raise AmbiguousSubmissionError(
+                    f"Zerodha SDK response parse failed after dispatch for {order.client_order_id} (tag={kite_tag}): {parse_exc}"
+                ) from parse_exc
+            self._orders.append(placed)
+            return placed
 
         # Direct Kite REST v3 fallback when optional kiteconnect SDK is absent
         form_payload: Dict[str, Any] = {
@@ -537,15 +568,6 @@ class ZerodhaBroker(BrokerBase):
                 form_data=form_payload,
                 timeout=6.0,
             )
-            oid = str(((raw_resp.get("data") or {}).get("order_id")) or order.client_order_id)
-            placed = BrokerOrder(
-                order_id=oid,
-                request=order,
-                status=OrderStatus.SUBMITTED,
-                raw={"response": raw_resp, "payload": form_payload, "tag": kite_tag},
-            )
-            self._orders.append(placed)
-            return placed
         except Exception as exc:
             if self._is_ambiguous_exception(exc):
                 raise AmbiguousSubmissionError(
@@ -557,6 +579,21 @@ class ZerodhaBroker(BrokerBase):
                 status=OrderStatus.REJECTED,
                 rejection_reason=str(exc),
             )
+
+        try:
+            oid = str(((raw_resp.get("data") or {}).get("order_id")) or order.client_order_id)
+            placed = BrokerOrder(
+                order_id=oid,
+                request=order,
+                status=OrderStatus.SUBMITTED,
+                raw={"response": raw_resp, "payload": form_payload, "tag": kite_tag},
+            )
+        except Exception as parse_exc:
+            raise AmbiguousSubmissionError(
+                f"Zerodha REST response parse failed after dispatch for {order.client_order_id} (tag={kite_tag}): {parse_exc}"
+            ) from parse_exc
+        self._orders.append(placed)
+        return placed
 
     def modify_order(
         self,

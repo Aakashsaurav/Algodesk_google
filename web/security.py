@@ -39,6 +39,8 @@ import logging
 import os
 import secrets
 import stat
+import subprocess
+import sys
 import threading
 import time
 from collections import deque
@@ -102,6 +104,62 @@ _BANNED_ROOT_MODULES: Set[str] = {
     "io",
 }
 
+# Explicit import allowlist for Python plugins (defense-in-depth over blocklist)
+_ALLOWED_PLUGIN_ROOT_MODULES: Set[str] = {
+    "__future__",
+    "math",
+    "cmath",
+    "decimal",
+    "fractions",
+    "statistics",
+    "datetime",
+    "typing",
+    "dataclasses",
+    "enum",
+    "functools",
+    "itertools",
+    "collections",
+    "numpy",
+    "pandas",
+    "talib",
+    "pandas_ta",
+    "ta",
+    "indicators",
+    "backtest",
+    "screener",
+}
+
+# Explicit safe submodule prefixes allowed from internal packages (without opening all of `core.*`)
+_ALLOWED_PLUGIN_MODULE_PREFIXES: Tuple[str, ...] = (
+    "core.historical",
+)
+
+# Built-in repo plugin filenames allowed as first-party server code even in cloud mode
+_REPO_ROOT = Path(__file__).resolve().parent.parent
+_BUILTIN_PLUGIN_PATHS: Set[Path] = {
+    *(
+        (p.resolve())
+        for p in (
+            (_REPO_ROOT / "backtest" / "strategies" / "ema_crossover.py"),
+            (_REPO_ROOT / "backtest" / "strategies" / "range_breakout_volume_surge.py"),
+            (_REPO_ROOT / "backtest" / "strategies" / "rs_supertrend_rsi_horizontal_breakout.py"),
+            (_REPO_ROOT / "backtest" / "strategies" / "rsi_mean_reversion.py"),
+            (_REPO_ROOT / "backtest" / "strategies" / "supertrend_atr.py"),
+            (_REPO_ROOT / "backtest" / "strategies" / "support_resistance_structure.py"),
+            (_REPO_ROOT / "backtest" / "strategies" / "vcp_breakout.py"),
+            (_REPO_ROOT / "screener" / "screens" / "all_metrics.py"),
+            (_REPO_ROOT / "screener" / "screens" / "golden_cross.py"),
+            (_REPO_ROOT / "screener" / "screens" / "momentum_breakout.py"),
+            (_REPO_ROOT / "screener" / "screens" / "oversold_rebound.py"),
+            (_REPO_ROOT / "screener" / "screens" / "range_breakout.py"),
+            (_REPO_ROOT / "screener" / "screens" / "support_resistance.py"),
+            (_REPO_ROOT / "screener" / "screens" / "trend_following.py"),
+            (_REPO_ROOT / "screener" / "screens" / "vcp_contraction.py"),
+            (_REPO_ROOT / "indicators" / "custom" / "relative_strength.py"),
+        )
+    )
+}
+
 # Dangerous builtin calls blocked inside plugin code
 _BANNED_CALL_NAMES: Set[str] = {
     "eval",
@@ -120,7 +178,7 @@ _BANNED_CALL_NAMES: Set[str] = {
     "memoryview",
 }
 
-# Dangerous method calls on imported data libraries or objects
+# Dangerous method calls on imported data libraries or objects (blocks pd.eval / df.eval / df.query)
 _BANNED_METHOD_NAMES: Set[str] = {
     "system",
     "popen",
@@ -133,6 +191,9 @@ _BANNED_METHOD_NAMES: Set[str] = {
     "load_pickle",
     "fromfile",
     "tofile",
+    "eval",
+    "exec",
+    "query",
 }
 
 _BANNED_DUNDER_ATTRS: Set[str] = {
@@ -153,6 +214,23 @@ _BANNED_DUNDER_ATTRS: Set[str] = {
     "__delattr__",
 }
 
+# Blocks C-FFI escape gadgets such as np.ctypeslib.ctypes.CDLL
+_BANNED_ATTR_NAMES: Set[str] = _BANNED_DUNDER_ATTRS | {
+    "ctypes",
+    "ctypeslib",
+    "CDLL",
+    "WinDLL",
+    "OleDLL",
+    "PyDLL",
+    "gi_frame",
+    "gi_code",
+    "cr_frame",
+    "ag_frame",
+    "f_globals",
+    "f_locals",
+    "f_builtins",
+}
+
 _BANNED_KEYWORD_ARGS: Set[str] = {
     "allow_pickle",
 }
@@ -160,7 +238,7 @@ _BANNED_KEYWORD_ARGS: Set[str] = {
 PLUGIN_TRUST_NOTICE = (
     "Trusted-Operator Code Boundary: Uploaded Python strategies/screeners execute in-process "
     "inside the local AlgoDesk server. Static AST validation is a safety guardrail for trusted "
-    "operator code ONLY — it is NOT a sandbox for untrusted third-party code."
+    "operator code ONLY — it is NOT a sandbox for untrusted third-party code. Use Rule DSL in cloud mode."
 )
 
 
@@ -201,9 +279,57 @@ def validate_oauth_redirect_origin(
     return "http://127.0.0.1:8000"
 
 
+def is_cloud_runtime() -> bool:
+    """Return True when running in a hosted cloud environment where arbitrary Python plugins must be restricted."""
+    explicit = os.getenv("ALGODESK_CLOUD_MODE", "").strip().lower()
+    if explicit in {"1", "true", "yes", "on"}:
+        return True
+    if explicit in {"0", "false", "no", "off"}:
+        return False
+    for marker in ("CLOUD_RUN_JOB", "RENDER", "FLY_APP_NAME", "DYNO", "VERCEL", "AWS_LAMBDA_FUNCTION_NAME"):
+        if os.getenv(marker, "").strip():
+            return True
+    k_service = os.getenv("K_SERVICE", "").strip()
+    if k_service and not k_service.startswith("ais-dev-"):
+        return True
+    return False
+
+
+def is_builtin_plugin_path(fpath: Optional[Path]) -> bool:
+    """Return True when `fpath` is one of the first-party built-in strategy/screen/indicator plugins."""
+    if fpath is None:
+        return False
+    try:
+        return fpath.resolve() in _BUILTIN_PLUGIN_PATHS
+    except OSError:
+        return False
+
+
+def is_python_plugin_execution_allowed(fpath: Optional[Path] = None) -> bool:
+    """
+    Allow Python plugin execution only for trusted local operators (I-06), or first-party
+    built-in bundled plugins. Disables custom/uploaded Python plugins in cloud mode.
+    """
+    if os.getenv("ALGODESK_DISABLE_PYTHON_PLUGINS", "").strip().lower() in {"1", "true", "yes"}:
+        return is_builtin_plugin_path(fpath)
+    if is_cloud_runtime() and os.getenv("ALGODESK_ALLOW_UNSAFE_CLOUD_PLUGINS", "").strip().lower() not in {"1", "true", "yes"}:
+        return is_builtin_plugin_path(fpath)
+    return True
+
+
+def _is_module_allowed(full_module: str) -> bool:
+    mod = (full_module or "").strip()
+    root_mod = mod.split(".")[0].strip()
+    if root_mod in _BANNED_ROOT_MODULES:
+        return False
+    if root_mod in _ALLOWED_PLUGIN_ROOT_MODULES:
+        return True
+    return any(mod == pref or mod.startswith(f"{pref}.") for pref in _ALLOWED_PLUGIN_MODULE_PREFIXES)
+
+
 def validate_python_plugin_ast(code: str, filename: str = "plugin.py") -> List[str]:
     """
-    Validate Python plugin source using static AST inspection (defense-in-depth).
+    Validate Python plugin source using strict AST import allowlisting and gadget inspection.
     Returns a list of violation strings (empty list means passed static checks).
     """
     violations: List[str] = []
@@ -215,16 +341,18 @@ def validate_python_plugin_ast(code: str, filename: str = "plugin.py") -> List[s
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
             for alias in node.names:
-                root_mod = (alias.name or "").split(".")[0].strip()
-                if root_mod in _BANNED_ROOT_MODULES:
+                if not _is_module_allowed(alias.name or ""):
                     violations.append(
-                        f"Line {node.lineno}: import of '{alias.name}' is blocked by plugin safety policy."
+                        f"Line {node.lineno}: import of '{alias.name}' is not in the plugin import allowlist."
                     )
         elif isinstance(node, ast.ImportFrom):
-            root_mod = (node.module or "").split(".")[0].strip()
-            if root_mod in _BANNED_ROOT_MODULES:
+            if node.level and node.level > 0:
                 violations.append(
-                    f"Line {node.lineno}: import from '{node.module}' is blocked by plugin safety policy."
+                    f"Line {node.lineno}: relative import is blocked by plugin safety policy."
+                )
+            elif not _is_module_allowed(node.module or ""):
+                violations.append(
+                    f"Line {node.lineno}: import from '{node.module}' is not in the plugin import allowlist."
                 )
         elif isinstance(node, ast.Call):
             if isinstance(node.func, ast.Name) and node.func.id in _BANNED_CALL_NAMES:
@@ -241,12 +369,59 @@ def validate_python_plugin_ast(code: str, filename: str = "plugin.py") -> List[s
                         f"Line {node.lineno}: keyword argument '{kw.arg}' is blocked by plugin safety policy."
                     )
         elif isinstance(node, ast.Attribute):
-            if node.attr in _BANNED_DUNDER_ATTRS:
+            if node.attr in _BANNED_ATTR_NAMES:
                 violations.append(
                     f"Line {node.lineno}: attribute access '{node.attr}' is blocked by plugin safety policy."
                 )
 
     return violations
+
+
+def verify_python_plugin_subprocess(
+    code: str,
+    *,
+    filename: str = "plugin.py",
+    timeout_sec: float = 3.0,
+    max_memory_mb: int = 256,
+) -> List[str]:
+    """
+    Validate and compile-check a Python plugin inside a resource-limited subprocess (I-06)
+    so malformed/excessively complex ASTs or payloads are isolated with CPU and RAM caps.
+    """
+    violations = validate_python_plugin_ast(code, filename=filename)
+    if violations:
+        return violations
+
+    mem_bytes = max(64, int(max_memory_mb)) * 1024 * 1024
+    runner = (
+        "import ast, sys\n"
+        "try:\n"
+        "    import resource\n"
+        f"    resource.setrlimit(resource.RLIMIT_CPU, ({max(1, int(timeout_sec))}, {max(1, int(timeout_sec))}))\n"
+        f"    resource.setrlimit(resource.RLIMIT_AS, ({mem_bytes}, {mem_bytes}))\n"
+        "except Exception:\n"
+        "    pass\n"
+        "src = sys.stdin.read()\n"
+        f"ast.parse(src, filename={filename!r})\n"
+        f"compile(src, {filename!r}, 'exec')\n"
+    )
+    try:
+        proc = subprocess.run(
+            [sys.executable, "-I", "-c", runner],
+            input=code,
+            text=True,
+            capture_output=True,
+            timeout=max(0.5, float(timeout_sec)),
+        )
+    except subprocess.TimeoutExpired:
+        return [f"Plugin verification timed out after {timeout_sec:.1f}s in isolated subprocess."]
+    except Exception as exc:
+        return [f"Subprocess verification failed: {exc}"]
+
+    if proc.returncode != 0:
+        err = (proc.stderr or proc.stdout or "Unknown verification error").strip()
+        return [err.splitlines()[-1][:240]]
+    return []
 
 
 def is_live_trading_enabled() -> bool:
@@ -603,8 +778,12 @@ __all__ = [
     "PLUGIN_TRUST_NOTICE",
     "RateLimitError",
     "SecurityManager",
+    "is_builtin_plugin_path",
+    "is_cloud_runtime",
     "is_live_trading_enabled",
+    "is_python_plugin_execution_allowed",
     "security_manager",
     "validate_oauth_redirect_origin",
     "validate_python_plugin_ast",
+    "verify_python_plugin_subprocess",
 ]

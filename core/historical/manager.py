@@ -110,6 +110,12 @@ class HistoricalDataManager(
             raise ValueError(f"from_date ({start_d}) must be on or before to_date ({end_d}).")
 
         eff_provider = resolve_default_data_provider(provider)
+        inst_id = self._resolve_instrument_id(
+            clean_sym,
+            clean_exch,
+            instrument_type=instrument_type,
+            instrument_key=instrument_key,
+        )
 
         # ── Step 1: Query SQLite `asset_data_history` FIRST ──────────────────
         history_entry = self.get_asset_history(
@@ -244,7 +250,15 @@ class HistoricalDataManager(
 
         # ── Step 2: Compute exact uncovered trading-day gaps ─────────────────
         if adj_mode == "raw":
-            covered = self._get_covered_dates(clean_sym, clean_exch, base_tf, start_d, end_d)
+            covered = self._get_covered_dates(
+                clean_sym,
+                clean_exch,
+                base_tf,
+                start_d,
+                end_d,
+                provider=eff_provider,
+                instrument_id=inst_id,
+            )
         elif history_entry is not None:
             # Only treat dates as covered for adjusted modes when rows actually exist
             # in candles_adjusted for this exact (provider, adjustment_mode)!
@@ -256,6 +270,7 @@ class HistoricalDataManager(
                 end_d,
                 provider=eff_provider,
                 adjustment_mode=adj_mode,
+                instrument_id=inst_id,
             )
         else:
             covered = set()
@@ -454,8 +469,8 @@ class HistoricalDataManager(
                                 else:
                                     legacy_sql = conn.execute(
                                         "SELECT ts_ist, trade_date, open, high, low, close, volume, oi, source "
-                                        "FROM candles WHERE symbol = ? AND exchange = ? AND timeframe = ?",
-                                        (clean_sym, clean_exch, base_tf),
+                                        "FROM candles WHERE instrument_id = ? AND provider = ? AND timeframe = ?",
+                                        (inst_id, eff_provider, base_tf),
                                     ).fetchall()
                                     if legacy_sql:
                                         existing_rows = [dict(r) for r in legacy_sql]
@@ -476,14 +491,16 @@ class HistoricalDataManager(
                             conn.executemany(
                                 """
                                 INSERT OR REPLACE INTO candles
-                                (symbol, exchange, timeframe, ts_ist, trade_date,
+                                (instrument_id, symbol, exchange, provider, timeframe, ts_ist, trade_date,
                                  open, high, low, close, volume, oi, source)
-                                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                                 """,
                                 [
                                     (
+                                        inst_id,
                                         clean_sym,
                                         clean_exch,
+                                        eff_provider,
                                         base_tf,
                                         c["ts_ist"],
                                         c["trade_date"],
@@ -501,19 +518,20 @@ class HistoricalDataManager(
                             rows_inserted = len(all_candles)
                             agg_cat = conn.execute(
                                 "SELECT COUNT(*) AS cnt, MIN(trade_date) AS s_d, MAX(trade_date) AS e_d "
-                                "FROM candles WHERE symbol = ? AND exchange = ? AND timeframe = ?",
-                                (clean_sym, clean_exch, base_tf),
+                                "FROM candles WHERE instrument_id = ? AND provider = ? AND timeframe = ?",
+                                (inst_id, eff_provider, base_tf),
                             ).fetchone()
                         else:
                             conn.executemany(
                                 """
                                 INSERT OR REPLACE INTO candles_adjusted
-                                (symbol, exchange, timeframe, provider, adjustment_mode,
+                                (instrument_id, symbol, exchange, timeframe, provider, adjustment_mode,
                                  ts_ist, trade_date, open, high, low, close, volume, oi, source)
-                                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                                 """,
                                 [
                                     (
+                                        inst_id,
                                         clean_sym,
                                         clean_exch,
                                         base_tf,
@@ -546,10 +564,11 @@ class HistoricalDataManager(
                         conn.execute(
                             """
                             INSERT OR REPLACE INTO dataset_catalog
-                            (symbol, exchange, timeframe, row_count, start_date, end_date, provider, storage_backend, updated_at)
-                            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            (instrument_id, symbol, exchange, timeframe, row_count, start_date, end_date, provider, storage_backend, updated_at)
+                            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                             """,
                             (
+                                inst_id,
                                 clean_sym,
                                 clean_exch,
                                 base_tf,
@@ -562,10 +581,6 @@ class HistoricalDataManager(
                             ),
                         )
 
-                # Determine earliest known data date so pre-retention/pre-listing empty
-                # chunks are marked `no_history` instead of triggering endless retries,
-                # while mid-range and trailing non-holiday empty weekdays are marked
-                # `provider_missing` (retryable).
                 known_min_data_iso: Optional[str] = min(dates_with_data) if dates_with_data else None
                 if history_entry and history_entry.get("start_date"):
                     h_min = str(history_entry["start_date"])
@@ -576,27 +591,27 @@ class HistoricalDataManager(
                 for d_item in checked_weekdays:
                     d_iso = d_item.isoformat()
                     if d_iso in dates_with_data:
-                        coverage_rows.append((clean_sym, clean_exch, base_tf, d_iso, "data", now_ist_str))
+                        coverage_rows.append((inst_id, clean_sym, clean_exch, eff_provider, base_tf, d_iso, "data", now_ist_str))
                     elif is_exchange_holiday(d_item, clean_exch):
-                        coverage_rows.append((clean_sym, clean_exch, base_tf, d_iso, "exchange_holiday", now_ist_str))
+                        coverage_rows.append((inst_id, clean_sym, clean_exch, eff_provider, base_tf, d_iso, "exchange_holiday", now_ist_str))
                     elif known_min_data_iso is not None and d_iso < known_min_data_iso and d_item < (today_ist - timedelta(days=1)):
-                        coverage_rows.append((clean_sym, clean_exch, base_tf, d_iso, "no_history", now_ist_str))
+                        coverage_rows.append((inst_id, clean_sym, clean_exch, eff_provider, base_tf, d_iso, "no_history", now_ist_str))
                     else:
-                        # Never freeze a mid-range or recent non-holiday outage as a holiday; mark retryable provider_missing!
-                        coverage_rows.append((clean_sym, clean_exch, base_tf, d_iso, "provider_missing", now_ist_str))
+                        coverage_rows.append((inst_id, clean_sym, clean_exch, eff_provider, base_tf, d_iso, "provider_missing", now_ist_str))
 
                 if coverage_rows:
                     conn.executemany(
                         """
                         INSERT OR REPLACE INTO download_coverage
-                        (symbol, exchange, timeframe, covered_date, status, updated_at)
-                        VALUES (?, ?, ?, ?, ?, ?)
+                        (instrument_id, symbol, exchange, provider, timeframe, covered_date, status, updated_at)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                         """,
                         coverage_rows,
                     )
 
                 updated_history = self._upsert_asset_history(
                     conn,
+                    instrument_id=inst_id,
                     symbol=clean_sym,
                     exchange=clean_exch,
                     base_tf=base_tf,
@@ -612,11 +627,11 @@ class HistoricalDataManager(
                 )
                 conn.commit()
         elif history_entry is None:
-            # Backfill asset_data_history if pre-existing coverage already existed without a history row
             now_ist_str = _hist_now_ist().isoformat(timespec="seconds")
             with self._connect() as conn:
                 updated_history = self._upsert_asset_history(
                     conn,
+                    instrument_id=inst_id,
                     symbol=clean_sym,
                     exchange=clean_exch,
                     base_tf=base_tf,

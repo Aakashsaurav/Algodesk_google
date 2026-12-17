@@ -224,13 +224,22 @@ class KillSwitchController:
         if cancel_open_orders and oms is not None and adapter is not None:
             try:
                 if getattr(getattr(adapter, "capabilities", None), "supports_trading", True):
-                    c_res = oms.cancel_all(
-                        adapter,
-                        tenant_id=tenant_id,
-                        reason=f"KILL_SWITCH: {clean_reason}",
-                        actor=actor,
-                        include_untracked_broker_orders=True,
-                    )
+                    if hasattr(oms, "emergency_cancel_all"):
+                        c_res = oms.emergency_cancel_all(
+                            adapter,
+                            tenant_id=tenant_id,
+                            reason=f"KILL_SWITCH: {clean_reason}",
+                            actor=actor,
+                            include_untracked_broker_orders=True,
+                        )
+                    else:
+                        c_res = oms.cancel_all(
+                            adapter,
+                            tenant_id=tenant_id,
+                            reason=f"KILL_SWITCH: {clean_reason}",
+                            actor=actor,
+                            include_untracked_broker_orders=True,
+                        )
                     orders_cancelled += int(c_res.get("cancelled_slices") or 0)
                     for item in c_res.get("failed") or []:
                         cancel_errors.append(

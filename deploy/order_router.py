@@ -72,6 +72,10 @@ class OrderRouter:
                         payload={"deployment_id": rt["id"], "exec_mode": "paper", "symbol": symbol, "side": side_u, "errors": block_reasons},
                     )
                     return {"kind": "blocked", "symbol": symbol, "side": side_u, "reasons": block_reasons}
+                _ord_type_preview, lim_px_preview, _mp_preview = self._build_protected_order_spec_locked(
+                    rt, side=side_u, ref_price=price, contract=contract
+                )
+                sym_exp_inr, strat_exp_inr = self._symbol_strategy_exposure_locked(rt, symbol, exec_mode_scope="paper")
                 check = self._risk.check_entry(
                     symbol=symbol,
                     quantity=qty,
@@ -85,6 +89,11 @@ class OrderRouter:
                     exchange=rt["exchange"],
                     instrument_key=rt["instrument_keys"].get(symbol, ""),
                     contract=contract,
+                    limit_price=lim_px_preview,
+                    ltp=price,
+                    symbol_exposure_inr=sym_exp_inr,
+                    strategy_id=str(rt.get("strategy_id") or ""),
+                    strategy_exposure_inr=strat_exp_inr,
                 )
             if not check["allowed"]:
                 block_reason = "; ".join(check["reasons"])
@@ -237,6 +246,10 @@ class OrderRouter:
                     pass
                 return {"kind": "blocked", "symbol": symbol, "side": side_u, "reasons": block_reasons, "risk_input_failure": True}
 
+            _ord_type_preview, lim_px_preview, _mp_preview = self._build_protected_order_spec_locked(
+                rt, side=side_u, ref_price=price, contract=contract
+            )
+            sym_exp_inr, strat_exp_inr = self._symbol_strategy_exposure_locked(rt, symbol, exec_mode_scope="live")
             check = self._risk.check_entry(
                 symbol=symbol,
                 quantity=qty,
@@ -251,6 +264,11 @@ class OrderRouter:
                 exchange=rt["exchange"],
                 instrument_key=rt["instrument_keys"].get(symbol, ""),
                 contract=contract,
+                limit_price=lim_px_preview,
+                ltp=price,
+                symbol_exposure_inr=sym_exp_inr,
+                strategy_id=str(rt.get("strategy_id") or ""),
+                strategy_exposure_inr=strat_exp_inr,
             )
         if not check["allowed"]:
             block_reason = "; ".join(check["reasons"])
@@ -271,6 +289,35 @@ class OrderRouter:
         return self._dispatch_live_broker_order_locked(
             rt, symbol, side_u, qty, price, reason, cfg, client_order_id=client_order_id
         )
+
+    def _symbol_strategy_exposure_locked(
+        self,
+        rt: Dict[str, Any],
+        symbol: str,
+        *,
+        exec_mode_scope: str = "live",
+    ) -> Tuple[float, float]:
+        """Compute current INR notional exposure for `symbol` and `rt['strategy_id']` across matching deployments."""
+        sym_u = str(symbol or "").strip().upper()
+        strat_id = str(rt.get("strategy_id") or "").strip()
+        sym_exp = 0.0
+        strat_exp = 0.0
+        for dep in getattr(self, "_runtime", {}).values():
+            is_paper = dep.get("exec_mode") == "paper"
+            if (exec_mode_scope == "paper" and not is_paper) or (exec_mode_scope != "paper" and is_paper):
+                continue
+            dep_strat = str(dep.get("strategy_id") or "").strip()
+            for p_sym, pos in (dep.get("positions") or {}).items():
+                q_abs = abs(int(pos.get("qty") or 0))
+                if q_abs <= 0:
+                    continue
+                px = float(pos.get("last_price") or pos.get("entry_price") or 0.0)
+                val = q_abs * max(0.0, px)
+                if str(p_sym).strip().upper() == sym_u:
+                    sym_exp += val
+                if strat_id and dep_strat == strat_id:
+                    strat_exp += val
+        return round(sym_exp, 2), round(strat_exp, 2)
 
 
     def _build_protected_order_spec_locked(
@@ -814,18 +861,27 @@ class OrderRouter:
             except Exception as exc:
                 logger.warning("Kill-switch deployment handler live broker lookup skipped: %s", exc)
 
-        # 1) Cancel ALL working OMS orders (live + paper)
+        # 1) Cancel ALL working OMS orders via dedicated lock-free emergency path (live + paper) (I-01)
         if cancel_open:
             if not already_cancelled_broker and live_adapter is not None and getattr(live_adapter, "name", "") != "paper":
                 try:
                     if getattr(getattr(live_adapter, "capabilities", None), "supports_trading", True):
-                        c_live = self._oms.cancel_all(
-                            live_adapter,
-                            tenant_id=tenant_id,
-                            reason=f"KILL_SWITCH: {reason}",
-                            actor=actor,
-                            include_untracked_broker_orders=True,
-                        )
+                        if hasattr(self._oms, "emergency_cancel_all"):
+                            c_live = self._oms.emergency_cancel_all(
+                                live_adapter,
+                                tenant_id=tenant_id,
+                                reason=f"KILL_SWITCH: {reason}",
+                                actor=actor,
+                                include_untracked_broker_orders=True,
+                            )
+                        else:
+                            c_live = self._oms.cancel_all(
+                                live_adapter,
+                                tenant_id=tenant_id,
+                                reason=f"KILL_SWITCH: {reason}",
+                                actor=actor,
+                                include_untracked_broker_orders=True,
+                            )
                         orders_cancelled += int(c_live.get("cancelled_slices") or 0)
                         for item in c_live.get("failed") or []:
                             cancel_errors.append(f"{item.get('client_order_id')}: {item.get('detail') or item.get('failed_slices')}")
@@ -837,13 +893,22 @@ class OrderRouter:
                     cancel_errors.append(f"live cancel_all: {exc}")
 
             try:
-                c_paper = self._oms.cancel_all(
-                    self._paper_adapter,
-                    tenant_id=tenant_id,
-                    broker_id="paper",
-                    reason=f"KILL_SWITCH: {reason}",
-                    actor=actor,
-                )
+                if hasattr(self._oms, "emergency_cancel_all"):
+                    c_paper = self._oms.emergency_cancel_all(
+                        self._paper_adapter,
+                        tenant_id=tenant_id,
+                        reason=f"KILL_SWITCH: {reason}",
+                        actor=actor,
+                        include_untracked_broker_orders=False,
+                    )
+                else:
+                    c_paper = self._oms.cancel_all(
+                        self._paper_adapter,
+                        tenant_id=tenant_id,
+                        broker_id="paper",
+                        reason=f"KILL_SWITCH: {reason}",
+                        actor=actor,
+                    )
                 orders_cancelled += int(c_paper.get("cancelled_slices") or 0)
                 for item in c_paper.get("failed") or []:
                     cancel_errors.append(f"paper:{item.get('client_order_id')}: {item.get('detail') or item.get('failed_slices')}")

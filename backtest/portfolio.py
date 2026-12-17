@@ -49,18 +49,16 @@ from backtest.metrics import (
 from backtest.base import BacktestStrategy
 from backtest.registry import StrategyRegistry, strategy_registry
 from backtest.risk_rules import (
-    compute_step_trailing_stop,
-    format_step_stop_reason,
+    evaluate_bar_position_exit,
     initial_stop_price,
     is_at_or_after_squareoff,
     is_intraday_timeframe,
     parse_hhmm,
     resolve_effective_entry_side,
     round_fill_price,
-    round_stop_price,
-    round_target_price,
 )
 from baskets.store import basket_store
+from broker.registry import resolve_default_data_provider
 from charges.calculator import (
     ChargeBreakdown,
     ChargesConfig,
@@ -825,7 +823,7 @@ class PortfolioBacktestEngine:
         today_ist = datetime.now(tz=IST_TZ).date()
         end_str = (to_date or "").strip() or today_ist.isoformat()
         start_str = (from_date or "").strip() or (today_ist - timedelta(days=365)).isoformat()
-        eff_provider = (provider or config.ACTIVE_DATA_CONNECTION or "yfinance").strip().lower()
+        eff_provider = resolve_default_data_provider(provider)
 
         probe_strat, strat_mode = self._resolve_strategy(strategy, rule_def=rule_def)
         strat_defaults = probe_strat.default_strategy_config() if hasattr(probe_strat, "default_strategy_config") else {}
@@ -1060,7 +1058,7 @@ class PortfolioBacktestEngine:
         universe_meta: Optional[Dict[str, Any]] = None,
         adjustment_mode: Optional[str] = None,
         param_warnings: Optional[List[str]] = None,
-        provider: str = "yfinance",
+        provider: Optional[str] = None,
         backend: str = CANONICAL_INDICATOR_BACKEND,
         backend_requested: Optional[str] = None,
         enforce_min_warmup: bool = True,
@@ -1537,7 +1535,7 @@ class PortfolioBacktestEngine:
         risk_limits: Optional[Dict[str, Any]] = None,
         apply_live_risk_limits: bool = False,
         futures_margin_pct: float = 15.0,
-        provider: str = "yfinance",
+        provider: Optional[str] = None,
         backend: str = CANONICAL_INDICATOR_BACKEND,
         backend_requested: Optional[str] = None,
         enforce_min_warmup: bool = True,
@@ -2331,186 +2329,36 @@ class PortfolioBacktestEngine:
                     s_sprd = s_ex.spread_bps if s_ex is not None else float(spread_bps or 0.0)
                     s_mult = s_ex.stop_slippage_multiplier if s_ex is not None else 1.5
                     s_min_stp = s_ex.min_stop_slippage_bps if s_ex is not None else 0.0
-                    if not pos_is_short:
-                        tp_lvl = round_target_price(pos["entry_price"] * (1.0 + tp_pct / 100.0), is_short=False, tick_size=pos_tick)
-                        if use_step_trail:
-                            cur_stop = pos.get("active_stop")
-                            if cur_stop is not None and b_low <= cur_stop:
-                                exit_px = compute_stop_fill_price(
-                                    cur_stop,
-                                    "SELL",
-                                    tick_size=pos_tick,
-                                    slippage_bps=s_slip,
-                                    spread_bps=s_sprd,
-                                    stop_slippage_multiplier=s_mult,
-                                    min_stop_slippage_bps=s_min_stp,
-                                    is_intraday=is_intraday_tf,
-                                    bar_open=b_open,
-                                    bar_low=b_low,
-                                    bar_high=b_high,
-                                    entered_same_bar=entered_here,
-                                )
-                                stop_triggered = True
-                                reason = format_step_stop_reason(int(pos.get("trail_steps", -1)), sl_pct, trail_step_pct)
-                            elif tp_pct > 0 and b_high >= tp_lvl:
-                                exit_px = max(b_open, tp_lvl) if (not entered_here and b_open > tp_lvl) else tp_lvl
-                                reason = f"TAKE_PROFIT (+{tp_pct:.1f}%)"
-                            elif is_session_last_bar:
-                                exit_px = b_close
-                                reason = "MIS_EOD_SQUAREOFF"
-                            else:
-                                if b_high > pos["extreme"]:
-                                    pos["extreme"] = b_high
-                                trail_st = compute_step_trailing_stop(
-                                    entry_price=pos["entry_price"],
-                                    is_short=False,
-                                    extreme_price=pos["extreme"],
-                                    sl_pct=sl_pct,
-                                    trail_trigger_pct=trail_trigger_pct,
-                                    trail_step_pct=trail_step_pct,
-                                    prev_active_stop=pos.get("active_stop"),
-                                    prev_trail_steps=int(pos.get("trail_steps", -1)),
-                                    tick_size=pos_tick,
-                                )
-                                pos["active_stop"] = trail_st.active_stop
-                                pos["trail_steps"] = trail_st.trail_steps
-                        else:
-                            # C-08 consistent rule: evaluate stops against the PREVIOUS bar's extreme;
-                            # update `pos["extreme"]` only AFTER exit checks pass (matches step-trail).
-                            stop_lvl = round_stop_price(pos["entry_price"] * (1.0 - sl_pct / 100.0), is_short=False, tick_size=pos_tick)
-                            tsl_lvl = round_stop_price(pos["extreme"] * (1.0 - tsl_pct / 100.0), is_short=False, tick_size=pos_tick)
-                            if sl_pct > 0 and b_low <= stop_lvl:
-                                exit_px = compute_stop_fill_price(
-                                    stop_lvl,
-                                    "SELL",
-                                    tick_size=pos_tick,
-                                    slippage_bps=s_slip,
-                                    spread_bps=s_sprd,
-                                    stop_slippage_multiplier=s_mult,
-                                    min_stop_slippage_bps=s_min_stp,
-                                    is_intraday=is_intraday_tf,
-                                    bar_open=b_open,
-                                    bar_low=b_low,
-                                    bar_high=b_high,
-                                    entered_same_bar=entered_here,
-                                )
-                                stop_triggered = True
-                                reason = f"STOP_LOSS (-{sl_pct:.1f}%)"
-                            elif tsl_pct > 0 and (not entered_here) and pos["extreme"] > pos["entry_price"] and b_low <= tsl_lvl:
-                                exit_px = compute_stop_fill_price(
-                                    tsl_lvl,
-                                    "SELL",
-                                    tick_size=pos_tick,
-                                    slippage_bps=s_slip,
-                                    spread_bps=s_sprd,
-                                    stop_slippage_multiplier=s_mult,
-                                    min_stop_slippage_bps=s_min_stp,
-                                    is_intraday=is_intraday_tf,
-                                    bar_open=b_open,
-                                    bar_low=b_low,
-                                    bar_high=b_high,
-                                    entered_same_bar=False,
-                                )
-                                stop_triggered = True
-                                reason = f"TRAILING_SL (-{tsl_pct:.1f}%)"
-                            elif tp_pct > 0 and b_high >= tp_lvl:
-                                exit_px = max(b_open, tp_lvl) if (not entered_here and b_open > tp_lvl) else tp_lvl
-                                reason = f"TAKE_PROFIT (+{tp_pct:.1f}%)"
-                            elif is_session_last_bar:
-                                exit_px = b_close
-                                reason = "MIS_EOD_SQUAREOFF"
-                            elif b_high > pos["extreme"]:
-                                pos["extreme"] = b_high
-                    else:
-                        tp_lvl = round_target_price(pos["entry_price"] * (1.0 - tp_pct / 100.0), is_short=True, tick_size=pos_tick)
-                        if use_step_trail:
-                            cur_stop = pos.get("active_stop")
-                            if cur_stop is not None and b_high >= cur_stop:
-                                exit_px = compute_stop_fill_price(
-                                    cur_stop,
-                                    "BUY",
-                                    tick_size=pos_tick,
-                                    slippage_bps=s_slip,
-                                    spread_bps=s_sprd,
-                                    stop_slippage_multiplier=s_mult,
-                                    min_stop_slippage_bps=s_min_stp,
-                                    is_intraday=is_intraday_tf,
-                                    bar_open=b_open,
-                                    bar_low=b_low,
-                                    bar_high=b_high,
-                                    entered_same_bar=entered_here,
-                                )
-                                stop_triggered = True
-                                reason = format_step_stop_reason(int(pos.get("trail_steps", -1)), sl_pct, trail_step_pct)
-                            elif tp_pct > 0 and b_low <= tp_lvl:
-                                exit_px = min(b_open, tp_lvl) if (not entered_here and b_open < tp_lvl) else tp_lvl
-                                reason = f"TAKE_PROFIT (+{tp_pct:.1f}%)"
-                            elif is_session_last_bar:
-                                exit_px = b_close
-                                reason = "MIS_EOD_SQUAREOFF"
-                            else:
-                                if b_low < pos["extreme"]:
-                                    pos["extreme"] = b_low
-                                trail_st = compute_step_trailing_stop(
-                                    entry_price=pos["entry_price"],
-                                    is_short=True,
-                                    extreme_price=pos["extreme"],
-                                    sl_pct=sl_pct,
-                                    trail_trigger_pct=trail_trigger_pct,
-                                    trail_step_pct=trail_step_pct,
-                                    prev_active_stop=pos.get("active_stop"),
-                                    prev_trail_steps=int(pos.get("trail_steps", -1)),
-                                    tick_size=pos_tick,
-                                )
-                                pos["active_stop"] = trail_st.active_stop
-                                pos["trail_steps"] = trail_st.trail_steps
-                        else:
-                            # C-08 consistent rule: evaluate stops against the PREVIOUS bar's extreme;
-                            # update `pos["extreme"]` only AFTER exit checks pass (matches step-trail).
-                            stop_lvl = round_stop_price(pos["entry_price"] * (1.0 + sl_pct / 100.0), is_short=True, tick_size=pos_tick)
-                            tsl_lvl = round_stop_price(pos["extreme"] * (1.0 + tsl_pct / 100.0), is_short=True, tick_size=pos_tick)
-                            if sl_pct > 0 and b_high >= stop_lvl:
-                                exit_px = compute_stop_fill_price(
-                                    stop_lvl,
-                                    "BUY",
-                                    tick_size=pos_tick,
-                                    slippage_bps=s_slip,
-                                    spread_bps=s_sprd,
-                                    stop_slippage_multiplier=s_mult,
-                                    min_stop_slippage_bps=s_min_stp,
-                                    is_intraday=is_intraday_tf,
-                                    bar_open=b_open,
-                                    bar_low=b_low,
-                                    bar_high=b_high,
-                                    entered_same_bar=entered_here,
-                                )
-                                stop_triggered = True
-                                reason = f"STOP_LOSS (-{sl_pct:.1f}%)"
-                            elif tsl_pct > 0 and (not entered_here) and pos["extreme"] < pos["entry_price"] and b_high >= tsl_lvl:
-                                exit_px = compute_stop_fill_price(
-                                    tsl_lvl,
-                                    "BUY",
-                                    tick_size=pos_tick,
-                                    slippage_bps=s_slip,
-                                    spread_bps=s_sprd,
-                                    stop_slippage_multiplier=s_mult,
-                                    min_stop_slippage_bps=s_min_stp,
-                                    is_intraday=is_intraday_tf,
-                                    bar_open=b_open,
-                                    bar_low=b_low,
-                                    bar_high=b_high,
-                                    entered_same_bar=False,
-                                )
-                                stop_triggered = True
-                                reason = f"TRAILING_SL (-{tsl_pct:.1f}%)"
-                            elif tp_pct > 0 and b_low <= tp_lvl:
-                                exit_px = min(b_open, tp_lvl) if (not entered_here and b_open < tp_lvl) else tp_lvl
-                                reason = f"TAKE_PROFIT (+{tp_pct:.1f}%)"
-                            elif is_session_last_bar:
-                                exit_px = b_close
-                                reason = "MIS_EOD_SQUAREOFF"
-                            elif b_low < pos["extreme"]:
-                                pos["extreme"] = b_low
+                    exit_eval = evaluate_bar_position_exit(
+                        entry_price=pos["entry_price"],
+                        is_short=pos_is_short,
+                        bar_open=b_open,
+                        bar_high=b_high,
+                        bar_low=b_low,
+                        bar_close=b_close,
+                        extreme_since_entry=pos["extreme"],
+                        entered_same_bar=entered_here,
+                        is_session_last_bar=is_session_last_bar,
+                        sl_pct=sl_pct,
+                        tp_pct=tp_pct,
+                        tsl_pct=tsl_pct,
+                        trail_trigger_pct=trail_trigger_pct,
+                        trail_step_pct=trail_step_pct,
+                        active_stop=pos.get("active_stop"),
+                        trail_steps=int(pos.get("trail_steps", -1)),
+                        tick_size=pos_tick,
+                        slippage_bps=s_slip,
+                        spread_bps=s_sprd,
+                        stop_slippage_multiplier=s_mult,
+                        min_stop_slippage_bps=s_min_stp,
+                        is_intraday=is_intraday_tf,
+                    )
+                    reason = exit_eval.exit_reason
+                    exit_px = exit_eval.exit_price
+                    stop_triggered = exit_eval.stop_triggered
+                    pos["extreme"] = exit_eval.extreme_since_entry
+                    pos["active_stop"] = exit_eval.active_stop
+                    pos["trail_steps"] = exit_eval.trail_steps
 
                     if not reason and pos.get("expiry") and cur_day >= str(pos["expiry"])[:10]:
                         exit_px = b_close

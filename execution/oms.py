@@ -1205,9 +1205,14 @@ class OrderManagementSystem:
     @staticmethod
     def _classify_submission_error(exc: Exception) -> str:
         """
-        Separate definite broker rejection, ambiguous network/5xx submission,
-        and local programming/validation errors (Finding 8 / §6.2).
+        Separate definite broker rejection, ambiguous network/5xx/parse submission,
+        and local programming/validation errors (Finding 8 / I-02).
         """
+        if isinstance(exc, AmbiguousSubmissionError):
+            return "ambiguous"
+        # I-02: json.JSONDecodeError is a subclass of ValueError — MUST check BEFORE ValueError!
+        if isinstance(exc, (json.JSONDecodeError, UnicodeDecodeError)):
+            return "ambiguous"
         if isinstance(exc, (OrderRejectedError, ValueError)):
             return "definite_rejection"
         if isinstance(exc, BrokerHttpError):
@@ -1215,8 +1220,6 @@ class OrderManagementSystem:
                 return "ambiguous"
             if 400 <= exc.status_code < 500:
                 return "definite_rejection"
-        if isinstance(exc, AmbiguousSubmissionError):
-            return "ambiguous"
         if isinstance(exc, (TimeoutError, ConnectionError, OSError)):
             return "ambiguous"
         if isinstance(exc, TransientBrokerError):
@@ -1225,7 +1228,7 @@ class OrderManagementSystem:
         cls_name = exc.__class__.__name__.lower()
         mod_name = (exc.__class__.__module__ or "").lower()
         if "requests" in mod_name or "urllib" in mod_name or "http" in mod_name or "socket" in mod_name:
-            if "timeout" in cls_name or "connection" in cls_name or "urlerror" in cls_name:
+            if any(tok in cls_name for tok in ("timeout", "connection", "urlerror", "chunked", "jsondecode")):
                 return "ambiguous"
         return "local_error"
 
@@ -1248,69 +1251,69 @@ class OrderManagementSystem:
 
         Returns `(order_record, verified_fill_delta_qty, verified_fill_price)`.
         """
+        now = _now_ist()
+        exchange = req.require_exchange()
+        broker_tag = make_broker_tag(req.client_order_id, max_len=20)
+        if broker_tag and not req.tag:
+            req.tag = broker_tag
+        meta = dict(req.metadata or {})
+        eff_tenant = str(tenant_id or meta.get("tenant_id") or "").strip()
+        meta["broker_tag"] = broker_tag
+        if eff_tenant:
+            meta["tenant_id"] = eff_tenant
+        meta["uncertain"] = False
+        meta["needs_manual_intervention"] = False
+
+        # Independent OMS contract validation (C-04 / Finding 1)
+        contract_err: Optional[str] = None
+        if contract is not None:
+            meta["lot_size"] = contract.effective_lot_size
+            meta["tick_size"] = contract.effective_tick_size
+            if contract.expiry:
+                meta["expiry"] = contract.expiry
+                today_ist = datetime.now(tz=IST_TZ).strftime("%Y-%m-%d")
+                if str(contract.expiry).strip() < today_ist:
+                    contract_err = f"Contract {contract.exchange}:{contract.symbol} expired on {contract.expiry}."
+            if contract_err is None:
+                contract_err = contract.validate_quantity(int(req.quantity))
+            if contract_err is None and req.order_type in {"LIMIT", "STOP_LIMIT", "SL"} and req.price is not None:
+                contract_err = contract.validate_price(req.price, allow_none=False)
+        elif meta.get("lot_size"):
+            lot_sz = max(1, int(meta.get("lot_size") or 1))
+            if lot_sz > 1 and (int(req.quantity) % lot_sz) != 0:
+                contract_err = (
+                    f"Order quantity {req.quantity} for {exchange}:{req.symbol} "
+                    f"is not an exact multiple of lot_size={lot_sz}."
+                )
+
+        order_rec: Dict[str, Any] = {
+            "client_order_id": req.client_order_id,
+            "broker_order_id": "",
+            "deployment_id": deployment_id,
+            "tenant_id": eff_tenant,
+            "broker_id": broker.name,
+            "exec_mode": exec_mode,
+            "symbol": req.symbol,
+            "exchange": exchange,
+            "side": req.side,
+            "transaction_type": req.transaction_type,
+            "product": req.product,
+            "order_type": req.order_type,
+            "quantity": int(req.quantity),
+            "filled_quantity": 0,
+            "pending_quantity": 0 if contract_err else int(req.quantity),
+            "average_fill_price": 0.0,
+            "limit_price": float(req.price or reference_price or 0.0),
+            "status": OrderStatus.REJECTED.value if contract_err else OrderStatus.VALIDATED.value,
+            "reason": reason,
+            "rejection_reason": contract_err or "",
+            "metadata_json": json.dumps(meta),
+            "created_at_ist": now,
+            "updated_at_ist": now,
+        }
+
+        # Phase 1 (SHORT LOCK): Persist intent idempotently, then RELEASE lock before broker I/O (I-01)!
         with self._lock:
-            now = _now_ist()
-            exchange = req.require_exchange()
-            broker_tag = make_broker_tag(req.client_order_id, max_len=20)
-            if broker_tag and not req.tag:
-                req.tag = broker_tag
-            meta = dict(req.metadata or {})
-            eff_tenant = str(tenant_id or meta.get("tenant_id") or "").strip()
-            meta["broker_tag"] = broker_tag
-            if eff_tenant:
-                meta["tenant_id"] = eff_tenant
-            meta["uncertain"] = False
-            meta["needs_manual_intervention"] = False
-
-            # Independent OMS contract validation (C-04 / Finding 1)
-            contract_err: Optional[str] = None
-            if contract is not None:
-                meta["lot_size"] = contract.effective_lot_size
-                meta["tick_size"] = contract.effective_tick_size
-                if contract.expiry:
-                    meta["expiry"] = contract.expiry
-                    today_ist = datetime.now(tz=IST_TZ).strftime("%Y-%m-%d")
-                    if str(contract.expiry).strip() < today_ist:
-                        contract_err = f"Contract {contract.exchange}:{contract.symbol} expired on {contract.expiry}."
-                if contract_err is None:
-                    contract_err = contract.validate_quantity(int(req.quantity))
-                if contract_err is None and req.order_type in {"LIMIT", "STOP_LIMIT", "SL"} and req.price is not None:
-                    contract_err = contract.validate_price(req.price, allow_none=False)
-            elif meta.get("lot_size"):
-                lot_sz = max(1, int(meta.get("lot_size") or 1))
-                if lot_sz > 1 and (int(req.quantity) % lot_sz) != 0:
-                    contract_err = (
-                        f"Order quantity {req.quantity} for {exchange}:{req.symbol} "
-                        f"is not an exact multiple of lot_size={lot_sz}."
-                    )
-
-            order_rec: Dict[str, Any] = {
-                "client_order_id": req.client_order_id,
-                "broker_order_id": "",
-                "deployment_id": deployment_id,
-                "tenant_id": eff_tenant,
-                "broker_id": broker.name,
-                "exec_mode": exec_mode,
-                "symbol": req.symbol,
-                "exchange": exchange,
-                "side": req.side,
-                "transaction_type": req.transaction_type,
-                "product": req.product,
-                "order_type": req.order_type,
-                "quantity": int(req.quantity),
-                "filled_quantity": 0,
-                "pending_quantity": 0 if contract_err else int(req.quantity),
-                "average_fill_price": 0.0,
-                "limit_price": float(req.price or reference_price or 0.0),
-                "status": OrderStatus.REJECTED.value if contract_err else OrderStatus.VALIDATED.value,
-                "reason": reason,
-                "rejection_reason": contract_err or "",
-                "metadata_json": json.dumps(meta),
-                "created_at_ist": now,
-                "updated_at_ist": now,
-            }
-
-            # Atomic cross-process idempotency reservation using INSERT OR IGNORE
             conn = self._connect()
             conn.execute("BEGIN IMMEDIATE")
             try:
@@ -1388,13 +1391,27 @@ class OrderManagementSystem:
                 )
                 return order_rec, 0, 0.0
 
-            # Dispatch to broker adapter with clean error classification
-            try:
-                broker_order = broker.place_order(req)
-            except Exception as exc:
-                err_msg = str(exc)
-                err_class = self._classify_submission_error(exc)
-                if err_class in {"definite_rejection", "local_error"}:
+        # Phase 2 (UNLOCKED BROKER DISPATCH): Never hold self._lock across external network I/O (I-01)!
+        broker_order: Optional[BrokerOrder] = None
+        dispatch_exc: Optional[Exception] = None
+        try:
+            broker_order = broker.place_order(req)
+        except Exception as exc:
+            dispatch_exc = exc
+
+        # Phase 3 (SHORT LOCK): Re-read latest state & apply result cleanly.
+        cancel_after_submit_ids: List[str] = []
+        with self._lock:
+            latest_rec = self.get_order_by_client_id(req.client_order_id)
+            if latest_rec is not None:
+                order_rec = latest_rec
+                meta = _parse_meta(order_rec)
+            raced_cancel_pending = str(order_rec.get("status") or "").upper() == OrderStatus.CANCEL_PENDING.value
+
+            if dispatch_exc is not None:
+                err_msg = str(dispatch_exc)
+                err_class = self._classify_submission_error(dispatch_exc)
+                if err_class in {"definite_rejection", "local_error"} and not raced_cancel_pending:
                     meta["uncertain"] = False
                     meta["failure_class"] = err_class
                     order_rec["metadata_json"] = json.dumps(meta)
@@ -1430,20 +1447,21 @@ class OrderManagementSystem:
                     )
                     return order_rec, 0, 0.0
 
-                # Network timeout / 5xx / 429 / AmbiguousSubmissionError:
-                # keep as SUBMITTED (uncertain) so retrying the same client_order_id won't double-submit blindly!
+                # Network timeout / 5xx / 429 / post-2xx JSON parse failure / AmbiguousSubmissionError:
+                # keep SUBMITTED (uncertain) — or preserve CANCEL_PENDING if cancelled mid-flight — so reconciliation resolves it!
                 meta["uncertain"] = True
                 meta["failure_class"] = "ambiguous"
                 meta["uncertain_error"] = err_msg
                 order_rec["metadata_json"] = json.dumps(meta)
-                order_rec["status"] = OrderStatus.SUBMITTED.value
+                if not raced_cancel_pending:
+                    order_rec["status"] = OrderStatus.SUBMITTED.value
                 order_rec["rejection_reason"] = f"Submission uncertain (reconcile required): {err_msg}"
                 order_rec["updated_at_ist"] = _now_ist()
                 self._update_order_db(order_rec)
                 self._record_order_event(
                     client_order_id=req.client_order_id,
                     from_status=OrderStatus.VALIDATED.value,
-                    to_status=OrderStatus.SUBMITTED.value,
+                    to_status=order_rec["status"],
                     event_type="AMBIGUOUS_SUBMISSION",
                     detail=err_msg,
                 )
@@ -1477,22 +1495,35 @@ class OrderManagementSystem:
                 return order_rec, 0, 0.0
 
             if broker_order is None:
-                order_rec["status"] = OrderStatus.REJECTED.value
-                order_rec["pending_quantity"] = 0
+                if not raced_cancel_pending:
+                    order_rec["status"] = OrderStatus.REJECTED.value
+                    order_rec["pending_quantity"] = 0
                 order_rec["rejection_reason"] = "Broker returned empty order response"
                 order_rec["updated_at_ist"] = _now_ist()
                 self._update_order_db(order_rec)
                 self._record_order_event(
                     client_order_id=req.client_order_id,
                     from_status=OrderStatus.VALIDATED.value,
-                    to_status=OrderStatus.REJECTED.value,
+                    to_status=order_rec["status"],
                     event_type="EMPTY_BROKER_RESPONSE",
                     detail="Broker returned None",
                 )
                 return order_rec, 0, 0.0
 
             delta_qty, fill_px = self._apply_broker_snapshot_locked(order_rec, broker_order)
-            return order_rec, delta_qty, fill_px
+            # If cancel_all raced while place_order was in-flight and broker returned active order(s), cancel them now!
+            if raced_cancel_pending and not broker_order.status.is_terminal:
+                order_rec["status"] = OrderStatus.CANCEL_PENDING.value
+                order_rec["updated_at_ist"] = _now_ist()
+                self._update_order_db(order_rec)
+                cancel_after_submit_ids = self._slice_ids_for_record(order_rec, broker_order)
+
+        for sid in cancel_after_submit_ids:
+            try:
+                broker.cancel_order(sid)
+            except Exception as cancel_exc:
+                logger.warning("Post-submit cancel for mid-flight order %s failed: %s", sid, cancel_exc)
+        return order_rec, delta_qty, fill_px
 
     def _update_order_db(self, rec: Dict[str, Any]) -> None:
         conn = self._connect()
@@ -1701,23 +1732,36 @@ class OrderManagementSystem:
             meta = _parse_meta(rec)
             slice_ids = self._slice_ids_for_record(rec)
             broker_tag = str(meta.get("broker_tag") or make_broker_tag(rec["client_order_id"], max_len=20))
+            target_coid = str(rec["client_order_id"])
 
-            # Discover any additional active child slices on the broker sharing this tag
-            try:
-                for bo in list(broker.get_orders() or []):
-                    bo_cid = str(getattr(bo.request, "client_order_id", "") or "").strip()
-                    bo_tag = str(getattr(bo.request, "tag", "") or "").strip()
-                    bo_raw_tag = str((getattr(bo, "raw", None) or {}).get("tag") or "").strip()
-                    if bo_cid == rec["client_order_id"] or (broker_tag and (bo_tag == broker_tag or bo_raw_tag == broker_tag)):
-                        for sid in (getattr(bo, "all_order_ids", None) or [bo.order_id]):
-                            sid_s = str(sid or "").strip()
-                            if sid_s and sid_s not in slice_ids:
-                                slice_ids.append(sid_s)
-            except Exception as exc:
-                logger.warning("OMS cancel_order slice discovery note for %s: %s", rec["client_order_id"], exc)
+        # Perform broker slice discovery and cancellations OUTSIDE self._lock (I-01)
+        try:
+            for bo in list(broker.get_orders() or []):
+                bo_cid = str(getattr(bo.request, "client_order_id", "") or "").strip()
+                bo_tag = str(getattr(bo.request, "tag", "") or "").strip()
+                bo_raw_tag = str((getattr(bo, "raw", None) or {}).get("tag") or "").strip()
+                if bo_cid == target_coid or (broker_tag and (bo_tag == broker_tag or bo_raw_tag == broker_tag)):
+                    for sid in (getattr(bo, "all_order_ids", None) or [bo.order_id]):
+                        sid_s = str(sid or "").strip()
+                        if sid_s and sid_s not in slice_ids:
+                            slice_ids.append(sid_s)
+        except Exception as exc:
+            logger.warning("OMS cancel_order slice discovery note for %s: %s", target_coid, exc)
 
-            if not slice_ids:
-                # Never dispatched with a broker_order_id (e.g., still VALIDATED/uncertain)
+        if not slice_ids:
+            with self._lock:
+                rec = self.get_order_by_client_id(target_coid) or rec
+                cur_st = OrderStatus(str(rec.get("status") or OrderStatus.VALIDATED.value).upper())
+                if cur_st in _TERMINAL_STATUSES:
+                    return {
+                        "ok": False,
+                        "already_terminal": True,
+                        "client_order_id": rec["client_order_id"],
+                        "broker_order_id": rec.get("broker_order_id") or "",
+                        "status": cur_st.value,
+                        "detail": f"Order became terminal ({cur_st.value}).",
+                    }
+                meta = _parse_meta(rec)
                 prev_status = rec["status"]
                 meta["cancel_requested_at_ist"] = _now_ist()
                 meta["cancel_reason"] = reason
@@ -1734,37 +1778,50 @@ class OrderManagementSystem:
                     event_type="CANCEL_REQUESTED_NO_BROKER_ID",
                     detail=f"Cancel requested by {actor} ({reason}); awaiting tag reconciliation.",
                 )
+            return {
+                "ok": False,
+                "cancel_requested": True,
+                "client_order_id": rec["client_order_id"],
+                "broker_order_id": "",
+                "slice_ids": [],
+                "cancelled_slices": [],
+                "failed_slices": [],
+                "status": rec["status"],
+                "detail": "No broker_order_id recorded yet; marked CANCEL_PENDING pending tag reconciliation.",
+            }
+
+        cancelled_slices: List[str] = []
+        failed_slices: List[Dict[str, str]] = []
+        for sid in slice_ids:
+            try:
+                ok_slice = bool(broker.cancel_order(sid))
+                if ok_slice:
+                    cancelled_slices.append(sid)
+                else:
+                    failed_slices.append({"order_id": sid, "error": "Broker returned False"})
+            except Exception as exc:
+                logger.error(
+                    "OMS cancel_order broker error for client_order_id=%s slice=%s: %s",
+                    target_coid,
+                    sid,
+                    exc,
+                    exc_info=True,
+                )
+                failed_slices.append({"order_id": sid, "error": str(exc)})
+
+        with self._lock:
+            rec = self.get_order_by_client_id(target_coid) or rec
+            cur_st = OrderStatus(str(rec.get("status") or OrderStatus.VALIDATED.value).upper())
+            if cur_st in _TERMINAL_STATUSES:
                 return {
                     "ok": False,
-                    "cancel_requested": True,
+                    "already_terminal": True,
                     "client_order_id": rec["client_order_id"],
-                    "broker_order_id": "",
-                    "slice_ids": [],
-                    "cancelled_slices": [],
-                    "failed_slices": [],
-                    "status": rec["status"],
-                    "detail": "No broker_order_id recorded yet; marked CANCEL_PENDING pending tag reconciliation.",
+                    "broker_order_id": rec.get("broker_order_id") or "",
+                    "status": cur_st.value,
+                    "detail": f"Order is already terminal ({cur_st.value}).",
                 }
-
-            cancelled_slices: List[str] = []
-            failed_slices: List[Dict[str, str]] = []
-            for sid in slice_ids:
-                try:
-                    ok_slice = bool(broker.cancel_order(sid))
-                    if ok_slice:
-                        cancelled_slices.append(sid)
-                    else:
-                        failed_slices.append({"order_id": sid, "error": "Broker returned False"})
-                except Exception as exc:
-                    logger.error(
-                        "OMS cancel_order broker error for client_order_id=%s slice=%s: %s",
-                        rec["client_order_id"],
-                        sid,
-                        exc,
-                        exc_info=True,
-                    )
-                    failed_slices.append({"order_id": sid, "error": str(exc)})
-
+            meta = _parse_meta(rec)
             prev_status = rec["status"]
             meta["slice_order_ids"] = slice_ids
             meta["is_sliced"] = len(slice_ids) > 1
@@ -1809,28 +1866,28 @@ class OrderManagementSystem:
                 },
             )
 
-            reconcile_summary: Optional[Dict[str, Any]] = None
-            if confirm_from_broker:
-                reconcile_summary = self.reconcile_orders(
-                    broker,
-                    deployment_id=rec.get("deployment_id") or None,
-                    on_fill=on_fill,
-                )
-                refreshed = self.get_order_by_client_id(rec["client_order_id"])
-                if refreshed:
-                    rec = refreshed
+        reconcile_summary: Optional[Dict[str, Any]] = None
+        if confirm_from_broker:
+            reconcile_summary = self.reconcile_orders(
+                broker,
+                deployment_id=rec.get("deployment_id") or None,
+                on_fill=on_fill,
+            )
+            refreshed = self.get_order_by_client_id(rec["client_order_id"])
+            if refreshed:
+                rec = refreshed
 
-            return {
-                "ok": len(cancelled_slices) > 0 and len(failed_slices) == 0,
-                "cancel_requested": True,
-                "client_order_id": rec["client_order_id"],
-                "broker_order_id": rec.get("broker_order_id") or "",
-                "slice_ids": slice_ids,
-                "cancelled_slices": cancelled_slices,
-                "failed_slices": failed_slices,
-                "status": rec["status"],
-                "reconcile": reconcile_summary,
-            }
+        return {
+            "ok": len(cancelled_slices) > 0 and len(failed_slices) == 0,
+            "cancel_requested": True,
+            "client_order_id": rec["client_order_id"],
+            "broker_order_id": rec.get("broker_order_id") or "",
+            "slice_ids": slice_ids,
+            "cancelled_slices": cancelled_slices,
+            "failed_slices": failed_slices,
+            "status": rec["status"],
+            "reconcile": reconcile_summary,
+        }
 
     def modify_order(
         self,
@@ -1844,7 +1901,7 @@ class OrderManagementSystem:
         reason: str = "Trailing stop ratchet",
         actor: str = "deploy_engine",
     ) -> Dict[str, Any]:
-        """Modify an active OMS order on the broker (e.g. trailing protective stop ratchet)."""
+        """Modify an active OMS order on the broker (broker I/O runs outside self._lock)."""
         ident = str(order_identifier or "").strip()
         if not ident:
             return {"ok": False, "detail": "order_identifier is required."}
@@ -1863,24 +1920,28 @@ class OrderManagementSystem:
             oid = str(rec.get("broker_order_id") or "").strip()
             if not oid:
                 return {"ok": False, "detail": "Order has no broker_order_id yet."}
-            ok = False
-            err_detail = ""
-            try:
-                ok = bool(
-                    broker.modify_order(
-                        oid,
-                        quantity=quantity,
-                        price=price,
-                        trigger_price=trigger_price,
-                        order_type=order_type,
-                    )
-                )
-                if not ok:
-                    err_detail = "Broker modify_order returned False"
-            except Exception as exc:
-                logger.error("OMS modify_order failed for %s (broker_id=%s): %s", rec["client_order_id"], oid, exc, exc_info=True)
-                err_detail = str(exc)
+            target_coid = str(rec["client_order_id"])
 
+        ok = False
+        err_detail = ""
+        try:
+            ok = bool(
+                broker.modify_order(
+                    oid,
+                    quantity=quantity,
+                    price=price,
+                    trigger_price=trigger_price,
+                    order_type=order_type,
+                )
+            )
+            if not ok:
+                err_detail = "Broker modify_order returned False"
+        except Exception as exc:
+            logger.error("OMS modify_order failed for %s (broker_id=%s): %s", target_coid, oid, exc, exc_info=True)
+            err_detail = str(exc)
+
+        with self._lock:
+            rec = self.get_order_by_client_id(target_coid) or rec
             if ok:
                 meta = _parse_meta(rec)
                 if quantity is not None and int(quantity) > 0:
@@ -1933,8 +1994,7 @@ class OrderManagementSystem:
     ) -> Dict[str, Any]:
         """
         Cancel ALL active OMS orders matching the requested scope (deployment, tenant,
-        broker, symbol, or global). Never truncates at 250 orders; cancels every slice.
-        Optionally also cancels untracked live broker orders (used by Kill Switch).
+        broker, symbol, or global) WITHOUT holding self._lock across broker calls (I-01).
         """
         with self._lock:
             eff_broker_filter = broker_id or (None if broker.name == "paper" else broker.name)
@@ -1953,103 +2013,240 @@ class OrderManagementSystem:
                 if rec["broker_id"] == broker.name or broker.name == "paper"
             ]
 
-            results: List[Dict[str, Any]] = []
-            attempted_broker_oids: Set[str] = set()
-            cancelled_orders = 0
-            cancelled_slices_total = 0
-            failed: List[Dict[str, Any]] = []
+        results: List[Dict[str, Any]] = []
+        attempted_broker_oids: Set[str] = set()
+        cancelled_orders = 0
+        cancelled_slices_total = 0
+        failed: List[Dict[str, Any]] = []
 
-            for rec in matching:
-                res = self.cancel_order(
-                    rec["client_order_id"],
-                    broker,
-                    reason=reason,
-                    actor=actor,
-                    confirm_from_broker=False,
+        for rec in matching:
+            res = self.cancel_order(
+                rec["client_order_id"],
+                broker,
+                reason=reason,
+                actor=actor,
+                confirm_from_broker=False,
+            )
+            results.append(res)
+            for sid in res.get("slice_ids") or []:
+                attempted_broker_oids.add(str(sid))
+            if rec.get("broker_order_id"):
+                attempted_broker_oids.add(str(rec["broker_order_id"]))
+            cancelled_slices_total += len(res.get("cancelled_slices") or [])
+            if res.get("ok"):
+                cancelled_orders += 1
+            elif res.get("failed_slices") or not res.get("already_terminal"):
+                failed.append(
+                    {
+                        "client_order_id": rec["client_order_id"],
+                        "broker_order_id": rec.get("broker_order_id") or "",
+                        "failed_slices": res.get("failed_slices") or [],
+                        "detail": res.get("detail") or "",
+                    }
                 )
-                results.append(res)
-                for sid in res.get("slice_ids") or []:
-                    attempted_broker_oids.add(str(sid))
-                if rec.get("broker_order_id"):
-                    attempted_broker_oids.add(str(rec["broker_order_id"]))
-                cancelled_slices_total += len(res.get("cancelled_slices") or [])
-                if res.get("ok"):
-                    cancelled_orders += 1
-                elif res.get("failed_slices") or not res.get("already_terminal"):
-                    failed.append(
-                        {
-                            "client_order_id": rec["client_order_id"],
-                            "broker_order_id": rec.get("broker_order_id") or "",
-                            "failed_slices": res.get("failed_slices") or [],
-                            "detail": res.get("detail") or "",
-                        }
-                    )
 
-            # For global emergency cancel (Kill Switch), also cancel any untracked active orders on broker
-            untracked_cancelled: List[str] = []
-            untracked_failed: List[Dict[str, str]] = []
-            if include_untracked_broker_orders and not any([deployment_id, tenant_id, symbol, side]):
-                try:
-                    for bo in list(broker.get_orders() or []):
-                        st = bo.status if isinstance(bo.status, OrderStatus) else OrderStatus(str(bo.status).upper())
-                        if st.is_terminal:
+        # For global emergency cancel (Kill Switch), also cancel any untracked active orders on broker
+        untracked_cancelled: List[str] = []
+        untracked_failed: List[Dict[str, str]] = []
+        if include_untracked_broker_orders and not any([deployment_id, tenant_id, symbol, side]):
+            try:
+                for bo in list(broker.get_orders() or []):
+                    st = bo.status if isinstance(bo.status, OrderStatus) else OrderStatus(str(bo.status).upper())
+                    if st.is_terminal:
+                        continue
+                    for sid in (getattr(bo, "all_order_ids", None) or [bo.order_id]):
+                        sid_s = str(sid or "").strip()
+                        if not sid_s or sid_s in attempted_broker_oids:
                             continue
-                        for sid in (getattr(bo, "all_order_ids", None) or [bo.order_id]):
-                            sid_s = str(sid or "").strip()
-                            if not sid_s or sid_s in attempted_broker_oids:
-                                continue
-                            attempted_broker_oids.add(sid_s)
-                            try:
-                                if broker.cancel_order(sid_s):
-                                    untracked_cancelled.append(sid_s)
-                                    cancelled_slices_total += 1
-                                else:
-                                    untracked_failed.append({"order_id": sid_s, "error": "Broker returned False"})
-                            except Exception as exc:
-                                logger.error(
-                                    "OMS cancel_all untracked broker cancel failed for order_id=%s: %s",
-                                    sid_s,
-                                    exc,
-                                    exc_info=True,
-                                )
-                                untracked_failed.append({"order_id": sid_s, "error": str(exc)})
-                except Exception as exc:
-                    logger.warning("OMS cancel_all untracked broker order scan failed: %s", exc)
+                        attempted_broker_oids.add(sid_s)
+                        try:
+                            if broker.cancel_order(sid_s):
+                                untracked_cancelled.append(sid_s)
+                                cancelled_slices_total += 1
+                            else:
+                                untracked_failed.append({"order_id": sid_s, "error": "Broker returned False"})
+                        except Exception as exc:
+                            logger.error(
+                                "OMS cancel_all untracked broker cancel failed for order_id=%s: %s",
+                                sid_s,
+                                exc,
+                                exc_info=True,
+                            )
+                            untracked_failed.append({"order_id": sid_s, "error": str(exc)})
+            except Exception as exc:
+                logger.warning("OMS cancel_all untracked broker order scan failed: %s", exc)
 
-            reconcile_res: Optional[Dict[str, Any]] = None
-            if confirm_from_broker and (matching or untracked_cancelled):
-                reconcile_res = self.reconcile_orders(
-                    broker,
-                    deployment_id=deployment_id,
-                    on_fill=on_fill,
-                )
+        reconcile_res: Optional[Dict[str, Any]] = None
+        if confirm_from_broker and (matching or untracked_cancelled):
+            reconcile_res = self.reconcile_orders(
+                broker,
+                deployment_id=deployment_id,
+                on_fill=on_fill,
+            )
 
-            scope = {
-                "deployment_id": deployment_id,
-                "tenant_id": tenant_id,
-                "broker_id": broker.name,
-                "symbol": symbol,
-                "side": side,
-            }
-            summary = {
-                "ok": len(failed) == 0 and len(untracked_failed) == 0,
+        scope = {
+            "deployment_id": deployment_id,
+            "tenant_id": tenant_id,
+            "broker_id": broker.name,
+            "symbol": symbol,
+            "side": side,
+        }
+        summary = {
+            "ok": len(failed) == 0 and len(untracked_failed) == 0,
+            "scope": scope,
+            "attempted": len(matching),
+            "cancel_requested": len(results),
+            "cancelled_orders": cancelled_orders,
+            "cancelled_slices": cancelled_slices_total,
+            "untracked_cancelled": untracked_cancelled,
+            "failed": failed,
+            "untracked_failed": untracked_failed,
+            "orders": results,
+            "reconcile": reconcile_res,
+            "cancelled_at_ist": _now_ist(),
+        }
+        self._audit.log(
+            event_type="OMS_CANCEL_ALL",
+            actor=actor,
+            payload={
                 "scope": scope,
+                "reason": reason,
                 "attempted": len(matching),
-                "cancel_requested": len(results),
                 "cancelled_orders": cancelled_orders,
                 "cancelled_slices": cancelled_slices_total,
-                "untracked_cancelled": untracked_cancelled,
-                "failed": failed,
-                "untracked_failed": untracked_failed,
-                "orders": results,
-                "reconcile": reconcile_res,
-                "cancelled_at_ist": _now_ist(),
-            }
+                "untracked_cancelled_count": len(untracked_cancelled),
+                "failed_count": len(failed) + len(untracked_failed),
+            },
+        )
+        return summary
+
+    def emergency_cancel_all(
+        self,
+        broker: BrokerBase,
+        *,
+        tenant_id: Optional[str] = None,
+        reason: str = "Emergency kill switch",
+        actor: str = "kill_switch",
+        include_untracked_broker_orders: bool = True,
+    ) -> Dict[str, Any]:
+        """
+        Dedicated lock-free Kill-Switch cancellation path (I-01):
+        Reads active orders directly from the caller thread's WAL SQLite connection
+        (never waiting on self._lock) and cancels both OMS-tracked and untracked
+        live broker working orders immediately.
+        """
+        eff_broker_filter = None if broker.name == "paper" else broker.name
+        conn = self._connect()
+        active_statuses = tuple(sorted(_ACTIVE_STATUSES))
+        placeholders = ",".join("?" for _ in active_statuses)
+        clauses = [f"status IN ({placeholders})"]
+        params: List[Any] = list(active_statuses)
+        if tenant_id:
+            clauses.append("tenant_id = ?")
+            params.append(tenant_id)
+        if eff_broker_filter:
+            clauses.append("broker_id = ?")
+            params.append(eff_broker_filter)
+        where_sql = " WHERE " + " AND ".join(clauses)
+        rows = conn.execute(
+            f"SELECT * FROM oms_orders{where_sql} ORDER BY created_at_ist DESC",
+            params,
+        ).fetchall()
+        matching = [dict(r) for r in rows if r["broker_id"] == broker.name or broker.name == "paper"]
+
+        attempted_broker_oids: Set[str] = set()
+        cancelled_slices_total = 0
+        cancelled_orders = 0
+        failed: List[Dict[str, Any]] = []
+        untracked_cancelled: List[str] = []
+        untracked_failed: List[Dict[str, str]] = []
+        now_ist = _now_ist()
+
+        for rec in matching:
+            slice_ids = self._slice_ids_for_record(rec)
+            ok_any = False
+            ord_failed: List[Dict[str, str]] = []
+            for sid in slice_ids:
+                attempted_broker_oids.add(sid)
+                try:
+                    if broker.cancel_order(sid):
+                        ok_any = True
+                        cancelled_slices_total += 1
+                    else:
+                        ord_failed.append({"order_id": sid, "error": "Broker returned False"})
+                except Exception as exc:
+                    ord_failed.append({"order_id": sid, "error": str(exc)})
+            if ok_any and not ord_failed:
+                cancelled_orders += 1
+            elif ord_failed:
+                failed.append(
+                    {
+                        "client_order_id": rec["client_order_id"],
+                        "broker_order_id": rec.get("broker_order_id") or "",
+                        "failed_slices": ord_failed,
+                    }
+                )
+            try:
+                meta = _parse_meta(rec)
+                meta["cancel_requested_at_ist"] = now_ist
+                meta["cancel_reason"] = reason
+                meta["cancel_actor"] = actor
+                with conn:
+                    conn.execute(
+                        "UPDATE oms_orders SET status = ?, metadata_json = ?, updated_at_ist = ? WHERE client_order_id = ? AND status IN ("
+                        + placeholders
+                        + ")",
+                        (
+                            OrderStatus.CANCEL_PENDING.value,
+                            json.dumps(meta),
+                            now_ist,
+                            rec["client_order_id"],
+                            *active_statuses,
+                        ),
+                    )
+            except Exception as exc:
+                logger.warning("emergency_cancel_all DB mark failed for %s: %s", rec["client_order_id"], exc)
+
+        if include_untracked_broker_orders and not tenant_id:
+            try:
+                for bo in list(broker.get_orders() or []):
+                    st = bo.status if isinstance(bo.status, OrderStatus) else OrderStatus(str(bo.status).upper())
+                    if st.is_terminal:
+                        continue
+                    for sid in (getattr(bo, "all_order_ids", None) or [bo.order_id]):
+                        sid_s = str(sid or "").strip()
+                        if not sid_s or sid_s in attempted_broker_oids:
+                            continue
+                        attempted_broker_oids.add(sid_s)
+                        try:
+                            if broker.cancel_order(sid_s):
+                                untracked_cancelled.append(sid_s)
+                                cancelled_slices_total += 1
+                            else:
+                                untracked_failed.append({"order_id": sid_s, "error": "Broker returned False"})
+                        except Exception as exc:
+                            untracked_failed.append({"order_id": sid_s, "error": str(exc)})
+            except Exception as exc:
+                logger.warning("OMS emergency_cancel_all broker scan failed: %s", exc)
+
+        summary = {
+            "ok": len(failed) == 0 and len(untracked_failed) == 0,
+            "emergency_fast_path": True,
+            "broker_id": broker.name,
+            "attempted": len(matching),
+            "cancelled_orders": cancelled_orders,
+            "cancelled_slices": cancelled_slices_total,
+            "untracked_cancelled": untracked_cancelled,
+            "failed": failed,
+            "untracked_failed": untracked_failed,
+            "cancelled_at_ist": now_ist,
+        }
+        try:
             self._audit.log(
-                event_type="OMS_CANCEL_ALL",
+                event_type="OMS_EMERGENCY_CANCEL_ALL",
                 actor=actor,
                 payload={
-                    "scope": scope,
+                    "broker_id": broker.name,
                     "reason": reason,
                     "attempted": len(matching),
                     "cancelled_orders": cancelled_orders,
@@ -2058,7 +2255,9 @@ class OrderManagementSystem:
                     "failed_count": len(failed) + len(untracked_failed),
                 },
             )
-            return summary
+        except Exception:
+            pass
+        return summary
 
     def _apply_broker_snapshot_locked(
         self,
@@ -2371,28 +2570,31 @@ class OrderManagementSystem:
                 broker_id=broker.name,
                 watch_window_sec=late_fill_watch_sec,
             )
-            if not matching_active and not recent_terminal_watch:
-                return {
-                    "ok": True,
-                    "checked": 0,
-                    "active_checked": 0,
-                    "terminal_watched": 0,
-                    "reconciled": 0,
-                    "reconciled_count": 0,
-                    "recovered": 0,
-                    "recovered_count": 0,
-                    "fills_applied": [],
-                    "late_fills_recovered": [],
-                    "stale_unmatched": [],
-                    "manual_intervention_required": [],
-                    "skipped_idle": True,
-                }
+        if not matching_active and not recent_terminal_watch:
+            return {
+                "ok": True,
+                "checked": 0,
+                "active_checked": 0,
+                "terminal_watched": 0,
+                "reconciled": 0,
+                "reconciled_count": 0,
+                "recovered": 0,
+                "recovered_count": 0,
+                "fills_applied": [],
+                "late_fills_recovered": [],
+                "stale_unmatched": [],
+                "manual_intervention_required": [],
+                "skipped_idle": True,
+            }
 
-            broker_orders = list(broker.get_orders() or [])
-            try:
-                broker_trades = list(broker.get_trades() or [])
-            except Exception:
-                broker_trades = []
+        # Fetch broker orders/trades OUTSIDE self._lock (I-01)
+        broker_orders = list(broker.get_orders() or [])
+        try:
+            broker_trades = list(broker.get_trades() or [])
+        except Exception:
+            broker_trades = []
+
+        with self._lock:
 
             trades_by_oid: Dict[str, List[ExecutionFill]] = {}
             for tr in broker_trades:

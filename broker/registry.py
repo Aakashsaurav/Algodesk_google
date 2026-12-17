@@ -454,6 +454,7 @@ def resolve_default_data_provider(
     requested: Optional[str] = None,
     *,
     selection_store: Optional[SelectionStore] = None,
+    require_realtime: bool = False,
 ) -> str:
     """
     Canonical broker-neutral data-provider resolution:
@@ -461,29 +462,48 @@ def resolve_default_data_provider(
       2. Active tenant container default_data_provider (if configured)
       3. Persisted user selection (`SelectionStore.load()['data_connection']`)
       4. `config.ACTIVE_DATA_CONNECTION`
-      5. First registered historical data provider in `BrokerRegistry`
+      5. First registered historical/realtime provider in `BrokerRegistry`
+    When `require_realtime=True` (live deployments), prefer authenticated/realtime
+    broker feeds over delayed fallback sources like `yfinance`.
     """
     req = (requested or "").strip().lower()
     if req and req != "auto":
         return req
+
+    candidates: List[str] = []
     try:
         from core.container import get_current_container
 
         tenant_prov = str(get_current_container().tenant_config.default_data_provider or "").strip().lower()
         if tenant_prov and tenant_prov != "auto":
-            return tenant_prov
+            candidates.append(tenant_prov)
     except Exception:
         pass
     try:
         sel = (selection_store or SelectionStore()).load()
         sel_prov = str(sel.get("data_connection") or "").strip().lower()
         if sel_prov and sel_prov != "auto" and BrokerRegistry.has(sel_prov):
-            return sel_prov
+            candidates.append(sel_prov)
+        if require_realtime:
+            tb_prov = str(sel.get("trading_broker") or "").strip().lower()
+            if tb_prov and tb_prov != "auto" and BrokerRegistry.has(tb_prov):
+                candidates.append(tb_prov)
     except Exception:
         pass
     cfg_prov = str(getattr(config, "ACTIVE_DATA_CONNECTION", "") or "").strip().lower()
     if cfg_prov and cfg_prov != "auto" and BrokerRegistry.has(cfg_prov):
-        return cfg_prov
+        candidates.append(cfg_prov)
+
+    if require_realtime:
+        for cand in candidates:
+            if cand != "yfinance":
+                return cand
+        ws_provs = [p for p in BrokerRegistry.list_ws_providers() if p != "yfinance"]
+        if ws_provs:
+            return ws_provs[0]
+
+    if candidates:
+        return candidates[0]
     hist_provs = BrokerRegistry.list_historical_providers()
     if hist_provs:
         return hist_provs[0]
