@@ -213,16 +213,17 @@ function startPythonHub(preferredPort = activePythonPort): Promise<void> {
   return pythonStartPromise;
 }
 
-async function waitForPythonHub(retries = 60): Promise<boolean> {
+async function waitForPythonHub(timeoutMs = 25000): Promise<boolean> {
   await startPythonHub(activePythonPort);
-  for (let i = 0; i < retries; i++) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
     if (!pythonProc || pythonProc.exitCode !== null || pythonProc.killed) {
       activePythonPort += 1;
       await startPythonHub(activePythonPort);
     }
     try {
       const res = await fetch(`${getPythonOrigin()}/api/health`, {
-        signal: AbortSignal.timeout(400),
+        signal: AbortSignal.timeout(500),
       });
       if (res.ok) {
         const body = (await res.json().catch(() => null)) as { phase?: number; live_terminal?: boolean } | null;
@@ -242,8 +243,9 @@ async function waitForPythonHub(retries = 60): Promise<boolean> {
         await startPythonHub(activePythonPort);
       }
     } catch {
-      await new Promise((r) => setTimeout(r, 150));
+      // Python hub is still booting; retry shortly.
     }
+    await new Promise((r) => setTimeout(r, 75));
   }
   return false;
 }
@@ -467,21 +469,28 @@ export class ErrorOverlay extends HTMLElement {}
     });
   }
 
-  server.on('error', (err) => {
+  let bindAttempts = 0;
+  const maxBindAttempts = 10;
+  const startListening = () => {
+    server.listen(PORT, HOST);
+  };
+
+  server.on('error', (err: NodeJS.ErrnoException) => {
+    if (err.code === 'EADDRINUSE' && bindAttempts < maxBindAttempts) {
+      bindAttempts += 1;
+      console.warn(`[server] port ${PORT} busy during restart; retrying (${bindAttempts}/${maxBindAttempts})...`);
+      setTimeout(startListening, 200);
+      return;
+    }
     console.error(`[server] failed to bind http://${HOST}:${PORT}:`, err);
     process.exit(1);
   });
 
-  // Bind HTTP port immediately so platform health checks pass without waiting on Vite/Python cold boot.
-  server.listen(PORT, HOST, () => {
+  server.on('listening', () => {
     console.log(`AlgoDesk server listening on http://${HOST}:${PORT}`);
     if (!IS_PROD && getViteServer) {
       const warmup = getViteServer;
-      viteWarmupPromise = new Promise<void>((resolve) => {
-        setImmediate(() => {
-          void warmup().catch(() => {}).finally(resolve);
-        });
-      });
+      viteWarmupPromise = warmup().catch(() => {});
     }
     // Wait for Vite warmup (capped at 8s) before auto-starting the Python Hub so cold boot has
     // zero CPU contention; /api/* and /ws/* requests still launch Python immediately on demand.
@@ -492,6 +501,9 @@ export class ErrorOverlay extends HTMLElement {}
       void startPythonHub();
     });
   });
+
+  // Bind HTTP port immediately so platform health checks pass without waiting on Vite/Python cold boot.
+  startListening();
 
   // Tunnel /ws/* WebSocket upgrades directly to the Python broker hub (FastAPI or stdlib WS)
   server.on('upgrade', (req, socket, head) => {
@@ -537,11 +549,17 @@ export class ErrorOverlay extends HTMLElement {}
     if (shuttingDown) return;
     shuttingDown = true;
     const procToKill = pythonProc;
-    if (procToKill) {
+    const pythonExitPromise = new Promise<void>((resolve) => {
+      if (!procToKill || procToKill.exitCode !== null) {
+        resolve();
+        return;
+      }
+      procToKill.once('exit', () => resolve());
       try {
         procToKill.kill('SIGTERM');
       } catch {
-        // ignore
+        resolve();
+        return;
       }
       setTimeout(() => {
         if (procToKill.exitCode === null) {
@@ -551,12 +569,22 @@ export class ErrorOverlay extends HTMLElement {}
             // ignore
           }
         }
-      }, 250).unref();
-    }
-    void viteServer?.close().catch(() => {});
-    server.closeAllConnections?.();
-    server.close(() => process.exit(0));
-    setTimeout(() => process.exit(0), 600).unref();
+        resolve();
+      }, 300).unref();
+    });
+
+    const httpClosePromise = new Promise<void>((resolve) => {
+      server.closeAllConnections?.();
+      server.close(() => resolve());
+    });
+    const viteClosePromise = viteServer?.close().catch(() => {}) ?? Promise.resolve();
+    const forceExitTimer = setTimeout(() => process.exit(0), 750);
+    forceExitTimer.unref();
+
+    void Promise.allSettled([pythonExitPromise, httpClosePromise, viteClosePromise]).then(() => {
+      clearTimeout(forceExitTimer);
+      process.exit(0);
+    });
   };
   process.on('SIGINT', shutdown);
   process.on('SIGTERM', shutdown);
