@@ -97,7 +97,11 @@ class KillSwitchController:
         audit: Optional[AuditTrail] = None,
     ) -> None:
         self._explicit_path = state_file
-        self._audit = audit or audit_trail
+        self._audit = audit or (
+            AuditTrail(db_path=Path(state_file).parent / "audit_chain.db")
+            if state_file is not None
+            else audit_trail
+        )
         self._lock = threading.RLock()
         self._engage_handlers: List[Callable[[Dict[str, Any]], Dict[str, Any]]] = []
 

@@ -111,7 +111,11 @@ class DeploymentManager(
         self._instruments = instruments or instrument_index
         self._risk = risk_mgr or risk_limit_manager
         self._kill_switch = kill_switch or kill_switch_controller
-        self._audit = audit or audit_trail
+        self._audit = audit or (
+            AuditTrail(db_path=self._db_path.parent / "audit_chain.db")
+            if db_path is not None
+            else audit_trail
+        )
         self._selections = selection_store or SelectionStore()
         self._oms = oms or (
             OrderManagementSystem(db_path=self._db_path.parent / "oms.db", audit=self._audit)

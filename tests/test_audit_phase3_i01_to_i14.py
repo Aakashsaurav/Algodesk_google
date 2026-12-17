@@ -637,6 +637,27 @@ class TestPhase3AuditI01ToI14(unittest.TestCase):
             self.assertEqual(recovered["status"], "INTERRUPTED")
             self.assertTrue(bool(recovered.get("error")))
 
+    def test_audit_ledger_isolated_for_custom_paths(self) -> None:
+        from core.audit import audit_trail
+        from core.preflight import KillSwitchController
+
+        before_total = audit_trail.verify_chain()["total_events"]
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            oms = OrderManagementSystem(db_path=root / "oms.db")
+            dep = DeploymentManager(db_path=root / "dep.db")
+            risk = RiskLimitManager(limits_file=root / "risk_limits.json")
+            ks = KillSwitchController(state_file=root / "ks.json")
+            for mgr in (oms, dep, risk, ks):
+                self.assertIsNot(mgr._audit, audit_trail)
+                self.assertEqual(mgr._audit.db_path.resolve(), (root / "audit_chain.db").resolve())
+
+            risk.save_limits({"total_capital_inr": 250000.0})
+            dep.deploy(name="Isolated Test", strategy_id="ema_crossover", symbols=["INFY"], start_worker=False)
+
+        after_total = audit_trail.verify_chain()["total_events"]
+        self.assertEqual(before_total, after_total)
+
 
 if __name__ == "__main__":
     unittest.main()

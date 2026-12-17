@@ -904,7 +904,11 @@ class HotStandbyFeedManager:
         broker_ws: Optional[BrokerWebSocketHub] = None,
     ) -> None:
         self._lock = threading.RLock()
-        self._audit = audit or audit_trail
+        self._audit = audit or (
+            AuditTrail(db_path=Path(watchlist_file).parent / "audit_chain.db")
+            if watchlist_file is not None
+            else audit_trail
+        )
         self._using_custom_fetchers = fetchers is not None
         self._fetchers = fetchers or dict(_DEFAULT_FETCHERS)
         self._watchlist_file = watchlist_file or (config.DATA_DIR / "watchlist.json")

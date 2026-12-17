@@ -711,7 +711,11 @@ class OrderManagementSystem:
         manual_intervention_sec: float = 300.0,
     ) -> None:
         self._explicit_db_path = db_path
-        self._audit = audit or audit_trail
+        self._audit = audit or (
+            AuditTrail(db_path=Path(db_path).parent / "audit_chain.db")
+            if db_path is not None
+            else audit_trail
+        )
         self._notifier = notifier or telegram_notifier
         self._stale_unmatched_sec = max(1.0, float(stale_unmatched_sec))
         self._manual_intervention_sec = max(self._stale_unmatched_sec, float(manual_intervention_sec))

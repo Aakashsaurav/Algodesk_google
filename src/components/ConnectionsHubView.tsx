@@ -15,10 +15,98 @@ import {
   getLedColorClass,
   getStatusLabel,
   ROADMAP_PHASES,
+  type AuditEvent,
   type LiveStatusPayload,
   type OverviewPayload,
   type PreflightPayload,
 } from '../types/brokerHub';
+
+function formatAuditDetail(ev: AuditEvent): string {
+  const p = ev.payload ?? {};
+  const et = String(ev.event_type || '').toUpperCase();
+
+  if (
+    et === 'OMS_ORDER_FILL_DELTA' ||
+    et === 'OMS_LATE_FILL_DETECTED' ||
+    et === 'OMS_CANCEL_RACE_FILL'
+  ) {
+    const side = String(p.side || '').trim().toUpperCase();
+    const qtyNum = Number(p.delta_qty ?? p.filled_total ?? p.order_qty);
+    const symbol = String(p.symbol || p.trading_symbol || '').trim();
+    const priceNum = Number(p.fill_price);
+    const filledTotal = Number(p.filled_total);
+    const orderQty = Number(p.order_qty);
+    const qtyText = Number.isFinite(qtyNum) && qtyNum > 0 ? String(qtyNum) : '';
+    const priceText =
+      Number.isFinite(priceNum) && priceNum > 0
+        ? `₹${priceNum.toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`
+        : '';
+    const partialText =
+      Number.isFinite(filledTotal) &&
+      Number.isFinite(orderQty) &&
+      orderQty > 0 &&
+      filledTotal < orderQty
+        ? ` (${filledTotal}/${orderQty})`
+        : '';
+    const head = [side, qtyText, symbol].filter(Boolean).join(' ');
+    if (head && priceText) {
+      return `${head} @ ${priceText}${partialText}`;
+    }
+    if (head) {
+      return `${head}${partialText}`;
+    }
+  }
+
+  if (et === 'PROTECTIVE_STOP_PLACED') {
+    const symbol = String(p.symbol || '').trim();
+    const qtyNum = Number(p.qty);
+    const trig = Number(p.trigger_price);
+    if (symbol && Number.isFinite(trig) && trig > 0) {
+      const qtyPart = Number.isFinite(qtyNum) && qtyNum > 0 ? `${qtyNum} ` : '';
+      return `SL ${qtyPart}${symbol} @ ₹${trig.toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+    }
+  }
+
+  if (et === 'STRATEGY_DEPLOYED') {
+    const name = String(p.name || p.strategy_id || '').trim();
+    const syms = Array.isArray(p.symbols) ? p.symbols.map((s) => String(s)).join(', ') : '';
+    const mode = String(p.exec_mode || '').trim();
+    if (name) {
+      return [name, syms ? `(${syms})` : '', mode ? `[${mode}]` : ''].filter(Boolean).join(' ');
+    }
+  }
+
+  if (et === 'PRETRADE_RISK_BLOCKED') {
+    const side = String(p.side || '').trim().toUpperCase();
+    const symbol = String(p.symbol || '').trim();
+    const reasons = Array.isArray(p.reasons) ? p.reasons : [];
+    const firstReason = reasons.length > 0 ? String(reasons[0]) : '';
+    const head = [side, symbol].filter(Boolean).join(' ');
+    if (head || firstReason) {
+      return [head, firstReason].filter(Boolean).join(' — ');
+    }
+  }
+
+  if (et === 'PREFLIGHT_CHECK') {
+    const broker = String(p.trading_broker || '').trim().toUpperCase();
+    const passed = p.passed_count;
+    const total = p.total_count;
+    if (broker && passed !== undefined && total !== undefined) {
+      return `${broker} (${String(passed)}/${String(total)} passed)`;
+    }
+  }
+
+  const reason = p.reason ? String(p.reason) : '';
+  const symbol = String(p.symbol || p.trading_symbol || '').trim();
+  const side = String(p.side || '').trim().toUpperCase();
+  if (reason && (side || symbol)) {
+    return `${[side, symbol].filter(Boolean).join(' ')} — ${reason}`;
+  }
+
+  return String(
+    p.reason || p.trading_broker || p.trading_symbol || p.symbol || '—'
+  );
+}
 
 interface ConnectionsHubViewProps {
   overview: OverviewPayload | null;
@@ -959,7 +1047,7 @@ export function ConnectionsHubView({
                       <td className="py-2 pr-4 font-semibold text-slate-100">{ev.event_type}</td>
                       <td className="py-2 pr-4 text-slate-400">{ev.actor}</td>
                       <td className="py-2 pr-4 font-sans text-slate-300">
-                        {String(ev.payload.reason || ev.payload.trading_broker || ev.payload.trading_symbol || '—')}
+                        {formatAuditDetail(ev)}
                       </td>
                       <td className="py-2 text-right text-sky-400">{ev.chain_hash.slice(0, 16)}…</td>
                     </tr>

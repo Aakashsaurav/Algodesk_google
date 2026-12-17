@@ -40,7 +40,11 @@ class RiskLimitManager:
         kill_switch: Optional[KillSwitchController] = None,
     ) -> None:
         self._explicit_path = limits_file
-        self._audit = audit or audit_trail
+        self._audit = audit or (
+            AuditTrail(db_path=Path(limits_file).parent / "audit_chain.db")
+            if limits_file is not None
+            else audit_trail
+        )
         self._kill_switch = kill_switch or kill_switch_controller
         self._lock = threading.RLock()
         self._entry_timestamps: Deque[float] = deque(maxlen=512)
