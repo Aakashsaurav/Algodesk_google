@@ -441,6 +441,97 @@ class TestIntradayPartialDailyBarsAndPortfolioErrors(unittest.TestCase):
             self.assertEqual(res["errors"][0]["symbol"], "BROKEN")
             self.assertTrue(any("BROKEN" in w for w in (res.get("warnings") or [])))
 
+    def test_double_adjusted_hdfcbank_detected_and_auto_healed_on_startup(self) -> None:
+        from core.historical.adjustments.corporate_actions import (
+            UnadjustedCorporateActionError,
+            enforce_corporate_action_guard,
+        )
+
+        # 1) Guard catches double-adjusted 491 -> 973.4 jump even when 2025-08-26 Bonus 1:1 is recorded
+        corrupted_rows = [
+            {"trade_date": "2025-08-25", "ts_ist": "2025-08-25T00:00:00+05:30", "open": 490.05, "high": 494.35, "low": 489.25, "close": 491.0, "volume": 35_036_088},
+            {"trade_date": "2025-08-26", "ts_ist": "2025-08-26T00:00:00+05:30", "open": 979.5, "high": 985.7, "low": 968.0, "close": 973.4, "volume": 16_917_731},
+        ]
+        actions = [{"ex_date": "2025-08-26", "action_type": "bonus", "ratio": 2.0, "adjustment_factor": 0.5}]
+        with self.assertRaises(UnadjustedCorporateActionError) as ctx:
+            enforce_corporate_action_guard(
+                corrupted_rows,
+                actions,
+                adjustment_mode="split_adjusted",
+                symbol="HDFCBANK",
+                exchange="NSE",
+            )
+        self.assertIn("double-adjustment", str(ctx.exception).lower())
+
+        # Clean smooth 982 -> 973.4 series passes with no error
+        clean_rows = [
+            {"trade_date": "2025-08-25", "ts_ist": "2025-08-25T00:00:00+05:30", "open": 980.1, "high": 988.7, "low": 978.5, "close": 982.0, "volume": 17_518_044},
+            {"trade_date": "2025-08-26", "ts_ist": "2025-08-26T00:00:00+05:30", "open": 979.5, "high": 985.7, "low": 968.0, "close": 973.4, "volume": 16_917_731},
+        ]
+        report_clean = enforce_corporate_action_guard(
+            clean_rows,
+            actions,
+            adjustment_mode="split_adjusted",
+            symbol="HDFCBANK",
+            exchange="NSE",
+        )
+        self.assertFalse(report_clean["has_unadjusted_discontinuity"])
+
+        # 2) Simulate legacy pre-migration DB having corrupted HDFCBANK & clean TCS caches
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "ohlcv.db"
+            h_seed = HistoricalDataManager(db_path=db_path)
+            with h_seed._connect() as conn:
+                # Reset migration marker to simulate upgrading an existing local DB
+                conn.execute("DELETE FROM schema_migrations WHERE migration_id = 'heal_double_adjusted_provider_cache_v1'")
+                conn.execute(
+                    """
+                    INSERT OR REPLACE INTO corporate_actions
+                    (symbol, exchange, ex_date, action_type, ratio, adjustment_factor, dividend_amount, purpose, source, metadata_json, updated_at)
+                    VALUES ('HDFCBANK', 'NSE', '2025-08-26', 'bonus', 2.0, 0.5, 0.0, 'Bonus 1:1', 'nse_mcp', '{}', '2026-12-10T00:00:00+05:30')
+                    """
+                )
+                conn.executemany(
+                    """
+                    INSERT OR REPLACE INTO candles_adjusted
+                    (instrument_id, symbol, exchange, timeframe, provider, adjustment_mode, ts_ist, trade_date, open, high, low, close, volume, oi, source)
+                    VALUES (?, ?, 'NSE', '1day', 'upstox', 'split_adjusted', ?, ?, ?, ?, ?, ?, ?, 0, 'upstox')
+                    """,
+                    [
+                        ("NSE:HDFCBANK", "HDFCBANK", "2025-08-25T00:00:00+05:30", "2025-08-25", 490.05, 494.35, 489.25, 491.0, 35_036_088),
+                        ("NSE:HDFCBANK", "HDFCBANK", "2025-08-26T00:00:00+05:30", "2025-08-26", 979.5, 985.7, 968.0, 973.4, 16_917_731),
+                        ("NSE:TCS", "TCS", "2025-08-25T00:00:00+05:30", "2025-08-25", 3400.0, 3420.0, 3380.0, 3410.0, 2_000_000),
+                        ("NSE:TCS", "TCS", "2025-08-26T00:00:00+05:30", "2025-08-26", 3415.0, 3435.0, 3400.0, 3425.0, 2_100_000),
+                    ],
+                )
+                conn.executemany(
+                    """
+                    INSERT OR REPLACE INTO asset_data_history
+                    (instrument_id, symbol, exchange, timeframe, provider, adjustment_mode, provider_adjusted,
+                     start_date, end_date, missing_dates_json, verified_holidays_json, parquet_months_json, row_count, storage_backend, last_synced_at)
+                    VALUES (?, ?, 'NSE', '1day', 'upstox', 'split_adjusted', 1, '2025-08-25', '2025-08-26', '[]', '[]', '[]', 2, 'sqlite', '2026-12-10T00:00:00+05:30')
+                    """,
+                    [
+                        ("NSE:HDFCBANK", "HDFCBANK"),
+                        ("NSE:TCS", "TCS"),
+                    ],
+                )
+                conn.commit()
+
+            # Opening a fresh HistoricalDataManager runs migration & heals HDFCBANK without touching TCS
+            h_healed = HistoricalDataManager(db_path=db_path)
+            self.assertIsNone(
+                h_healed.get_asset_history("HDFCBANK", "NSE", "1day", provider="upstox", adjustment_mode="split_adjusted")
+            )
+            self.assertIsNotNone(
+                h_healed.get_asset_history("TCS", "NSE", "1day", provider="upstox", adjustment_mode="split_adjusted")
+            )
+            hdfc_after = h_healed.get_records(
+                symbol="HDFCBANK", exchange="NSE", timeframe="1day",
+                provider="upstox", adjustment_mode="split_adjusted", view="full",
+            )
+            self.assertEqual(hdfc_after["total_rows"], 0)
+
 
 if __name__ == "__main__":
     unittest.main()

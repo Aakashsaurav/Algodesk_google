@@ -41,6 +41,7 @@ from datetime import date, datetime, timedelta
 from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
 
 from config import IST_TZ
+from core.api_usage import corporate_action_api_context, install_outbound_api_hooks
 
 logger = logging.getLogger(__name__)
 
@@ -311,9 +312,12 @@ def fetch_nse_mcp_corporate_actions(
         },
         method="POST",
     )
+    if not _is_test_runtime():
+        install_outbound_api_hooks()
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            raw_bytes = resp.read(MAX_RESPONSE_BYTES + 1)
+        with corporate_action_api_context():
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                raw_bytes = resp.read(MAX_RESPONSE_BYTES + 1)
             if len(raw_bytes) > MAX_RESPONSE_BYTES:
                 return {
                     "ok": False,
@@ -465,28 +469,31 @@ def fetch_nse_web_corporate_actions(
         "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
         "Accept-Language": "en-US,en;q=0.9",
     }
+    if not _is_test_runtime():
+        install_outbound_api_hooks()
     try:
-        opener.open(urllib.request.Request(NSE_WEB_HOME_URL, headers=base_headers), timeout=timeout).close()
-        params = urllib.parse.urlencode(
-            {
-                "index": "equities",
-                "symbol": clean_sym,
-                "from_date": start_d.strftime("%d-%m-%Y"),
-                "to_date": end_d.strftime("%d-%m-%Y"),
-            }
-        )
-        api_headers = dict(base_headers)
-        api_headers["Accept"] = "application/json, text/plain, */*"
-        api_headers["Referer"] = "https://www.nseindia.com/companies-listing/corporate-filings-actions"
-        api_headers["X-Requested-With"] = "XMLHttpRequest"
-        with opener.open(
-            urllib.request.Request(f"{NSE_WEB_CORP_ACTIONS_URL}?{params}", headers=api_headers),
-            timeout=timeout,
-        ) as resp:
-            raw_bytes = resp.read(MAX_RESPONSE_BYTES + 1)
-            if len(raw_bytes) > MAX_RESPONSE_BYTES:
-                raise RuntimeError("NSE web response exceeded max size.")
-            payload = json.loads(raw_bytes.decode("utf-8"))
+        with corporate_action_api_context():
+            opener.open(urllib.request.Request(NSE_WEB_HOME_URL, headers=base_headers), timeout=timeout).close()
+            params = urllib.parse.urlencode(
+                {
+                    "index": "equities",
+                    "symbol": clean_sym,
+                    "from_date": start_d.strftime("%d-%m-%Y"),
+                    "to_date": end_d.strftime("%d-%m-%Y"),
+                }
+            )
+            api_headers = dict(base_headers)
+            api_headers["Accept"] = "application/json, text/plain, */*"
+            api_headers["Referer"] = "https://www.nseindia.com/companies-listing/corporate-filings-actions"
+            api_headers["X-Requested-With"] = "XMLHttpRequest"
+            with opener.open(
+                urllib.request.Request(f"{NSE_WEB_CORP_ACTIONS_URL}?{params}", headers=api_headers),
+                timeout=timeout,
+            ) as resp:
+                raw_bytes = resp.read(MAX_RESPONSE_BYTES + 1)
+                if len(raw_bytes) > MAX_RESPONSE_BYTES:
+                    raise RuntimeError("NSE web response exceeded max size.")
+                payload = json.loads(raw_bytes.decode("utf-8"))
     except Exception as exc:
         return {
             "ok": False,
@@ -554,10 +561,13 @@ def fetch_yahoo_corporate_actions(
         headers={"User-Agent": "Mozilla/5.0 AlgoDesk/3.0", "Accept": "application/json"},
         method="GET",
     )
+    if not _is_test_runtime():
+        install_outbound_api_hooks()
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            raw_bytes = resp.read(MAX_RESPONSE_BYTES + 1)
-            payload = json.loads(raw_bytes.decode("utf-8"))
+        with corporate_action_api_context():
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                raw_bytes = resp.read(MAX_RESPONSE_BYTES + 1)
+                payload = json.loads(raw_bytes.decode("utf-8"))
     except Exception as exc:
         return {
             "ok": False,

@@ -563,7 +563,249 @@ class HistoricalStorageMixin:
             "CREATE INDEX IF NOT EXISTS idx_candles_adj_lookup "
             "ON candles_adjusted (symbol, exchange, timeframe, provider, adjustment_mode, trade_date);"
         )
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS schema_migrations (
+                migration_id TEXT PRIMARY KEY,
+                applied_at TEXT NOT NULL
+            );
+            """
+        )
+        self._run_schema_migrations(conn)
         conn.commit()
+
+    def _run_schema_migrations(self, conn: sqlite3.Connection) -> None:
+        """Execute one-time idempotent data-repair migrations."""
+        mig_id = "heal_double_adjusted_provider_cache_v1"
+        row = conn.execute(
+            "SELECT 1 FROM schema_migrations WHERE migration_id = ?",
+            (mig_id,),
+        ).fetchone()
+        if row is None:
+            healed = self._migrate_heal_double_adjusted_caches(conn)
+            if healed > 0:
+                logger.warning(
+                    "Migration %s purged %d corrupted provider-adjusted OHLCV cache(s) for clean re-sync.",
+                    mig_id,
+                    healed,
+                )
+            conn.execute(
+                "INSERT OR REPLACE INTO schema_migrations (migration_id, applied_at) VALUES (?, ?)",
+                (mig_id, self._now_ist().isoformat(timespec="seconds")),
+            )
+
+    def _migrate_heal_double_adjusted_caches(self, conn: sqlite3.Connection) -> int:
+        """
+        Detect and purge pre-fix double-adjusted (or unadjusted split cliff) caches in
+        `candles_adjusted`, Parquet adjusted files, and `asset_data_history` for
+        already-adjusted providers (upstox, zerodha, yfinance).
+        Leaves clean caches (e.g., smooth 982 -> 973.4 series) and raw `candles` untouched.
+        """
+        prov_set = ("upstox", "zerodha", "yfinance")
+        adj_set = ("split_adjusted", "total_return")
+        candidates: Set[Tuple[str, str, str, str, str]] = set()
+
+        for tbl in ("asset_data_history", "candles_adjusted"):
+            rows = conn.execute(
+                f"""
+                SELECT DISTINCT UPPER(symbol) AS sym, UPPER(exchange) AS exch,
+                       LOWER(timeframe) AS tf, LOWER(provider) AS prov,
+                       LOWER(adjustment_mode) AS adj
+                FROM {tbl}
+                WHERE LOWER(provider) IN ('upstox', 'zerodha', 'yfinance')
+                  AND LOWER(adjustment_mode) IN ('split_adjusted', 'total_return')
+                """
+            ).fetchall()
+            for r in rows:
+                candidates.add((str(r["sym"]), str(r["exch"]), str(r["tf"]), str(r["prov"]), str(r["adj"])))
+
+        if not candidates:
+            return 0
+
+        ca_rows = conn.execute(
+            """
+            SELECT UPPER(symbol) AS sym, UPPER(exchange) AS exch, ex_date, ratio
+            FROM corporate_actions
+            WHERE LOWER(action_type) IN ('split', 'bonus') AND ratio > 1.05
+            ORDER BY ex_date ASC
+            """
+        ).fetchall()
+        actions_by_sym: Dict[Tuple[str, str], List[Tuple[str, float]]] = {}
+        for r in ca_rows:
+            actions_by_sym.setdefault((str(r["sym"]), str(r["exch"])), []).append(
+                (str(r["ex_date"])[:10], float(r["ratio"]))
+            )
+
+        def _collapse_daily(raw_bar_rows: Iterable[Dict[str, Any]]) -> List[Tuple[str, float, float]]:
+            by_d: Dict[str, List[float]] = {}
+            for b in raw_bar_rows:
+                td = str(b.get("trade_date") or b.get("ts_ist") or "")[:10]
+                if not td:
+                    continue
+                c_val = float(b.get("close", 0.0) or 0.0)
+                v_val = float(b.get("volume", 0.0) or 0.0)
+                if td not in by_d:
+                    by_d[td] = [c_val, v_val]
+                else:
+                    by_d[td][0] = c_val
+                    by_d[td][1] += v_val
+            return [(td, vals[0], vals[1]) for td, vals in sorted(by_d.items())]
+
+        def _has_corrupted_jump(
+            daily_bars: List[Tuple[str, float, float]],
+            sym_actions: List[Tuple[str, float]],
+        ) -> bool:
+            if len(daily_bars) < 2:
+                return False
+            # 1) Check each recorded split/bonus ex_date against adjacent bars
+            for ex_iso, ratio in sym_actions:
+                try:
+                    ex_d = date.fromisoformat(ex_iso)
+                except ValueError:
+                    continue
+                for idx in range(1, len(daily_bars)):
+                    td, c, v = daily_bars[idx]
+                    if td < ex_iso:
+                        continue
+                    try:
+                        bar_d = date.fromisoformat(td)
+                    except ValueError:
+                        break
+                    if (bar_d - ex_d).days > 10:
+                        break
+                    _, pc, pv = daily_bars[idx - 1]
+                    if pc <= 0 or c <= 0:
+                        break
+                    p_rat = c / pc
+                    v_rat = (v / pv) if (pv > 0 and v > 0) else 0.0
+                    # Double-adjusted jump UP (e.g. 491 -> 973.4 for 2x bonus)
+                    if p_rat >= max(1.35, 0.70 * ratio) and abs(p_rat - ratio) / ratio <= 0.35:
+                        return True
+                    # Still-unadjusted split cliff DOWN (e.g. 1/ratio)
+                    exp_unadj = 1.0 / ratio
+                    if p_rat <= min(0.85, 1.35 * exp_unadj) and abs(p_rat - exp_unadj) / exp_unadj <= 0.30:
+                        return True
+                    # Inverse volume×price signature right on ex_date
+                    if v_rat > 0 and 0.55 <= (p_rat * v_rat) <= 1.85:
+                        if (p_rat >= 1.30 and v_rat <= 0.75) or (p_rat <= 0.75 and v_rat >= 1.30):
+                            return True
+                    break
+
+            # 2) Fallback: scan all consecutive bars for extreme inverse volume×price discontinuity
+            for idx in range(1, len(daily_bars)):
+                _, pc, pv = daily_bars[idx - 1]
+                _, c, v = daily_bars[idx]
+                if pc <= 0 or c <= 0 or pv <= 0 or v <= 0:
+                    continue
+                p_rat = c / pc
+                v_rat = v / pv
+                turnover = p_rat * v_rat
+                if 0.60 <= turnover <= 1.70:
+                    if (p_rat >= 1.65 and v_rat <= 0.65) or (p_rat <= 0.60 and v_rat >= 1.50):
+                        return True
+            return False
+
+        purged = 0
+        parquet_avail = self._parquet_available()
+        for sym, exch, tf, prov, adj in sorted(candidates):
+            if prov not in prov_set or adj not in adj_set:
+                continue
+            sym_actions = actions_by_sym.get((sym, exch), [])
+            corrupted = False
+
+            if tf == "1minute":
+                # Only scan windows around recorded split/bonus ex_dates to keep 1m migration fast
+                for ex_iso, _ in sym_actions:
+                    try:
+                        ex_d = date.fromisoformat(ex_iso)
+                    except ValueError:
+                        continue
+                    w_start = (ex_d - timedelta(days=10)).isoformat()
+                    w_end = (ex_d + timedelta(days=10)).isoformat()
+                    sql_rows = conn.execute(
+                        """
+                        SELECT trade_date, close, volume FROM candles_adjusted
+                        WHERE symbol = ? AND exchange = ? AND timeframe = ? AND provider = ? AND adjustment_mode = ?
+                          AND trade_date >= ? AND trade_date <= ?
+                        ORDER BY ts_ist ASC
+                        """,
+                        (sym, exch, tf, prov, adj, w_start, w_end),
+                    ).fetchall()
+                    bar_dicts: List[Dict[str, Any]] = [dict(r) for r in sql_rows]
+                    if not bar_dicts and parquet_avail:
+                        m_dir = self._parquet_monthly_dir(sym, exch, provider=prov, adjustment_mode=adj)
+                        if m_dir.exists():
+                            for mk in _month_keys_in_range(w_start, w_end) or []:
+                                mf = m_dir / f"{mk}.parquet"
+                                if mf.exists():
+                                    for r in self._parquet_io.read_rows(mf):
+                                        td_s = str(r.get("trade_date") or "")[:10]
+                                        if w_start <= td_s <= w_end:
+                                            bar_dicts.append(r)
+                    if _has_corrupted_jump(_collapse_daily(bar_dicts), sym_actions):
+                        corrupted = True
+                        break
+            else:
+                sql_rows = conn.execute(
+                    """
+                    SELECT trade_date, close, volume FROM candles_adjusted
+                    WHERE symbol = ? AND exchange = ? AND timeframe = ? AND provider = ? AND adjustment_mode = ?
+                    ORDER BY ts_ist ASC
+                    """,
+                    (sym, exch, tf, prov, adj),
+                ).fetchall()
+                bar_dicts = [dict(r) for r in sql_rows]
+                if not bar_dicts and parquet_avail:
+                    p_file = self._parquet_file(sym, exch, tf, provider=prov, adjustment_mode=adj)
+                    if p_file.exists():
+                        bar_dicts = self._parquet_io.read_rows(p_file)
+                if _has_corrupted_jump(_collapse_daily(bar_dicts), sym_actions):
+                    corrupted = True
+
+            if not corrupted:
+                continue
+
+            conn.execute(
+                "DELETE FROM candles_adjusted WHERE symbol = ? AND exchange = ? AND timeframe = ? AND provider = ? AND adjustment_mode = ?",
+                (sym, exch, tf, prov, adj),
+            )
+            conn.execute(
+                "DELETE FROM asset_data_history WHERE symbol = ? AND exchange = ? AND timeframe = ? AND provider = ? AND adjustment_mode = ?",
+                (sym, exch, tf, prov, adj),
+            )
+            has_raw_sql = conn.execute(
+                "SELECT 1 FROM candles WHERE symbol = ? AND exchange = ? AND timeframe = ? AND provider = ? LIMIT 1",
+                (sym, exch, tf, prov),
+            ).fetchone()
+            has_other_hist = conn.execute(
+                "SELECT 1 FROM asset_data_history WHERE symbol = ? AND exchange = ? AND timeframe = ? AND provider = ? LIMIT 1",
+                (sym, exch, tf, prov),
+            ).fetchone()
+            if has_raw_sql is None and has_other_hist is None:
+                conn.execute(
+                    "DELETE FROM dataset_catalog WHERE symbol = ? AND exchange = ? AND timeframe = ? AND provider = ?",
+                    (sym, exch, tf, prov),
+                )
+
+            if self.parquet_dir.exists():
+                if tf == "1minute":
+                    m_dir = self._parquet_monthly_dir(sym, exch, provider=prov, adjustment_mode=adj)
+                    if m_dir.exists():
+                        for pf in m_dir.glob("*.parquet"):
+                            try:
+                                pf.unlink()
+                            except OSError:
+                                pass
+                else:
+                    p_file = self._parquet_file(sym, exch, tf, provider=prov, adjustment_mode=adj)
+                    if p_file.exists():
+                        try:
+                            p_file.unlink()
+                        except OSError:
+                            pass
+            purged += 1
+
+        return purged
 
     def _row_to_history_dict(self, row: sqlite3.Row) -> Dict[str, Any]:
         try:

@@ -82,7 +82,7 @@ KNOWN_PROVIDERS: Tuple[ProviderSpec, ...] = (
         id="nse_india",
         name="NSE India",
         category="Exchange / Data",
-        host_suffixes=("nseindia.com",),
+        host_suffixes=("nseindia.com", "nseindia.in"),
         always_visible=True,
     ),
     ProviderSpec(
@@ -204,6 +204,40 @@ def classify_third_party_host(raw_host: str) -> Optional[Tuple[str, str, str]]:
     return clean_id, domain, "Third-Party"
 
 
+from contextlib import contextmanager
+
+
+_CA_CONTEXT_TL = threading.local()
+
+
+@contextmanager
+def corporate_action_api_context():
+    """Tag outbound HTTP calls made inside this block as corporate-action API calls."""
+    prev = getattr(_CA_CONTEXT_TL, "depth", 0)
+    _CA_CONTEXT_TL.depth = prev + 1
+    try:
+        yield
+    finally:
+        _CA_CONTEXT_TL.depth = prev
+
+
+def _in_corporate_action_context() -> bool:
+    return bool(getattr(_CA_CONTEXT_TL, "depth", 0) > 0)
+
+
+def is_corporate_action_request(raw_host: str, raw_path: str = "/") -> bool:
+    """Return True if an outbound call targets a corporate-actions endpoint or runs inside corporate_action_api_context."""
+    if _in_corporate_action_context():
+        return True
+    host = _normalize_host(raw_host)
+    p_low = str(raw_path or "").strip().lower()
+    if host == "nseindia.in" or host.endswith(".nseindia.in"):
+        return True
+    if "/bhavcopy/cm/mcp" in p_low or "corporates-corporateactions" in p_low:
+        return True
+    return False
+
+
 def _ist_day_for_epoch(ts_epoch: float) -> str:
     return datetime.fromtimestamp(ts_epoch, tz=IST_TZ).strftime("%Y-%m-%d")
 
@@ -245,6 +279,10 @@ class OutboundApiUsageTracker:
         self._ts_1h: Dict[str, Deque[float]] = {}
         self._day_counts: Dict[str, int] = {}
         self._last_call: Dict[str, Dict[str, Any]] = {}
+        self._ca_ts_1m: Dict[str, Deque[float]] = {}
+        self._ca_ts_1h: Dict[str, Deque[float]] = {}
+        self._ca_day_counts: Dict[str, int] = {}
+        self._ca_last_call: Optional[Dict[str, Any]] = None
         self._current_day_ist: str = _ist_day_for_epoch(self._now())
         self._last_prune_ts: float = 0.0
         self._loaded_from_db: bool = False
@@ -277,10 +315,28 @@ class OutboundApiUsageTracker:
                     category TEXT NOT NULL,
                     host TEXT NOT NULL,
                     method TEXT NOT NULL,
-                    path TEXT NOT NULL
+                    path TEXT NOT NULL,
+                    is_corporate_action INTEGER NOT NULL DEFAULT 0
                 )
                 """
             )
+            cols = {
+                str(r[1])
+                for r in conn.execute("PRAGMA table_info(outbound_api_calls)").fetchall()
+            }
+            if "is_corporate_action" not in cols:
+                conn.execute(
+                    "ALTER TABLE outbound_api_calls ADD COLUMN is_corporate_action INTEGER NOT NULL DEFAULT 0;"
+                )
+                conn.execute(
+                    """
+                    UPDATE outbound_api_calls
+                    SET is_corporate_action = 1
+                    WHERE LOWER(host) LIKE '%nseindia.in'
+                       OR LOWER(path) LIKE '%/bhavcopy/cm/mcp%'
+                       OR LOWER(path) LIKE '%corporates-corporateactions%'
+                    """
+                )
             conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_outbound_api_ts ON outbound_api_calls (ts_epoch)"
             )
@@ -309,30 +365,48 @@ class OutboundApiUsageTracker:
         try:
             rows = conn.execute(
                 """
-                SELECT ts_epoch, day_ist, provider_id, provider_name, category, host, method, path
+                SELECT ts_epoch, day_ist, provider_id, provider_name, category, host, method, path,
+                       COALESCE(is_corporate_action, 0) AS is_ca
                 FROM outbound_api_calls
                 WHERE day_ist = ? OR ts_epoch > ?
                 ORDER BY ts_epoch ASC
                 """,
                 (today, cutoff_1h),
             ).fetchall()
-            for ts_ep, day_ist, pid, pname, cat, host, method, path in rows:
+            for ts_ep, day_ist, pid, pname, cat, host, method, path, is_ca in rows:
                 ts_f = float(ts_ep)
+                is_ca_flag = bool(is_ca) or is_corporate_action_request(str(host), str(path))
+                # Normalize legacy unclassified mcp.nseindia.in rows into nse_india
+                if pid == "nseindia_in" or str(host).lower().endswith("nseindia.in"):
+                    pid = "nse_india"
+                    pname = "NSE India"
+                    cat = "Exchange / Data"
                 if pid not in self._meta:
                     self._meta[pid] = {"id": pid, "name": pname, "category": cat}
                 if ts_f > cutoff_1h:
                     self._ts_1h.setdefault(pid, deque()).append(ts_f)
+                    if is_ca_flag:
+                        self._ca_ts_1h.setdefault(pid, deque()).append(ts_f)
                 if ts_f > cutoff_1m:
                     self._ts_1m.setdefault(pid, deque()).append(ts_f)
+                    if is_ca_flag:
+                        self._ca_ts_1m.setdefault(pid, deque()).append(ts_f)
                 if day_ist == today:
                     self._day_counts[pid] = self._day_counts.get(pid, 0) + 1
-                self._last_call[pid] = {
+                    if is_ca_flag:
+                        self._ca_day_counts[pid] = self._ca_day_counts.get(pid, 0) + 1
+                call_info = {
                     "ts_epoch": ts_f,
                     "ts_ist": datetime.fromtimestamp(ts_f, tz=IST_TZ).isoformat(timespec="seconds"),
                     "host": host,
                     "method": method,
                     "path": path,
+                    "provider_id": pid,
+                    "provider_name": pname,
                 }
+                self._last_call[pid] = call_info
+                if is_ca_flag:
+                    self._ca_last_call = call_info
             # Prune expired rows from older days beyond the 1h rolling window
             conn.execute(
                 "DELETE FROM outbound_api_calls WHERE day_ist < ? AND ts_epoch <= ?",
@@ -351,14 +425,21 @@ class OutboundApiUsageTracker:
         if today != self._current_day_ist:
             self._current_day_ist = today
             self._day_counts.clear()
+            self._ca_day_counts.clear()
 
         cutoff_1m = now - WINDOW_1M_SEC
         for q in self._ts_1m.values():
             while q and q[0] <= cutoff_1m:
                 q.popleft()
+        for q in self._ca_ts_1m.values():
+            while q and q[0] <= cutoff_1m:
+                q.popleft()
 
         cutoff_1h = now - WINDOW_1H_SEC
         for q in self._ts_1h.values():
+            while q and q[0] <= cutoff_1h:
+                q.popleft()
+        for q in self._ca_ts_1h.values():
             while q and q[0] <= cutoff_1h:
                 q.popleft()
 
@@ -386,6 +467,7 @@ class OutboundApiUsageTracker:
         provider_name: Optional[str] = None,
         category: Optional[str] = None,
         ts_epoch: Optional[float] = None,
+        is_corporate_action: Optional[bool] = None,
     ) -> bool:
         """
         Record a single outbound third-party API call.
@@ -406,6 +488,11 @@ class OutboundApiUsageTracker:
         now = float(ts_epoch) if ts_epoch is not None else self._now()
         today = _ist_day_for_epoch(now)
         clean_method = (method or "GET").strip().upper()[:12] or "GET"
+        is_ca = (
+            bool(is_corporate_action)
+            if is_corporate_action is not None
+            else is_corporate_action_request(norm_host, path)
+        )
         clean_path = sanitize_path(path)
 
         with self._lock:
@@ -415,18 +502,29 @@ class OutboundApiUsageTracker:
 
             if now > self._now() - WINDOW_1M_SEC or ts_epoch is None:
                 self._ts_1m.setdefault(pid, deque()).append(now)
+                if is_ca:
+                    self._ca_ts_1m.setdefault(pid, deque()).append(now)
             if now > self._now() - WINDOW_1H_SEC or ts_epoch is None:
                 self._ts_1h.setdefault(pid, deque()).append(now)
+                if is_ca:
+                    self._ca_ts_1h.setdefault(pid, deque()).append(now)
             if today == self._current_day_ist:
                 self._day_counts[pid] = self._day_counts.get(pid, 0) + 1
+                if is_ca:
+                    self._ca_day_counts[pid] = self._ca_day_counts.get(pid, 0) + 1
 
-            self._last_call[pid] = {
+            call_info = {
                 "ts_epoch": now,
                 "ts_ist": datetime.fromtimestamp(now, tz=IST_TZ).isoformat(timespec="seconds"),
                 "host": norm_host,
                 "method": clean_method,
                 "path": clean_path,
+                "provider_id": pid,
+                "provider_name": pname,
             }
+            self._last_call[pid] = call_info
+            if is_ca:
+                self._ca_last_call = call_info
 
             conn = self._ensure_db_locked()
             if conn is not None:
@@ -434,10 +532,10 @@ class OutboundApiUsageTracker:
                     conn.execute(
                         """
                         INSERT INTO outbound_api_calls
-                            (ts_epoch, day_ist, provider_id, provider_name, category, host, method, path)
-                        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                            (ts_epoch, day_ist, provider_id, provider_name, category, host, method, path, is_corporate_action)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                         """,
-                        (now, today, pid, pname, pcat, norm_host, clean_method, clean_path),
+                        (now, today, pid, pname, pcat, norm_host, clean_method, clean_path, 1 if is_ca else 0),
                     )
                     conn.commit()
                 except Exception as exc:
@@ -461,6 +559,10 @@ class OutboundApiUsageTracker:
             tot_1m = 0
             tot_1h = 0
             tot_1d = 0
+            ca_tot_1m = 0
+            ca_tot_1h = 0
+            ca_tot_1d = 0
+            ca_by_provider: Dict[str, Dict[str, Any]] = {}
             earliest_1m: Optional[float] = None
             earliest_1h: Optional[float] = None
 
@@ -472,6 +574,10 @@ class OutboundApiUsageTracker:
                 c1h = len(q1h) if q1h else 0
                 c1d = int(self._day_counts.get(pid, 0))
 
+                ca_c1m = len(self._ca_ts_1m.get(pid) or ())
+                ca_c1h = len(self._ca_ts_1h.get(pid) or ())
+                ca_c1d = int(self._ca_day_counts.get(pid, 0))
+
                 # Hide non-default providers that have zero across all windows
                 spec = _PROVIDER_BY_ID.get(pid)
                 if not (spec and spec.always_visible) and c1m == 0 and c1h == 0 and c1d == 0:
@@ -480,6 +586,17 @@ class OutboundApiUsageTracker:
                 tot_1m += c1m
                 tot_1h += c1h
                 tot_1d += c1d
+                ca_tot_1m += ca_c1m
+                ca_tot_1h += ca_c1h
+                ca_tot_1d += ca_c1d
+                if ca_c1m > 0 or ca_c1h > 0 or ca_c1d > 0:
+                    ca_by_provider[pid] = {
+                        "id": pid,
+                        "name": meta["name"],
+                        "calls_1m": ca_c1m,
+                        "calls_1h": ca_c1h,
+                        "calls_1d": ca_c1d,
+                    }
 
                 p_reset_1m: Optional[int] = None
                 if q1m and len(q1m) > 0:
@@ -504,6 +621,9 @@ class OutboundApiUsageTracker:
                         "calls_1m": c1m,
                         "calls_1h": c1h,
                         "calls_1d": c1d,
+                        "corporate_action_calls_1m": ca_c1m,
+                        "corporate_action_calls_1h": ca_c1h,
+                        "corporate_action_calls_1d": ca_c1d,
                         "reset_1m_in_sec": p_reset_1m,
                         "reset_1h_in_sec": p_reset_1h,
                         "last_call_ts_ist": last_info["ts_ist"] if last_info else None,
@@ -526,6 +646,7 @@ class OutboundApiUsageTracker:
 
             next_1m_expiry = max(0, int(round((earliest_1m + WINDOW_1M_SEC) - now))) if earliest_1m is not None else None
             next_1h_expiry = max(0, int(round((earliest_1h + WINDOW_1H_SEC) - now))) if earliest_1h is not None else None
+            ca_last = self._ca_last_call
 
             return {
                 "ok": True,
@@ -546,6 +667,18 @@ class OutboundApiUsageTracker:
                     "active_providers": sum(
                         1 for r in rows if r["calls_1m"] > 0 or r["calls_1h"] > 0 or r["calls_1d"] > 0
                     ),
+                },
+                "corporate_actions": {
+                    "calls_1m": ca_tot_1m,
+                    "calls_1h": ca_tot_1h,
+                    "calls_1d": ca_tot_1d,
+                    "last_call_ts_ist": ca_last["ts_ist"] if ca_last else None,
+                    "last_provider_id": ca_last["provider_id"] if ca_last else None,
+                    "last_provider_name": ca_last["provider_name"] if ca_last else None,
+                    "last_host": ca_last["host"] if ca_last else None,
+                    "last_method": ca_last["method"] if ca_last else None,
+                    "last_path": ca_last["path"] if ca_last else None,
+                    "by_provider": ca_by_provider,
                 },
                 "providers": rows,
                 "hooks_installed": _HOOKS_INSTALLED,
@@ -685,7 +818,9 @@ __all__ = [
     "WINDOW_1M_SEC",
     "api_usage_tracker",
     "classify_third_party_host",
+    "corporate_action_api_context",
     "install_outbound_api_hooks",
+    "is_corporate_action_request",
     "is_local_host",
     "sanitize_path",
 ]

@@ -411,25 +411,32 @@ def detect_unadjusted_corporate_actions(
         rows or [],
         key=lambda r: str(r.get("ts_ist") or r.get("trade_date") or r.get("date") or ""),
     )
+    mode = _normalize_adjustment_mode(adjustment_mode)
     recorded_dates: Set[date] = set()
+    recorded_actions_by_date: List[Tuple[date, Dict[str, Any]]] = []
     for act in actions or []:
         ex_raw = str(act.get("ex_date") or "")[:10]
         if not ex_raw:
             continue
         if _action_has_effective_adjustment(act):
             try:
-                recorded_dates.add(date.fromisoformat(ex_raw))
+                ex_d = date.fromisoformat(ex_raw)
+                recorded_dates.add(ex_d)
+                recorded_actions_by_date.append((ex_d, act))
             except ValueError:
                 pass
 
-    def _has_recorded_action(bar_date_iso: str) -> bool:
-        if not recorded_dates or not bar_date_iso:
-            return False
+    def _matching_recorded_actions(bar_date_iso: str) -> List[Dict[str, Any]]:
+        if not recorded_actions_by_date or not bar_date_iso:
+            return []
         try:
             bd = date.fromisoformat(bar_date_iso[:10])
         except ValueError:
-            return False
-        return any(abs((bd - rd).days) <= 1 for rd in recorded_dates)
+            return []
+        return [act for rd, act in recorded_actions_by_date if abs((bd - rd).days) <= 1]
+
+    def _has_recorded_action(bar_date_iso: str) -> bool:
+        return bool(_matching_recorded_actions(bar_date_iso))
 
     discontinuities: List[Dict[str, Any]] = []
     prev_bar: Optional[Dict[str, Any]] = None
@@ -454,8 +461,44 @@ def detect_unadjusted_corporate_actions(
                         vol_price_disc = True
 
                 if abs_ret > return_threshold or vol_price_disc:
-                    if not _has_recorded_action(td):
-                        reason = (
+                    matched_actions = _matching_recorded_actions(td)
+                    double_adj_reason: Optional[str] = None
+                    if not matched_actions:
+                        flag_it = True
+                    elif mode in {"split_adjusted", "total_return"}:
+                        flag_it = False
+                        for m_act in matched_actions:
+                            m_type = str(m_act.get("action_type") or "").strip().lower()
+                            m_ratio = _parse_optional_float(m_act.get("ratio")) or 1.0
+                            if m_type not in {"split", "bonus"} or m_ratio <= 1.05:
+                                continue
+                            # Double-adjustment: pre-ex was divided by ratio TWICE (or divided when already provider-adjusted)
+                            if (
+                                price_ratio >= max(1.35, 0.70 * m_ratio)
+                                and abs(price_ratio - m_ratio) / m_ratio <= 0.30
+                            ):
+                                flag_it = True
+                                double_adj_reason = (
+                                    f"possible double-adjustment on {m_type} ({m_ratio:g}x): "
+                                    f"price jumped {price_ratio:.2f}x ({ret * 100.0:+.2f}%)"
+                                )
+                                break
+                            # Still-unadjusted crash despite recorded split/bonus
+                            expected_unadj = 1.0 / m_ratio
+                            if (
+                                price_ratio <= min(0.85, 1.30 * expected_unadj)
+                                and abs(price_ratio - expected_unadj) / expected_unadj <= 0.25
+                            ):
+                                flag_it = True
+                                double_adj_reason = (
+                                    f"unadjusted {m_type} cliff ({m_ratio:g}x recorded, yet price moved {price_ratio:.2f}x)"
+                                )
+                                break
+                    else:
+                        flag_it = False
+
+                    if flag_it:
+                        reason = double_adj_reason or (
                             f"single-bar move {ret * 100.0:+.2f}% exceeds ±{return_threshold * 100.0:.0f}% guard"
                             if abs_ret > return_threshold
                             else f"volume×price discontinuity (price {price_ratio:.2f}x, volume {vol_ratio:.2f}x)"
@@ -484,7 +527,7 @@ def detect_unadjusted_corporate_actions(
         "discontinuities": discontinuities,
         "threshold_pct": round(return_threshold * 100.0, 2),
         "checked_bars": len(ordered),
-        "adjustment_mode": _normalize_adjustment_mode(adjustment_mode),
+        "adjustment_mode": mode,
         "timeframe": timeframe,
     }
 

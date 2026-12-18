@@ -9,12 +9,37 @@ export interface OutboundProviderUsage {
   calls_1m: number;
   calls_1h: number;
   calls_1d: number;
+  corporate_action_calls_1m?: number;
+  corporate_action_calls_1h?: number;
+  corporate_action_calls_1d?: number;
   reset_1m_in_sec: number | null;
   reset_1h_in_sec: number | null;
   last_call_ts_ist: string | null;
   last_method: string | null;
   last_host: string | null;
   last_path: string | null;
+}
+
+export interface CorporateActionApiUsage {
+  calls_1m: number;
+  calls_1h: number;
+  calls_1d: number;
+  last_call_ts_ist: string | null;
+  last_provider_id: string | null;
+  last_provider_name: string | null;
+  last_host: string | null;
+  last_method: string | null;
+  last_path: string | null;
+  by_provider?: Record<
+    string,
+    {
+      id: string;
+      name: string;
+      calls_1m: number;
+      calls_1h: number;
+      calls_1d: number;
+    }
+  >;
 }
 
 export interface OutboundApiUsageSnapshot {
@@ -35,6 +60,7 @@ export interface OutboundApiUsageSnapshot {
     calls_1d: number;
     active_providers: number;
   };
+  corporate_actions?: CorporateActionApiUsage;
   providers: OutboundProviderUsage[];
   hooks_installed: boolean;
 }
@@ -161,6 +187,17 @@ export function ApiUsageHeaderPopover({
   }, [open]);
 
   const totals = data?.totals ?? { calls_1m: 0, calls_1h: 0, calls_1d: 0, active_providers: 0 };
+  const corpActions = data?.corporate_actions ?? {
+    calls_1m: 0,
+    calls_1h: 0,
+    calls_1d: 0,
+    last_call_ts_ist: null,
+    last_provider_id: null,
+    last_provider_name: null,
+    last_host: null,
+    last_method: null,
+    last_path: null,
+  };
   const providers = data?.providers ?? [];
 
   return (
@@ -241,45 +278,75 @@ export function ApiUsageHeaderPopover({
                     </td>
                   </tr>
                 ) : (
-                  providers.map((p) => (
-                    <tr key={p.id} className="hover:bg-slate-800/35">
-                      <td className="px-4 py-2.5 font-sans">
-                        <div className="font-medium text-slate-100">{p.name}</div>
-                        <div className="text-[11px] text-slate-500">
-                          {p.category}
-                          {p.last_method && p.last_path ? ` · ${p.last_method} ${p.last_path}` : ''}
-                        </div>
-                      </td>
-                      <td
-                        className={`px-2.5 py-2.5 text-right font-semibold ${
-                          p.calls_1m > 0 ? 'text-sky-300' : 'text-slate-500'
-                        }`}
-                      >
-                        {p.calls_1m}
-                      </td>
-                      <td
-                        className={`px-2.5 py-2.5 text-right font-semibold ${
-                          p.calls_1h > 0 ? 'text-slate-200' : 'text-slate-500'
-                        }`}
-                      >
-                        {p.calls_1h}
-                      </td>
-                      <td
-                        className={`px-2.5 py-2.5 text-right font-semibold ${
-                          p.calls_1d > 0 ? 'text-emerald-300' : 'text-slate-500'
-                        }`}
-                      >
-                        {p.calls_1d}
-                      </td>
-                      <td className="px-4 py-2.5 text-right text-[11px] text-slate-400">
-                        {formatShortTime(p.last_call_ts_ist)}
-                      </td>
-                    </tr>
-                  ))
+                  providers.map((p) => {
+                    const caDay = p.corporate_action_calls_1d ?? 0;
+                    return (
+                      <tr key={p.id} className="hover:bg-slate-800/35">
+                        <td className="px-4 py-2.5 font-sans">
+                          <div className="font-medium text-slate-100">
+                            {p.name}
+                            {caDay > 0 && (
+                              <span className="ml-2 font-mono text-[10px] font-normal text-amber-300/90">
+                                ({caDay} CA)
+                              </span>
+                            )}
+                          </div>
+                          <div className="text-[11px] text-slate-500">
+                            {p.category}
+                            {p.last_method && p.last_path ? ` · ${p.last_method} ${p.last_path}` : ''}
+                          </div>
+                        </td>
+                        <td
+                          className={`px-2.5 py-2.5 text-right font-semibold ${
+                            p.calls_1m > 0 ? 'text-sky-300' : 'text-slate-500'
+                          }`}
+                        >
+                          {p.calls_1m}
+                        </td>
+                        <td
+                          className={`px-2.5 py-2.5 text-right font-semibold ${
+                            p.calls_1h > 0 ? 'text-slate-200' : 'text-slate-500'
+                          }`}
+                        >
+                          {p.calls_1h}
+                        </td>
+                        <td
+                          className={`px-2.5 py-2.5 text-right font-semibold ${
+                            p.calls_1d > 0 ? 'text-emerald-300' : 'text-slate-500'
+                          }`}
+                        >
+                          {p.calls_1d}
+                        </td>
+                        <td className="px-4 py-2.5 text-right text-[11px] text-slate-400">
+                          {formatShortTime(p.last_call_ts_ist)}
+                        </td>
+                      </tr>
+                    );
+                  })
                 )}
               </tbody>
               {providers.length > 0 && (
                 <tfoot className="border-t border-slate-700/80 bg-[#0b1120] font-mono text-xs font-semibold tabular-nums text-slate-100">
+                  <tr className="border-b border-slate-800/80 text-[11px]">
+                    <td className="px-4 py-2 font-sans font-medium text-amber-300/95">
+                      Corporate Actions Sync
+                      <span className="ml-1.5 font-normal text-slate-500">
+                        {corpActions.last_provider_name ? `(${corpActions.last_provider_name})` : '(NSE / Yahoo subset)'}
+                      </span>
+                    </td>
+                    <td className={`px-2.5 py-2 text-right ${corpActions.calls_1m > 0 ? 'text-amber-300' : 'text-slate-500'}`}>
+                      {corpActions.calls_1m}
+                    </td>
+                    <td className={`px-2.5 py-2 text-right ${corpActions.calls_1h > 0 ? 'text-amber-200' : 'text-slate-500'}`}>
+                      {corpActions.calls_1h}
+                    </td>
+                    <td className={`px-2.5 py-2 text-right ${corpActions.calls_1d > 0 ? 'text-amber-300' : 'text-slate-500'}`}>
+                      {corpActions.calls_1d}
+                    </td>
+                    <td className="px-4 py-2 text-right font-sans text-[11px] font-normal text-slate-400">
+                      {formatShortTime(corpActions.last_call_ts_ist)}
+                    </td>
+                  </tr>
                   <tr>
                     <td className="px-4 py-2.5 font-sans text-slate-300">All Third Parties</td>
                     <td className="px-2.5 py-2.5 text-right text-sky-300">{totals.calls_1m}</td>
@@ -331,6 +398,17 @@ export function ApiUsageSection({
   onRefresh,
 }: ApiUsageSectionProps) {
   const totals = data?.totals ?? { calls_1m: 0, calls_1h: 0, calls_1d: 0, active_providers: 0 };
+  const corpActions = data?.corporate_actions ?? {
+    calls_1m: 0,
+    calls_1h: 0,
+    calls_1d: 0,
+    last_call_ts_ist: null,
+    last_provider_id: null,
+    last_provider_name: null,
+    last_host: null,
+    last_method: null,
+    last_path: null,
+  };
   const providers = data?.providers ?? [];
 
   return (
@@ -405,6 +483,42 @@ export function ApiUsageSection({
           <div className="border-b border-red-900/60 bg-red-950/40 px-6 py-3 text-xs text-red-200">{error}</div>
         )}
 
+        {/* Corporate Actions API Breakdown Strip */}
+        <div className="flex flex-wrap items-center justify-between gap-4 border-b border-slate-800 bg-[#0d1424] px-6 py-3">
+          <div>
+            <div className="text-xs font-semibold text-amber-300">Corporate Actions Feed Requests</div>
+            <div className="text-[11px] text-slate-400">
+              NSE Bhavcopy MCP (<span className="font-mono">mcp.nseindia.in</span>), NSE Corporate Actions JSON, and Yahoo
+              Finance events (counted inside totals above).
+            </div>
+          </div>
+          <div className="flex flex-wrap items-center gap-5 font-mono text-xs tabular-nums">
+            <div>
+              <span className="text-slate-500">1m</span>{' '}
+              <strong className={corpActions.calls_1m > 0 ? 'text-amber-300' : 'text-slate-200'}>
+                {corpActions.calls_1m.toLocaleString('en-IN')}
+              </strong>
+            </div>
+            <div>
+              <span className="text-slate-500">1h</span>{' '}
+              <strong className={corpActions.calls_1h > 0 ? 'text-amber-200' : 'text-slate-200'}>
+                {corpActions.calls_1h.toLocaleString('en-IN')}
+              </strong>
+            </div>
+            <div>
+              <span className="text-slate-500">Today</span>{' '}
+              <strong className={corpActions.calls_1d > 0 ? 'text-amber-300' : 'text-slate-200'}>
+                {corpActions.calls_1d.toLocaleString('en-IN')}
+              </strong>
+            </div>
+            <div className="text-[11px] text-slate-400">
+              {corpActions.last_call_ts_ist
+                ? `${corpActions.last_provider_name || corpActions.last_host || 'CA'} · ${corpActions.last_method || 'POST'} ${corpActions.last_path || '/'} · ${formatShortTime(corpActions.last_call_ts_ist)}`
+                : 'No CA calls today'}
+            </div>
+          </div>
+        </div>
+
         {/* Per-Third-Party Table */}
         <div className="overflow-x-auto">
           <table className="w-full border-collapse text-left text-xs">
@@ -435,47 +549,55 @@ export function ApiUsageSection({
                   </td>
                 </tr>
               ) : (
-                providers.map((p) => (
-                  <tr key={p.id} className="hover:bg-slate-800/30">
-                    <td className="px-6 py-3 font-sans font-medium text-slate-100">
-                      {p.name}
-                      {p.last_host && (
-                        <span className="ml-2 font-mono text-[11px] font-normal text-slate-500">{p.last_host}</span>
-                      )}
-                    </td>
-                    <td className="px-4 py-3 font-sans text-slate-400">{p.category}</td>
-                    <td
-                      className={`px-4 py-3 text-right font-semibold ${
-                        p.calls_1m > 0 ? 'text-sky-300' : 'text-slate-500'
-                      }`}
-                    >
-                      {p.calls_1m.toLocaleString('en-IN')}
-                    </td>
-                    <td
-                      className={`px-4 py-3 text-right font-semibold ${
-                        p.calls_1h > 0 ? 'text-slate-100' : 'text-slate-500'
-                      }`}
-                    >
-                      {p.calls_1h.toLocaleString('en-IN')}
-                    </td>
-                    <td
-                      className={`px-4 py-3 text-right font-semibold ${
-                        p.calls_1d > 0 ? 'text-emerald-300' : 'text-slate-500'
-                      }`}
-                    >
-                      {p.calls_1d.toLocaleString('en-IN')}
-                    </td>
-                    <td className="px-6 py-3 text-right text-[11px] text-slate-400">
-                      {p.last_call_ts_ist ? (
-                        <span>
-                          {p.last_method || 'GET'} {p.last_path || '/'} · {formatShortTime(p.last_call_ts_ist)}
-                        </span>
-                      ) : (
-                        '—'
-                      )}
-                    </td>
-                  </tr>
-                ))
+                providers.map((p) => {
+                  const caDay = p.corporate_action_calls_1d ?? 0;
+                  return (
+                    <tr key={p.id} className="hover:bg-slate-800/30">
+                      <td className="px-6 py-3 font-sans font-medium text-slate-100">
+                        {p.name}
+                        {caDay > 0 && (
+                          <span className="ml-2 font-mono text-[11px] font-normal text-amber-300/90">
+                            ({caDay.toLocaleString('en-IN')} CA)
+                          </span>
+                        )}
+                        {p.last_host && (
+                          <span className="ml-2 font-mono text-[11px] font-normal text-slate-500">{p.last_host}</span>
+                        )}
+                      </td>
+                      <td className="px-4 py-3 font-sans text-slate-400">{p.category}</td>
+                      <td
+                        className={`px-4 py-3 text-right font-semibold ${
+                          p.calls_1m > 0 ? 'text-sky-300' : 'text-slate-500'
+                        }`}
+                      >
+                        {p.calls_1m.toLocaleString('en-IN')}
+                      </td>
+                      <td
+                        className={`px-4 py-3 text-right font-semibold ${
+                          p.calls_1h > 0 ? 'text-slate-100' : 'text-slate-500'
+                        }`}
+                      >
+                        {p.calls_1h.toLocaleString('en-IN')}
+                      </td>
+                      <td
+                        className={`px-4 py-3 text-right font-semibold ${
+                          p.calls_1d > 0 ? 'text-emerald-300' : 'text-slate-500'
+                        }`}
+                      >
+                        {p.calls_1d.toLocaleString('en-IN')}
+                      </td>
+                      <td className="px-6 py-3 text-right text-[11px] text-slate-400">
+                        {p.last_call_ts_ist ? (
+                          <span>
+                            {p.last_method || 'GET'} {p.last_path || '/'} · {formatShortTime(p.last_call_ts_ist)}
+                          </span>
+                        ) : (
+                          '—'
+                        )}
+                      </td>
+                    </tr>
+                  );
+                })
               )}
             </tbody>
           </table>

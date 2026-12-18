@@ -182,6 +182,54 @@ class TestOutboundApiUsageCounter(unittest.TestCase):
                 install_outbound_api_hooks()
                 tracker.close()
 
+    def test_corporate_action_api_counter_and_nse_mcp_classification(self) -> None:
+        from core.api_usage import corporate_action_api_context, is_corporate_action_request
+
+        self.assertEqual(classify_third_party_host("mcp.nseindia.in")[:2], ("nse_india", "NSE India"))
+        self.assertTrue(is_corporate_action_request("mcp.nseindia.in", "/bhavcopy/cm/mcp"))
+        self.assertTrue(
+            is_corporate_action_request("www.nseindia.com", "/api/corporates-corporateActions?index=equities")
+        )
+        self.assertFalse(is_corporate_action_request("api.upstox.com", "/v3/historical-candle/NSE_EQ/day"))
+
+        clock = _FakeClock(datetime(2026, 12, 17, 14, 0, 0, tzinfo=IST_TZ))
+        with tempfile.TemporaryDirectory() as tmpdir:
+            db = Path(tmpdir) / "ca_usage.db"
+            tracker = OutboundApiUsageTracker(db_path=db, clock=clock)
+            try:
+                tracker.record_call(host="mcp.nseindia.in", method="POST", path="/bhavcopy/cm/mcp")
+                with corporate_action_api_context():
+                    tracker.record_call(
+                        host="query1.finance.yahoo.com",
+                        method="GET",
+                        path="/v8/finance/chart/HDFCBANK.NS",
+                    )
+                # Regular market data call does NOT increment corporate_actions counter
+                tracker.record_call(host="api.upstox.com", method="GET", path="/v3/historical-candle/NSE_EQ/day")
+
+                snap = tracker.get_snapshot()
+                self.assertEqual(snap["totals"]["calls_1d"], 3)
+                self.assertEqual(snap["corporate_actions"]["calls_1m"], 2)
+                self.assertEqual(snap["corporate_actions"]["calls_1h"], 2)
+                self.assertEqual(snap["corporate_actions"]["calls_1d"], 2)
+                by_id = {p["id"]: p for p in snap["providers"]}
+                self.assertEqual(by_id["nse_india"]["calls_1d"], 1)
+                self.assertEqual(by_id["nse_india"]["corporate_action_calls_1d"], 1)
+                self.assertEqual(by_id["yfinance"]["corporate_action_calls_1d"], 1)
+                self.assertEqual(by_id["upstox"]["corporate_action_calls_1d"], 0)
+            finally:
+                tracker.close()
+
+            tracker_reloaded = OutboundApiUsageTracker(db_path=db, clock=clock)
+            try:
+                snap2 = tracker_reloaded.get_snapshot()
+                self.assertEqual(snap2["corporate_actions"]["calls_1d"], 2)
+                by_id2 = {p["id"]: p for p in snap2["providers"]}
+                self.assertEqual(by_id2["nse_india"]["corporate_action_calls_1d"], 1)
+                self.assertEqual(by_id2["yfinance"]["corporate_action_calls_1d"], 1)
+            finally:
+                tracker_reloaded.close()
+
 
 if __name__ == "__main__":
     unittest.main()
