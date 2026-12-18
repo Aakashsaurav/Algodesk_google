@@ -1223,6 +1223,12 @@ class PortfolioBacktestEngine:
             first_err = errors[0]["error"] if errors else "No symbols produced backtest bars."
             raise ValueError(f"Individual backtest failed for all symbols: {first_err}")
 
+        if errors:
+            for err_item in errors:
+                msg = f"Skipped {err_item.get('symbol')}: {err_item.get('error')}"
+                if msg not in indiv_warnings:
+                    indiv_warnings.append(msg)
+
         indiv_pit = bool((universe_meta or {}).get("point_in_time", False))
         indiv_surv_status = str((universe_meta or {}).get("survivorship_status") or ("point_in_time_verified" if indiv_pit else "survivor_biased"))
         indiv_surv_label = str((universe_meta or {}).get("survivorship_label") or ("Point-in-Time Verified" if indiv_pit else "Survivor-Biased"))
@@ -2544,6 +2550,11 @@ class PortfolioBacktestEngine:
             )
 
         manifest_warnings: List[str] = list(history_warnings)
+        if errors:
+            for err_item in errors:
+                msg = f"Skipped {err_item.get('symbol')}: {err_item.get('error')}"
+                if msg not in manifest_warnings:
+                    manifest_warnings.append(msg)
         if universe_meta and universe_meta.get("survivorship_warning"):
             manifest_warnings.append(str(universe_meta["survivorship_warning"]))
         if adjustment_consistency and adjustment_consistency.get("warning"):

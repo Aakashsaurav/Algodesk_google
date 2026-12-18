@@ -897,7 +897,7 @@ class HistoricalAdjustmentsMixin:
         with self._connect() as conn:
             row = conn.execute(
                 """
-                SELECT symbol, exchange, as_of_date, last_synced_at, source, actions_count, status, error
+                SELECT symbol, exchange, as_of_date, synced_from_date, last_synced_at, source, actions_count, status, error
                 FROM corporate_action_sync_log
                 WHERE symbol = ? AND exchange = ?
                 """,
@@ -915,19 +915,33 @@ class HistoricalAdjustmentsMixin:
         actions_count: int,
         status: str = "ok",
         error: str = "",
+        synced_from_date: str = "",
     ) -> None:
         now_ist = datetime.now(tz=IST_TZ).isoformat(timespec="seconds")
+        clean_sym = _normalize_symbol(symbol)
+        clean_exch = (exchange or "NSE").strip().upper()
+        clean_from = str(synced_from_date or "")[:10]
         with self._connect() as conn:
+            if clean_from:
+                prev = conn.execute(
+                    "SELECT synced_from_date, status FROM corporate_action_sync_log WHERE symbol = ? AND exchange = ?",
+                    (clean_sym, clean_exch),
+                ).fetchone()
+                if prev and prev["status"] == "ok" and prev["synced_from_date"]:
+                    prev_f = str(prev["synced_from_date"])[:10]
+                    if prev_f and prev_f < clean_from:
+                        clean_from = prev_f
             conn.execute(
                 """
                 INSERT OR REPLACE INTO corporate_action_sync_log
-                (symbol, exchange, as_of_date, last_synced_at, source, actions_count, status, error)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                (symbol, exchange, as_of_date, synced_from_date, last_synced_at, source, actions_count, status, error)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
-                    _normalize_symbol(symbol),
-                    (exchange or "NSE").strip().upper(),
+                    clean_sym,
+                    clean_exch,
                     str(as_of_date)[:10],
+                    clean_from,
                     now_ist,
                     source,
                     int(actions_count),
@@ -947,7 +961,7 @@ class HistoricalAdjustmentsMixin:
         from_date: Optional[date] = None,
         to_date: Optional[date] = None,
     ) -> List[Dict[str, Any]]:
-        """Ensure corporate actions for an equity have been synced from NSE today."""
+        """Ensure corporate actions for an equity cover at least [from_date, today] and are synced today."""
         clean = _normalize_symbol(symbol)
         clean_exch = (exchange or "NSE").strip().upper()
         actions = self.list_corporate_actions(clean, clean_exch)
@@ -955,14 +969,32 @@ class HistoricalAdjustmentsMixin:
             return actions
         chk_key = (clean, clean_exch)
         today_d = datetime.now(tz=IST_TZ).date()
-        if self._corp_actions_checked.get(chk_key) == today_d:
+        ten_yr_start = today_d - timedelta(days=3650)
+        eff_from = min(from_date, ten_yr_start) if from_date is not None else ten_yr_start
+        eff_from_iso = eff_from.isoformat()
+
+        cached_chk = self._corp_actions_checked.get(chk_key)
+        if isinstance(cached_chk, tuple) and len(cached_chk) == 2:
+            chk_date, chk_from_iso = cached_chk
+            if chk_date == today_d and chk_from_iso <= eff_from_iso:
+                return actions
+        elif cached_chk == today_d:
             return actions
+
         sync_log = self.get_corporate_action_sync_status(clean, clean_exch)
-        if sync_log and sync_log.get("as_of_date") == today_d.isoformat() and sync_log.get("status") == "ok":
-            self._corp_actions_checked[chk_key] = today_d
+        synced_from = str((sync_log or {}).get("synced_from_date") or "")[:10]
+        if (
+            sync_log
+            and sync_log.get("as_of_date") == today_d.isoformat()
+            and sync_log.get("status") == "ok"
+            and synced_from
+            and synced_from <= eff_from_iso
+        ):
+            self._corp_actions_checked[chk_key] = (today_d, synced_from)
             return actions
-        self._corp_actions_checked[chk_key] = today_d
-        return self.sync_corporate_actions(clean, clean_exch, from_date=from_date, to_date=to_date)
+
+        self._corp_actions_checked[chk_key] = (today_d, eff_from_iso)
+        return self.sync_corporate_actions(clean, clean_exch, from_date=eff_from, to_date=to_date or today_d)
 
     def sync_corporate_actions_detailed(
         self,
@@ -984,7 +1016,10 @@ class HistoricalAdjustmentsMixin:
 
         clean = _normalize_symbol(symbol)
         clean_exch = (exchange or "NSE").strip().upper()
-        today_iso = datetime.now(tz=IST_TZ).date().isoformat()
+        today_d = datetime.now(tz=IST_TZ).date()
+        today_iso = today_d.isoformat()
+        eff_from = from_date or (today_d - timedelta(days=3650))
+        eff_from_iso = eff_from.isoformat()
         if not clean or _is_fno_contract(clean, clean_exch, None) or clean in _YAHOO_SYMBOL_OVERRIDES or clean.startswith("^"):
             existing = self.list_corporate_actions(clean, clean_exch)
             return {
@@ -1000,7 +1035,14 @@ class HistoricalAdjustmentsMixin:
 
         if not force:
             prev_log = self.get_corporate_action_sync_status(clean, clean_exch)
-            if prev_log and prev_log.get("as_of_date") == today_iso and prev_log.get("status") == "ok":
+            prev_from = str((prev_log or {}).get("synced_from_date") or "")[:10]
+            if (
+                prev_log
+                and prev_log.get("as_of_date") == today_iso
+                and prev_log.get("status") == "ok"
+                and prev_from
+                and prev_from <= eff_from_iso
+            ):
                 existing = self.list_corporate_actions(clean, clean_exch)
                 return {
                     "ok": True,
@@ -1023,7 +1065,7 @@ class HistoricalAdjustmentsMixin:
         res = fetch_corporate_actions_with_fallback(
             clean,
             exchange=clean_exch,
-            from_date=from_date,
+            from_date=eff_from,
             to_date=to_date,
             preferred_source=preferred_source,
         )
@@ -1032,6 +1074,7 @@ class HistoricalAdjustmentsMixin:
                 symbol=clean,
                 exchange=clean_exch,
                 as_of_date=today_iso,
+                synced_from_date="",
                 source=str(res.get("source") or "none"),
                 actions_count=len(before_actions),
                 status="error",
@@ -1073,10 +1116,12 @@ class HistoricalAdjustmentsMixin:
         if after_sig != before_sig:
             self._invalidate_adjusted_cache(clean, clean_exch)
 
+        res_from_iso = str(res.get("from_date") or eff_from_iso)[:10]
         self._record_corporate_action_sync(
             symbol=clean,
             exchange=clean_exch,
             as_of_date=str(res.get("as_of_date") or today_iso),
+            synced_from_date=min(eff_from_iso, res_from_iso) if res_from_iso else eff_from_iso,
             source=str(res.get("source") or "nse_mcp"),
             actions_count=len(after_actions),
             status="ok",

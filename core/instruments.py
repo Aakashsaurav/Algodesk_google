@@ -95,6 +95,23 @@ def _normalize_expiry(raw_exp: Any) -> Optional[str]:
     return text[:10] if len(text) >= 10 and text[4] == "-" and text[7] == "-" else text
 
 
+def _normalize_upstox_tick_size(raw_tick: Any) -> float:
+    """
+    Convert Upstox `complete.json.gz` `tick_size` (encoded in paise, e.g. 5.0 -> 0.05,
+    10.0 -> 0.10, 100.0 -> 1.00, 0.25 -> 0.0025) into INR rupees, while preserving
+    already-rupee synthetic fixtures (< 0.25 such as 0.05 / 0.01) and defaulting <= 0 to 0.05.
+    """
+    try:
+        val = float(raw_tick or 0.0)
+    except (TypeError, ValueError):
+        return 0.05
+    if val <= 0.0:
+        return 0.05
+    if val >= 0.25:
+        return round(val / 100.0, 4)
+    return round(val, 4)
+
+
 def _exchange_sql_filter(exchange: str) -> tuple[str, List[Any]]:
     ex = (exchange or "").strip().upper()
     if ex in {"NFO", "NSE_FO"}:
@@ -209,6 +226,9 @@ class InstrumentIndex:
             "CREATE TABLE IF NOT EXISTS index_meta (broker_id TEXT PRIMARY KEY, last_synced_at TEXT, row_count INTEGER);"
         )
         conn.execute(
+            "CREATE TABLE IF NOT EXISTS schema_migrations (key TEXT PRIMARY KEY, applied_at TEXT NOT NULL);"
+        )
+        conn.execute(
             """
             CREATE TABLE IF NOT EXISTS contract_history (
                 exchange TEXT NOT NULL,
@@ -242,6 +262,24 @@ class InstrumentIndex:
         conn.execute(
             "UPDATE instruments SET exchange = 'MCX' WHERE segment = 'MCX_FO' AND exchange != 'MCX';"
         )
+
+        # One-time migration converting previously ingested Upstox paise tick_sizes (>= 0.25) to rupees
+        mig_done = conn.execute(
+            "SELECT 1 FROM schema_migrations WHERE key = 'upstox_tick_size_paise_to_rupees_v1'"
+        ).fetchone()
+        if not mig_done:
+            conn.execute(
+                "UPDATE instruments SET tick_size = ROUND(tick_size / 100.0, 4) "
+                "WHERE broker_id = 'upstox' AND tick_size >= 0.25;"
+            )
+            conn.execute(
+                "UPDATE instruments SET tick_size = 0.05 "
+                "WHERE broker_id = 'upstox' AND tick_size <= 0;"
+            )
+            conn.execute(
+                "INSERT OR REPLACE INTO schema_migrations (key, applied_at) VALUES (?, ?)",
+                ("upstox_tick_size_paise_to_rupees_v1", datetime.now(tz=IST_TZ).isoformat(timespec="seconds")),
+            )
 
         # Seed core flagship symbols only when empty so searches work immediately offline
         existing = conn.execute("SELECT COUNT(*) FROM instruments").fetchone()[0]
@@ -906,7 +944,7 @@ class InstrumentIndex:
                         expiry_str,
                         float(strike_val) if strike_val is not None and float(strike_val) > 0 else None,
                         int(item.get("lot_size") or 1),
-                        float(item.get("tick_size") or 0.05),
+                        _normalize_upstox_tick_size(item.get("tick_size")),
                         now_ist,
                     )
                 )

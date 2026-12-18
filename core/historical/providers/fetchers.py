@@ -100,8 +100,17 @@ class HistoricalProvidersMixin:
                     from_date=chunk_start,
                     to_date=chunk_end,
                 )
-                if actions:
-                    rows = apply_corporate_actions(rows, actions, adj_mode)
+                # Upstox V3 historical API already returns split/bonus/event-adjusted prices.
+                # Re-applying splits/bonuses would double-adjust historical OHLCV, and
+                # unparameterized NSE demerger/rights entries should not fail already-adjusted feeds.
+                # Only cash dividends in `total_return` mode remain unadjusted by Upstox.
+                if adj_mode == "total_return" and actions:
+                    div_actions = [
+                        a for a in actions
+                        if str(a.get("action_type") or "").strip().lower() == "dividend"
+                    ]
+                    if div_actions:
+                        rows = apply_corporate_actions(rows, div_actions, "total_return")
             return rows
         if eff_prov == "zerodha":
             rows = self._fetch_zerodha_chunk(
@@ -121,8 +130,14 @@ class HistoricalProvidersMixin:
                     from_date=chunk_start,
                     to_date=chunk_end,
                 )
-                if actions:
-                    rows = apply_corporate_actions(rows, actions, adj_mode)
+                # Zerodha Kite historical candles already return split/bonus-adjusted OHLCV.
+                if adj_mode == "total_return" and actions:
+                    div_actions = [
+                        a for a in actions
+                        if str(a.get("action_type") or "").strip().lower() == "dividend"
+                    ]
+                    if div_actions:
+                        rows = apply_corporate_actions(rows, div_actions, "total_return")
             return rows
         if eff_prov == "yfinance":
             return self._fetch_yahoo_chunk(
@@ -561,8 +576,8 @@ class HistoricalProvidersMixin:
             v = float(volumes[idx]) if idx < len(volumes) and volumes[idx] is not None else 0.0
 
             if adj_mode == "total_return":
-                # Yahoo adjclose reflects dividends + splits; apply price ratio to OHLC
-                # and split-adjust volume inversely using split events (never dividend ratio).
+                # Yahoo quote.* is already split/bonus adjusted while adjclose reflects
+                # dividends + splits, so adj_c / raw_c isolates the dividend reinvestment ratio.
                 if idx < len(adj_closes) and adj_closes[idx] is not None and raw_c > 0:
                     adj_c = float(adj_closes[idx])
                     ratio = adj_c / raw_c
@@ -570,34 +585,8 @@ class HistoricalProvidersMixin:
                     h *= ratio
                     l *= ratio
                     c_val = adj_c
-                # Yahoo quote.volume is already split-adjusted on some endpoints, or raw on others;
-                # if split events exist and price ratio is split-like, ensure volume reflects splits
-                # without inflating for cash dividends.
-            elif adj_mode == "split_adjusted":
-                # Split-only adjustment: adjust OHLC AND volume inversely on splits without
-                # distorting prices with dividend reinvestment.
-                if split_events:
-                    cum_split = 1.0
-                    for ev_date, ev_ratio in split_events:
-                        if td_iso < ev_date and ev_ratio > 0:
-                            cum_split *= ev_ratio
-                    if abs(cum_split - 1.0) > 1e-9:
-                        o /= cum_split
-                        h /= cum_split
-                        l /= cum_split
-                        c_val /= cum_split
-                        v *= cum_split
-                elif idx < len(adj_closes) and adj_closes[idx] is not None and raw_c > 0:
-                    # Fallback when events block is absent: apply price ratio AND inverse volume scaling
-                    adj_c = float(adj_closes[idx])
-                    ratio = adj_c / raw_c
-                    if ratio > 0:
-                        o *= ratio
-                        h *= ratio
-                        l *= ratio
-                        c_val = adj_c
-                        if ratio < 0.85 or ratio > 1.15:
-                            v = v / ratio
+            # Note: Yahoo Finance `indicators.quote` already returns split/bonus/demerger-
+            # adjusted OHLCV bars, so `split_adjusted` must NOT divide by `split_events` again.
 
             out.append(
                 {

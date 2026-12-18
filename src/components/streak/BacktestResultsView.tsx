@@ -769,6 +769,19 @@ export function BacktestResultsView({
         </div>
       </div>
 
+      {Array.isArray(result.errors) && result.errors.length > 0 && (
+        <div className="rounded-xl border border-red-800/70 bg-red-950/35 px-4 py-2.5 text-xs text-red-200 space-y-1">
+          <div className="font-semibold text-red-300">
+            {result.errors.length} symbol{result.errors.length > 1 ? 's' : ''} excluded due to errors:
+          </div>
+          {result.errors.map((err, idx) => (
+            <div key={idx} className="font-mono text-[11px]">
+              <span className="font-bold text-red-300">{err.symbol}:</span> {err.error}
+            </div>
+          ))}
+        </div>
+      )}
+
       {Array.isArray(result.warnings) && result.warnings.length > 0 && (
         <div className="rounded-xl border border-amber-800/60 bg-amber-950/25 px-4 py-2.5 text-xs text-amber-200 space-y-1">
           {result.warnings.map((w, idx) => (

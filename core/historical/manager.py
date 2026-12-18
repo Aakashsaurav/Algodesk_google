@@ -20,6 +20,7 @@ from core.calendar import is_exchange_holiday
 from core.container import lazy_singleton as _lazy_singleton
 from core.historical.adjustments.corporate_actions import (
     HistoricalAdjustmentsMixin,
+    _action_has_effective_adjustment,
     _normalize_adjustment_mode,
     apply_corporate_actions,
     default_adjustment_mode,
@@ -158,10 +159,25 @@ class HistoricalDataManager(
             except Exception:
                 ws_live_covered = False
 
-        # When `refresh_today_intraday=True` on an intraday series whose window reaches today,
+        # When `refresh_today_intraday=True` on a series whose window reaches today,
         # re-fetch ONLY today if NOT covered by the live WS hub and the last download was
         # before the latest completed bar (with a 30s guard so rapid back-to-back calls never double-fetch).
         force_refresh_today = False
+        now_ist_dt = _hist_now_ist()
+        cur_min = now_ist_dt.hour * 60 + now_ist_dt.minute
+        hist_updated_raw = str(
+            (history_entry or {}).get("last_synced_at")
+            or (history_entry or {}).get("updated_at_ist")
+            or ""
+        )
+        hist_updated_dt: Optional[datetime] = None
+        if hist_updated_raw:
+            try:
+                parsed_u = datetime.fromisoformat(hist_updated_raw.replace("Z", "+00:00"))
+                hist_updated_dt = parsed_u.astimezone(IST_TZ) if parsed_u.tzinfo else parsed_u.replace(tzinfo=IST_TZ)
+            except ValueError:
+                hist_updated_dt = None
+
         if (
             refresh_today_intraday
             and (not ws_live_covered)
@@ -170,8 +186,6 @@ class HistoricalDataManager(
             and today_ist.weekday() < 5
             and not is_exchange_holiday(today_ist, clean_exch)
         ):
-            now_ist_dt = _hist_now_ist()
-            cur_min = now_ist_dt.hour * 60 + now_ist_dt.minute
             if cur_min >= (9 * 60 + 16):
                 tf_count, tf_unit = parse_timeframe(tf)
                 step_m = max(1, tf_count if tf_unit == "minute" else 1)
@@ -180,20 +194,36 @@ class HistoricalDataManager(
                 target_close_min = (9 * 60 + 15) + completed_bars * step_m
                 th, tm = divmod(min(target_close_min, 23 * 60 + 59), 60)
                 target_close_dt = now_ist_dt.replace(hour=th, minute=tm, second=0, microsecond=0)
-                hist_updated_raw = str((history_entry or {}).get("updated_at_ist") or "")
-                hist_updated_dt: Optional[datetime] = None
-                if hist_updated_raw:
-                    try:
-                        parsed_u = datetime.fromisoformat(hist_updated_raw.replace("Z", "+00:00"))
-                        hist_updated_dt = parsed_u.astimezone(IST_TZ) if parsed_u.tzinfo else parsed_u.replace(tzinfo=IST_TZ)
-                    except ValueError:
-                        hist_updated_dt = None
                 if hist_updated_dt is None:
                     force_refresh_today = True
                 else:
                     age_sec = (now_ist_dt - hist_updated_dt).total_seconds()
                     if age_sec >= 30.0 and hist_updated_dt < target_close_dt:
                         force_refresh_today = True
+        elif (
+            refresh_today_intraday
+            and base_tf == "1day"
+            and end_d == today_ist
+            and today_ist.weekday() < 5
+            and not is_exchange_holiday(today_ist, clean_exch)
+        ):
+            if cur_min >= self._daily_open_minute(clean_exch):
+                if hist_updated_dt is None or (now_ist_dt - hist_updated_dt).total_seconds() >= 30.0:
+                    force_refresh_today = True
+
+        has_unsettled_1d = (
+            base_tf == "1day"
+            and self._has_unsettled_intraday_partial(
+                symbol=clean_sym,
+                exchange=clean_exch,
+                base_tf=base_tf,
+                start_d=start_d,
+                end_d=end_d,
+                provider=eff_provider,
+                instrument_id=inst_id,
+                refresh_today_intraday=refresh_today_intraday,
+            )
+        )
 
         # If WS hub covers today and all earlier dates up to yesterday are covered, serve locally (0 API calls)
         ws_covers_entire_window = False
@@ -210,6 +240,7 @@ class HistoricalDataManager(
 
         if ws_covers_entire_window or (
             (not force_refresh_today)
+            and (not has_unsettled_1d)
             and self._check_history_catalog_covers_range(history_entry, start_d, end_d, clean_exch)
         ):
             snapshot = self.get_records(
@@ -307,12 +338,14 @@ class HistoricalDataManager(
             dates_with_data: Set[str] = set()
             checked_weekdays: List[date] = []
 
+            used_unadjusted_raw_derivation = False
             for g_start, g_end in missing_gaps:
                 for c_start, c_end in _split_chunk(g_start, g_end, max_chunk):
                     if fetcher is not None:
                         api_calls_made += 1
                         fetched_ranges.append({"from": c_start.isoformat(), "to": c_end.isoformat()})
                         chunk_rows = fetcher(clean_sym, clean_exch, base_tf, c_start, c_end)
+                        used_unadjusted_raw_derivation = True
                         if adj_mode != "raw":
                             actions = self.list_corporate_actions(clean_sym, clean_exch)
                             if actions:
@@ -331,7 +364,20 @@ class HistoricalDataManager(
                                 provider=eff_provider,
                                 adjustment_mode="raw",
                             )
-                            if self._check_history_catalog_covers_range(
+                            raw_has_partial = (
+                                base_tf == "1day"
+                                and self._has_unsettled_intraday_partial(
+                                    symbol=clean_sym,
+                                    exchange=clean_exch,
+                                    base_tf=base_tf,
+                                    start_d=c_start,
+                                    end_d=c_end,
+                                    provider=eff_provider,
+                                    instrument_id=inst_id,
+                                    refresh_today_intraday=refresh_today_intraday,
+                                )
+                            )
+                            if (not raw_has_partial) and self._check_history_catalog_covers_range(
                                 raw_hist_entry,
                                 c_start,
                                 c_end,
@@ -347,14 +393,47 @@ class HistoricalDataManager(
                                     adjustment_mode="raw",
                                 )
                                 if raw_rows:
-                                    self._ensure_corporate_actions_synced(clean_sym, clean_exch)
-                                    actions = self.list_corporate_actions(clean_sym, clean_exch)
-                                    chunk_rows = (
-                                        apply_corporate_actions(raw_rows, actions, adj_mode)
-                                        if actions
-                                        else list(raw_rows)
+                                    self._ensure_corporate_actions_synced(
+                                        clean_sym,
+                                        clean_exch,
+                                        instrument_type=instrument_type,
+                                        from_date=c_start,
+                                        to_date=c_end,
                                     )
-                                    derived_from_raw = True
+                                    actions = self.list_corporate_actions(clean_sym, clean_exch)
+                                    raw_is_prov_adj = bool((raw_hist_entry or {}).get("provider_adjusted"))
+                                    if raw_is_prov_adj:
+                                        # Provider raw rows already include historical splits/bonuses as-of cache sync date;
+                                        # only reuse them if no new split/bonus/event occurred after raw was cached.
+                                        raw_sync_iso = str((raw_hist_entry or {}).get("last_synced_at") or "")[:10]
+                                        stale_post_action = any(
+                                            _action_has_effective_adjustment(a)
+                                            and str(a.get("ex_date") or "")[:10] > raw_sync_iso
+                                            and c_start.isoformat() < str(a.get("ex_date") or "")[:10]
+                                            for a in (actions or [])
+                                        ) if raw_sync_iso else False
+                                        if not stale_post_action:
+                                            if adj_mode == "total_return" and actions:
+                                                div_actions = [
+                                                    a for a in actions
+                                                    if str(a.get("action_type") or "").strip().lower() == "dividend"
+                                                ]
+                                                chunk_rows = (
+                                                    apply_corporate_actions(raw_rows, div_actions, "total_return")
+                                                    if div_actions
+                                                    else [dict(r) for r in raw_rows]
+                                                )
+                                            else:
+                                                chunk_rows = [dict(r) for r in raw_rows]
+                                            derived_from_raw = True
+                                    else:
+                                        used_unadjusted_raw_derivation = True
+                                        chunk_rows = (
+                                            apply_corporate_actions(raw_rows, actions, adj_mode)
+                                            if actions
+                                            else list(raw_rows)
+                                        )
+                                        derived_from_raw = True
 
                         if not derived_from_raw:
                             api_calls_made += 1
@@ -474,7 +553,12 @@ class HistoricalDataManager(
                                     ).fetchall()
                                     if legacy_sql:
                                         existing_rows = [dict(r) for r in legacy_sql]
-                            merged_by_ts = {str(r["ts_ist"]): r for r in existing_rows}
+                            new_trade_dates = {str(r["trade_date"]) for r in normalized_new}
+                            merged_by_ts = {
+                                str(r["ts_ist"]): r
+                                for r in existing_rows
+                                if str(r.get("trade_date") or "") not in new_trade_dates
+                            }
                             for r in normalized_new:
                                 merged_by_ts[str(r["ts_ist"])] = r
                             ordered_all = [merged_by_ts[k] for k in sorted(merged_by_ts.keys())]
@@ -488,6 +572,15 @@ class HistoricalDataManager(
                         rows_inserted = len(all_candles)
                     else:
                         if adj_mode == "raw":
+                            if base_tf == "1day" and dates_with_data:
+                                td_list = sorted(dates_with_data)
+                                for idx in range(0, len(td_list), 400):
+                                    chunk_tds = td_list[idx : idx + 400]
+                                    ph = ",".join("?" for _ in chunk_tds)
+                                    conn.execute(
+                                        f"DELETE FROM candles WHERE instrument_id = ? AND provider = ? AND timeframe = ? AND trade_date IN ({ph})",
+                                        (inst_id, eff_provider, base_tf, *chunk_tds),
+                                    )
                             conn.executemany(
                                 """
                                 INSERT OR REPLACE INTO candles
@@ -522,6 +615,15 @@ class HistoricalDataManager(
                                 (inst_id, eff_provider, base_tf),
                             ).fetchone()
                         else:
+                            if base_tf == "1day" and dates_with_data:
+                                td_list = sorted(dates_with_data)
+                                for idx in range(0, len(td_list), 400):
+                                    chunk_tds = td_list[idx : idx + 400]
+                                    ph = ",".join("?" for _ in chunk_tds)
+                                    conn.execute(
+                                        f"DELETE FROM candles_adjusted WHERE symbol = ? AND exchange = ? AND timeframe = ? AND provider = ? AND adjustment_mode = ? AND trade_date IN ({ph})",
+                                        (clean_sym, clean_exch, base_tf, eff_provider, adj_mode, *chunk_tds),
+                                    )
                             conn.executemany(
                                 """
                                 INSERT OR REPLACE INTO candles_adjusted
@@ -587,11 +689,25 @@ class HistoricalDataManager(
                     if known_min_data_iso is None or h_min < known_min_data_iso:
                         known_min_data_iso = h_min
 
+                save_now_dt = _hist_now_ist()
+                save_cur_min = save_now_dt.hour * 60 + save_now_dt.minute
+                today_is_intraday_1d = (
+                    base_tf == "1day"
+                    and today_ist.weekday() < 5
+                    and not is_exchange_holiday(today_ist, clean_exch)
+                    and self._daily_open_minute(clean_exch) <= save_cur_min < self._daily_settlement_minute(clean_exch)
+                )
+
                 coverage_rows = []
                 for d_item in checked_weekdays:
                     d_iso = d_item.isoformat()
                     if d_iso in dates_with_data:
-                        coverage_rows.append((inst_id, clean_sym, clean_exch, eff_provider, base_tf, d_iso, "data", now_ist_str))
+                        cov_status = (
+                            "intraday_partial"
+                            if (d_item == today_ist and today_is_intraday_1d)
+                            else "data"
+                        )
+                        coverage_rows.append((inst_id, clean_sym, clean_exch, eff_provider, base_tf, d_iso, cov_status, now_ist_str))
                     elif is_exchange_holiday(d_item, clean_exch):
                         coverage_rows.append((inst_id, clean_sym, clean_exch, eff_provider, base_tf, d_iso, "exchange_holiday", now_ist_str))
                     elif known_min_data_iso is not None and d_iso < known_min_data_iso and d_item < (today_ist - timedelta(days=1)):
@@ -609,6 +725,20 @@ class HistoricalDataManager(
                         coverage_rows,
                     )
 
+                prov_adj_arg: Optional[bool]
+                if fetcher is not None or used_unadjusted_raw_derivation:
+                    prov_adj_arg = False
+                elif all_candles and eff_provider in {"upstox", "zerodha", "yfinance"}:
+                    if (
+                        history_entry is not None
+                        and not history_entry.get("provider_adjusted")
+                        and int(history_entry.get("row_count") or 0) > 0
+                    ):
+                        prov_adj_arg = False
+                    else:
+                        prov_adj_arg = True
+                else:
+                    prov_adj_arg = None
                 updated_history = self._upsert_asset_history(
                     conn,
                     instrument_id=inst_id,
@@ -624,6 +754,7 @@ class HistoricalDataManager(
                     checked_end=end_d,
                     parquet_months=touched_months,
                     row_count_override=parquet_meta[0] if parquet_meta is not None else None,
+                    provider_adjusted=prov_adj_arg,
                 )
                 conn.commit()
         elif history_entry is None:

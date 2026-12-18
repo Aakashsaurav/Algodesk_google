@@ -126,6 +126,23 @@ class HistoricalStorageMixin:
         return config.PARQUET_DIR
 
     @staticmethod
+    def _now_ist() -> datetime:
+        import core.historical as _pkg
+
+        return _pkg.datetime.now(tz=IST_TZ)
+
+    @staticmethod
+    def _daily_open_minute(exchange: str) -> int:
+        clean_exch = (exchange or "NSE").strip().upper()
+        return 9 * 60 if clean_exch in {"MCX", "MCX_FO"} else (9 * 60 + 15)
+
+    @staticmethod
+    def _daily_settlement_minute(exchange: str) -> int:
+        clean_exch = (exchange or "NSE").strip().upper()
+        # Allow NSE/BSE ~15 min after 15:30 close for official VWAP EOD close & volume finalization
+        return (23 * 60 + 55) if clean_exch in {"MCX", "MCX_FO"} else (15 * 60 + 45)
+
+    @staticmethod
     def _safe_token(value: str, fallback: str = "X") -> str:
         cleaned = "".join(ch if (ch.isalnum() or ch in {"_", "-", "."}) else "_" for ch in (value or "").strip())
         return cleaned or fallback
@@ -429,6 +446,12 @@ class HistoricalStorageMixin:
             conn.execute(
                 "UPDATE asset_data_history SET instrument_id = UPPER(exchange) || ':' || UPPER(symbol) WHERE instrument_id = '';"
             )
+        if "provider_adjusted" not in adh_cols:
+            conn.execute("ALTER TABLE asset_data_history ADD COLUMN provider_adjusted INTEGER NOT NULL DEFAULT 0;")
+            conn.execute(
+                "UPDATE asset_data_history SET provider_adjusted = 1 "
+                "WHERE LOWER(provider) IN ('upstox', 'zerodha', 'yfinance');"
+            )
         conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_asset_history_lookup ON asset_data_history (symbol, exchange, timeframe);"
         )
@@ -471,6 +494,7 @@ class HistoricalStorageMixin:
                 symbol TEXT NOT NULL,
                 exchange TEXT NOT NULL,
                 as_of_date TEXT NOT NULL,
+                synced_from_date TEXT NOT NULL DEFAULT '',
                 last_synced_at TEXT NOT NULL,
                 source TEXT NOT NULL DEFAULT 'nse_mcp',
                 actions_count INTEGER NOT NULL DEFAULT 0,
@@ -478,6 +502,30 @@ class HistoricalStorageMixin:
                 error TEXT NOT NULL DEFAULT '',
                 PRIMARY KEY (symbol, exchange)
             );
+            """
+        )
+        ca_sync_cols = {
+            str(r["name"])
+            for r in conn.execute("PRAGMA table_info(corporate_action_sync_log)").fetchall()
+        }
+        if "synced_from_date" not in ca_sync_cols:
+            conn.execute(
+                "ALTER TABLE corporate_action_sync_log ADD COLUMN synced_from_date TEXT NOT NULL DEFAULT '';"
+            )
+
+        # Reclassify any legacy `1day` rows that were written mid-session before EOD settlement
+        # so subsequent runs automatically re-fetch the final settled EOD OHLCV & volume.
+        conn.execute(
+            """
+            UPDATE download_coverage
+            SET status = 'intraday_partial'
+            WHERE timeframe = '1day'
+              AND status = 'data'
+              AND substr(updated_at, 1, 10) = covered_date
+              AND substr(updated_at, 12, 5) >= '09:00'
+              AND substr(updated_at, 12, 5) < (
+                  CASE WHEN UPPER(exchange) IN ('MCX', 'MCX_FO') THEN '23:55' ELSE '15:45' END
+              );
             """
         )
         conn.execute(
@@ -535,6 +583,10 @@ class HistoricalStorageMixin:
             inst_id = str(row["instrument_id"] or "")
         except Exception:
             inst_id = ""
+        try:
+            prov_adj = bool(int(row["provider_adjusted"] or 0))
+        except Exception:
+            prov_adj = False
         return {
             "instrument_id": inst_id or f"{row['exchange']}:{row['symbol']}",
             "symbol": str(row["symbol"]),
@@ -542,6 +594,7 @@ class HistoricalStorageMixin:
             "timeframe": str(row["timeframe"]),
             "provider": str(row["provider"]),
             "adjustment_mode": str(row["adjustment_mode"]),
+            "provider_adjusted": prov_adj,
             "start_date": str(row["start_date"]),
             "end_date": str(row["end_date"]),
             "missing_dates": list(missing_dates),
@@ -625,6 +678,7 @@ class HistoricalStorageMixin:
         instrument_id: Optional[str] = None,
         parquet_months: Optional[List[str]] = None,
         row_count_override: Optional[int] = None,
+        provider_adjusted: Optional[bool] = None,
     ) -> Dict[str, Any]:
         """Recompute and persist the authoritative SQLite asset_data_history row."""
         inst_id = instrument_id or self._resolve_instrument_id(symbol, exchange)
@@ -646,7 +700,7 @@ class HistoricalStorageMixin:
         ).fetchall()
         data_dates: Set[str] = set(observed_dates)
         for r in cov_rows:
-            if str(r["status"]) == "data":
+            if str(r["status"]) in {"data", "intraday_partial"}:
                 data_dates.add(str(r["covered_date"]))
 
         data_span_candidates: List[str] = list(data_dates)
@@ -699,13 +753,20 @@ class HistoricalStorageMixin:
             ).fetchone()
             total_rows = int(agg["cnt"] or 0) if agg else 0
 
+        if provider_adjusted is not None:
+            eff_prov_adj = 1 if provider_adjusted else 0
+        elif existing is not None and "provider_adjusted" in existing.keys():
+            eff_prov_adj = int(existing["provider_adjusted"] or 0)
+        else:
+            eff_prov_adj = 0
+
         conn.execute(
             """
             INSERT OR REPLACE INTO asset_data_history
-            (instrument_id, symbol, exchange, timeframe, provider, adjustment_mode, start_date, end_date,
-             missing_dates_json, verified_holidays_json, parquet_months_json,
+            (instrument_id, symbol, exchange, timeframe, provider, adjustment_mode, provider_adjusted,
+             start_date, end_date, missing_dates_json, verified_holidays_json, parquet_months_json,
              row_count, storage_backend, last_synced_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 inst_id,
@@ -714,6 +775,7 @@ class HistoricalStorageMixin:
                 base_tf,
                 provider,
                 adjustment_mode,
+                eff_prov_adj,
                 span_start_str,
                 span_end_str,
                 json.dumps(missing_dates),
@@ -731,6 +793,7 @@ class HistoricalStorageMixin:
             "timeframe": base_tf,
             "provider": provider,
             "adjustment_mode": adjustment_mode,
+            "provider_adjusted": bool(eff_prov_adj),
             "start_date": span_start_str,
             "end_date": span_end_str,
             "missing_dates": missing_dates,
@@ -740,6 +803,65 @@ class HistoricalStorageMixin:
             "storage_backend": storage_backend,
             "last_synced_at": now_ist_str,
         }
+
+    def _has_unsettled_intraday_partial(
+        self,
+        *,
+        symbol: str,
+        exchange: str,
+        base_tf: str,
+        start_d: date,
+        end_d: date,
+        provider: Optional[str] = None,
+        instrument_id: Optional[str] = None,
+        refresh_today_intraday: bool = False,
+    ) -> bool:
+        """
+        Return True if any cached `1day` row in `[start_d, end_d]` was saved as
+        `intraday_partial` during active trading hours and is now eligible for an
+        EOD settled refresh (either from a prior day or after today's market settlement).
+        """
+        if base_tf != "1day":
+            return False
+        inst_id = instrument_id or self._resolve_instrument_id(symbol, exchange)
+        eff_prov = (provider or "").strip().lower()
+        with self._connect() as conn:
+            if eff_prov:
+                rows = conn.execute(
+                    """
+                    SELECT covered_date FROM download_coverage
+                    WHERE (instrument_id = ? OR (symbol = ? AND exchange = ?))
+                      AND provider = ?
+                      AND timeframe = '1day'
+                      AND status = 'intraday_partial'
+                      AND covered_date >= ? AND covered_date <= ?
+                    """,
+                    (inst_id, symbol, exchange, eff_prov, start_d.isoformat(), end_d.isoformat()),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    """
+                    SELECT covered_date FROM download_coverage
+                    WHERE (instrument_id = ? OR (symbol = ? AND exchange = ?))
+                      AND timeframe = '1day'
+                      AND status = 'intraday_partial'
+                      AND covered_date >= ? AND covered_date <= ?
+                    """,
+                    (inst_id, symbol, exchange, start_d.isoformat(), end_d.isoformat()),
+                ).fetchall()
+        if not rows:
+            return False
+        now_ist_dt = self._now_ist()
+        today_iso = now_ist_dt.date().isoformat()
+        cur_min = now_ist_dt.hour * 60 + now_ist_dt.minute
+        settle_min = self._daily_settlement_minute(exchange)
+        for r in rows:
+            cov_d = str(r["covered_date"] or "")
+            if cov_d < today_iso:
+                return True
+            if cov_d == today_iso and (cur_min >= settle_min or refresh_today_intraday):
+                return True
+        return False
 
     def _get_covered_dates(
         self,
@@ -753,7 +875,10 @@ class HistoricalStorageMixin:
         adjustment_mode: Optional[str] = None,
         instrument_id: Optional[str] = None,
     ) -> Set[date]:
-        today_ist = datetime.now(tz=IST_TZ).date()
+        now_ist_dt = self._now_ist()
+        today_ist = now_ist_dt.date()
+        cur_min = now_ist_dt.hour * 60 + now_ist_dt.minute
+        settle_min = self._daily_settlement_minute(exchange)
         eff_adj = str(adjustment_mode or "raw").strip().lower()
         eff_prov = (provider or "").strip().lower()
         inst_id = instrument_id or self._resolve_instrument_id(symbol, exchange)
@@ -798,6 +923,7 @@ class HistoricalStorageMixin:
             }
 
         covered: Set[date] = set()
+        settled_partial_dates: Set[str] = set()
         for r in rows:
             try:
                 d_val = date.fromisoformat(r["covered_date"])
@@ -805,6 +931,10 @@ class HistoricalStorageMixin:
                 # Provider outages/missing dates MUST be retried, never treated as permanently covered.
                 if status == "provider_missing":
                     continue
+                if status == "intraday_partial":
+                    if timeframe == "1day" and (d_val < today_ist or (d_val == today_ist and cur_min >= settle_min)):
+                        settled_partial_dates.add(r["covered_date"])
+                        continue
                 if status in {"holiday", "exchange_holiday"}:
                     # Only skip verified exchange holidays (never freeze recent or non-holiday outages)
                     if d_val >= (today_ist - timedelta(days=1)):
@@ -823,6 +953,8 @@ class HistoricalStorageMixin:
                 pass
         if adj_present:
             for d_str in adj_present:
+                if d_str in settled_partial_dates:
+                    continue
                 try:
                     covered.add(date.fromisoformat(d_str))
                 except ValueError:
