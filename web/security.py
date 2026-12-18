@@ -143,6 +143,7 @@ _BUILTIN_PLUGIN_PATHS: Set[Path] = {
             (_REPO_ROOT / "backtest" / "strategies" / "ema_crossover.py"),
             (_REPO_ROOT / "backtest" / "strategies" / "range_breakout_volume_surge.py"),
             (_REPO_ROOT / "backtest" / "strategies" / "rs_supertrend_rsi_horizontal_breakout.py"),
+            (_REPO_ROOT / "backtest" / "strategies" / "rs_supertrend_rsi_horizontal_breakout_2.py"),
             (_REPO_ROOT / "backtest" / "strategies" / "rsi_mean_reversion.py"),
             (_REPO_ROOT / "backtest" / "strategies" / "supertrend_atr.py"),
             (_REPO_ROOT / "backtest" / "strategies" / "support_resistance_structure.py"),

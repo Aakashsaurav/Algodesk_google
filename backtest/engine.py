@@ -38,6 +38,8 @@ from charges.calculator import (
     ChargeBreakdown,
     SEGMENT_LABELS,
     charges_engine,
+    estimate_leg_variable_rate,
+    fixed_order_fee_buffer,
     infer_segment_and_holding,
 )
 from config import IST_TZ, config
@@ -53,6 +55,7 @@ from core.historical import (
     parse_timeframe,
     resolve_base_timeframe,
 )
+from core.historical.adjustments.corporate_actions import _is_fno_contract, _is_index_symbol
 from core.jobs import JobCancelledError
 from execution.simulator import (
     compute_stop_fill_price,
@@ -576,6 +579,7 @@ class BacktestEngine:
         roll_days_before_expiry: int = 2,
         roll_cost_bps: float = 5.0,
         roll_dates: Optional[List[str]] = None,
+        allow_zero_volume_derivative_fills: bool = False,
         collect_export: bool = False,
         fetcher: Optional[Callable[..., List[Dict[str, Any]]]] = None,
         progress_cb: Optional[Callable[[int, int, str], None]] = None,
@@ -611,10 +615,31 @@ class BacktestEngine:
         elif eff_side == "SHORT":
             eff_side = "SELL"
         has_custom_direction = type(strat_inst).signal_direction_at is not BacktestStrategy.signal_direction_at
+        _pre_cs = None
+        _pre_it = instrument_type
+        try:
+            from core.instruments import instrument_index
+
+            _pre_c = instrument_index.get_contract(
+                clean_sym,
+                exchange=clean_exch,
+                instrument_type=instrument_type,
+                as_of_date=(to_date or "").strip() or None,
+            )
+            if _pre_c is not None:
+                _pre_cs = getattr(_pre_c, "segment", None)
+                if not _pre_it:
+                    _pre_it = getattr(_pre_c, "instrument_type", None)
+        except Exception:
+            pass
         eff_segment, eff_holding = infer_segment_and_holding(
             tf,
             segment=segment,
             holding_type=holding_type,
+            symbol=clean_sym,
+            exchange=clean_exch,
+            instrument_type=_pre_it,
+            contract_segment=_pre_cs,
         )
         sq_hhmm = parse_hhmm(intraday_square_off_time) if is_intraday_tf else None
         sq_reason = f"INTRADAY_{sq_hhmm[0]:02d}{sq_hhmm[1]:02d}_OPEN" if sq_hhmm else ""
@@ -771,11 +796,21 @@ class BacktestEngine:
             )
         if preload_fallback_note:
             warnings.append(preload_fallback_note)
-        if resolved_adj_mode == "raw" and disc_report.get("has_unadjusted_discontinuity"):
+        is_ca_exempt = _is_fno_contract(dl_meta["symbol"], dl_meta["exchange"], instrument_type) or _is_index_symbol(
+            dl_meta["symbol"], instrument_type
+        )
+        if not is_ca_exempt and resolved_adj_mode == "raw" and disc_report.get("has_unadjusted_discontinuity"):
             first_d = disc_report["discontinuities"][0]
             warnings.append(
                 f"Raw (unadjusted) prices contain a {first_d['return_pct']:+.2f}% single-bar jump on "
                 f"{first_d['date']} ({first_d['prev_close']:.2f} → {first_d['close']:.2f}) without corporate-action adjustment."
+            )
+        zero_vol_bars_count = sum(1 for r in rows if int(float(r.get("volume") or 0)) <= 0)
+        zero_vol_pct = round((zero_vol_bars_count / max(1, len(rows))) * 100.0, 2)
+        if zero_vol_bars_count > 0 and (zero_vol_bars_count == len(rows) or zero_vol_pct >= 50.0):
+            warnings.append(
+                f"{dl_meta['symbol']} has {zero_vol_bars_count}/{len(rows)} ({zero_vol_pct:.1f}%) zero-volume bar(s); "
+                "volume-participation caps are inactive on zero-volume bars."
             )
         if req_bars > 0 and len(all_rows) < req_bars:
             warnings.append(
@@ -972,11 +1007,11 @@ class BacktestEngine:
             if eff_max_pos_pct is not None:
                 alloc_budget = min(alloc_budget, cash * (eff_max_pos_pct / 100.0))
 
-            from charges.calculator import charges_engine
-
-            est_rate = (charges_cfg.slippage_bps / 10000.0) + charges_cfg.stt_buy_pct + charges_cfg.stamp_duty_buy_pct + 0.001
+            leg_cfg = charges_engine.resolve_config_for_date(charges_cfg, bar_ts[:10], overrides=ov)
+            est_rate = estimate_leg_variable_rate(entry_side, leg_cfg, include_slippage=True)
+            fee_buf = fixed_order_fee_buffer(entry_side, leg_cfg)
             unit_cash_req = fill_px * (margin_rate + est_rate)
-            qty = int(max(0.0, alloc_budget - charges_cfg.brokerage_flat_per_order * 1.2) // max(0.05, unit_cash_req))
+            qty = int(max(0.0, alloc_budget - fee_buf) // max(0.05, unit_cash_req))
             if max_vol_qty > 0:
                 qty = min(qty, max_vol_qty)
             if _lot_size > 1:
@@ -984,7 +1019,7 @@ class BacktestEngine:
             if qty < _lot_size:
                 return False
             leg = charges_engine.calculate_leg(
-                side=entry_side, price=fill_px, quantity=qty, cfg=charges_cfg, include_slippage=True
+                side=entry_side, price=fill_px, quantity=qty, cfg=leg_cfg, include_slippage=True
             )
             req_margin = (qty * fill_px) * margin_rate
             leg_total_cost = leg.total_cost_including_slippage
@@ -998,7 +1033,7 @@ class BacktestEngine:
                 if qty < _lot_size:
                     return False
                 leg = charges_engine.calculate_leg(
-                    side=entry_side, price=fill_px, quantity=qty, cfg=charges_cfg, include_slippage=True
+                    side=entry_side, price=fill_px, quantity=qty, cfg=leg_cfg, include_slippage=True
                 )
                 req_margin = (qty * fill_px) * margin_rate
                 leg_total_cost = leg.total_cost_including_slippage
@@ -1050,8 +1085,9 @@ class BacktestEngine:
             exit_px_raw = exit_px_eff
             from charges.calculator import ChargeBreakdown, charges_engine
 
+            exit_leg_cfg = charges_engine.resolve_config_for_date(charges_cfg, exit_date_str[:10], overrides=ov)
             exit_leg = charges_engine.calculate_leg(
-                side=exit_side, price=exit_px_raw, quantity=shares, cfg=charges_cfg, include_slippage=True
+                side=exit_side, price=exit_px_raw, quantity=shares, cfg=exit_leg_cfg, include_slippage=True
             )
             exit_total_cost = exit_leg.total_cost_including_slippage
             cum_charges_paid += exit_total_cost
@@ -1120,6 +1156,8 @@ class BacktestEngine:
             margin_blocked = 0.0
 
         n_rows = len(rows)
+        blocked_zero_volume_entries = 0
+        blocked_zero_volume_exits = 0
         for i, bar in enumerate(rows):
             if cancel_event is not None and (i % 50 == 0) and cancel_event.is_set():
                 raise JobCancelledError("Backtest cancelled by operator.")
@@ -1127,6 +1165,9 @@ class BacktestEngine:
             bar_close = float(bar["close"])
             bar_high = float(bar["high"])
             bar_low = float(bar["low"])
+            bar_vol = int(float(bar.get("volume") or 0))
+            bar_has_volume = bar_vol > 0
+            block_deriv_zero_vol = bool(is_derivative_req and not allow_zero_volume_derivative_fills and not bar_has_volume)
             bar_ts = format_bar_timestamp(bar, tf)
             cur_day = str(bar.get("trade_date") or bar_ts)[:10]
             next_day = str(rows[i + 1].get("trade_date") or format_bar_timestamp(rows[i + 1], tf))[:10] if i + 1 < n_rows else ""
@@ -1136,14 +1177,20 @@ class BacktestEngine:
 
             # 1) Execute pending STRATEGY_EXIT from previous bar at THIS bar's open (strictly i > entry_bar_idx)
             if shares > 0 and pending_exit and i > entry_bar_idx:
-                _close_trade(bar_open, bar_ts, i, "STRATEGY_EXIT")
-                pending_exit = False
+                if block_deriv_zero_vol:
+                    blocked_zero_volume_exits += 1
+                else:
+                    _close_trade(bar_open, bar_ts, i, "STRATEGY_EXIT")
+                    pending_exit = False
             else:
                 pending_exit = False
 
             # 1b) Intraday configured open-bar square-off (e.g. 15:10 IST open bar)
             if shares > 0 and at_or_after_sq:
-                _close_trade(bar_open, bar_ts, i, sq_reason)
+                if block_deriv_zero_vol:
+                    blocked_zero_volume_exits += 1
+                else:
+                    _close_trade(bar_open, bar_ts, i, sq_reason)
 
             # 2) Execute pending ENTRY from previous bar at THIS bar's open (never on last bar or EOD/square-off bar)
             entered_this_bar = False
@@ -1156,8 +1203,10 @@ class BacktestEngine:
                 and not at_or_after_sq
                 and not (eff_expiry and cur_day >= eff_expiry)
             ):
-                bar_vol = int(float(bar.get("volume") or 0))
-                entered_this_bar = _open_trade(bar_open, bar_ts, i, pending_entry_side, bar_vol=bar_vol)
+                if block_deriv_zero_vol:
+                    blocked_zero_volume_entries += 1
+                else:
+                    entered_this_bar = _open_trade(bar_open, bar_ts, i, pending_entry_side, bar_vol=bar_vol)
             pending_entry_side = None
 
             # 3) Intrabar SL / Step-Trailing SL / TSL / TP / MIS EOD square-off
@@ -1206,7 +1255,7 @@ class BacktestEngine:
                         cum_charges_paid += roll_cost_inr
                         if total_charges_acc is not None:
                             total_charges_acc.slippage_cost += roll_cost_inr
-                    reopened = _open_trade(bar_close, bar_ts, i, roll_dir, bar_vol=int(float(bar.get("volume") or 0)))
+                    reopened = _open_trade(bar_close, bar_ts, i, roll_dir, bar_vol=bar_vol)
                     roll_events.append(
                         {
                             "date": bar_day_str,
@@ -1223,7 +1272,10 @@ class BacktestEngine:
                     exit_reason = "EXPIRY_SETTLEMENT"
 
                 if exit_reason:
-                    _close_trade(exit_px, bar_ts, i, exit_reason, pre_slipped=stop_triggered)
+                    if block_deriv_zero_vol and exit_reason != "EXPIRY_SETTLEMENT":
+                        blocked_zero_volume_exits += 1
+                    else:
+                        _close_trade(exit_px, bar_ts, i, exit_reason, pre_slipped=stop_triggered)
 
             # 4) Evaluate strategy signals at bar `i` close -> schedule for NEXT bar `i + 1` open!
             # Enforce minimum recursive indicator warm-up (5x max recursive period) against the
@@ -1282,6 +1334,12 @@ class BacktestEngine:
             if raw_curve:
                 raw_curve[-1]["equity"] = round(cash, 2)
                 raw_curve_gross[-1]["equity"] = round(cash + cum_charges_paid, 2)
+
+        if blocked_zero_volume_entries > 0 or blocked_zero_volume_exits > 0:
+            warnings.append(
+                f"Blocked {blocked_zero_volume_entries} derivative entry and {blocked_zero_volume_exits} derivative exit "
+                "fill(s) on synthetic zero-volume bars (set allow_zero_volume_derivative_fills=True to override)."
+            )
 
         final_equity = cash
         canon = compute_canonical_backtest_metrics(
@@ -1441,6 +1499,13 @@ class BacktestEngine:
             "lot_size": eff_lot_size,
             "contract_expiry": eff_expiry,
             "is_futures_contract": is_futures_contract,
+            "zero_volume_guards": {
+                "zero_volume_bars": zero_vol_bars_count,
+                "zero_volume_pct": zero_vol_pct,
+                "blocked_entries": blocked_zero_volume_entries,
+                "blocked_exits": blocked_zero_volume_exits,
+                "allow_zero_volume_derivative_fills": bool(allow_zero_volume_derivative_fills),
+            },
             "fno_margin_model": {
                 "is_derivative": is_derivative_req,
                 "is_futures": is_futures_contract,

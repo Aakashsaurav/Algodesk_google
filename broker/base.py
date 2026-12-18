@@ -87,6 +87,14 @@ def build_position_identity(
     ex = (exchange or "NSE").strip().upper()
     sym = (symbol or "").strip().upper()
     seg = (segment or "").strip().upper()
+    if seg in {"EQUITY", "NSE_EQ", "BSE_EQ", "NSE", "BSE"}:
+        seg = "EQ"
+    elif seg in {"FUTURES", "FUTSTK", "FUTIDX"}:
+        seg = "FUT"
+    elif seg in {"OPTIONS", "OPTSTK", "OPTIDX"}:
+        seg = "OPT"
+    elif seg in {"COMMODITY", "MCX_FO"}:
+        seg = "COM"
     if not seg:
         if ex in {"NFO", "BFO", "MCX"} or expiry or option_type:
             seg = "OPT" if option_type else "FUT"
@@ -900,6 +908,10 @@ class BrokerBase(ABC):
     @abstractmethod
     def get_positions(self) -> Sequence[BrokerPosition]:
         """Return all open positions known to the broker."""
+
+    def get_holdings(self) -> Sequence[BrokerPosition]:
+        """Return long-term CNC demat holdings known to the broker (default empty if unsupported)."""
+        return []
 
     @abstractmethod
     def get_balance(self) -> AccountBalance:

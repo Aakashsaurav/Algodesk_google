@@ -10,7 +10,7 @@ from __future__ import annotations
 import json
 import logging
 from datetime import datetime
-from typing import Any, Dict, List, Optional, Set
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 from broker.base import BrokerBase, build_position_identity
 from config import IST_TZ, config
@@ -361,12 +361,16 @@ def reconcile_positions(
         ident_meta: Dict[str, Dict[str, Any]] = {}
         deps_by_ident: Dict[str, List[str]] = {}
         managed_syms: Set[str] = set()
+        cnc_idents: Set[str] = set()
+        cnc_syms: Set[str] = set()
         for rt in target_deps:
             dep_exch = str(rt.get("exchange") or "NSE").strip().upper()
             dep_prod = str((rt.get("spec") or {}).get("product") or "MIS").strip().upper()
             for sym, pos in rt["positions"].items():
                 sym_u = sym.strip().upper()
                 managed_syms.add(sym_u)
+                if dep_prod == "CNC":
+                    cnc_syms.add(sym_u)
                 contract = manager._resolve_contract_locked(rt, sym_u)
                 ident = build_position_identity(
                     symbol=sym_u,
@@ -378,6 +382,8 @@ def reconcile_positions(
                     strike=contract.strike,
                     option_type=contract.option_type,
                 )
+                if dep_prod == "CNC":
+                    cnc_idents.add(ident)
                 q_signed = int(pos.get("qty") or 0)
                 expected_by_ident[ident] = expected_by_ident.get(ident, 0) + q_signed
                 ident_meta[ident] = {
@@ -393,6 +399,8 @@ def reconcile_positions(
             for sym in rt["spec"].get("symbols") or []:
                 sym_u = str(sym).strip().upper()
                 managed_syms.add(sym_u)
+                if dep_prod == "CNC":
+                    cnc_syms.add(sym_u)
                 contract = manager._resolve_contract_locked(rt, sym_u)
                 ident = build_position_identity(
                     symbol=sym_u,
@@ -404,6 +412,8 @@ def reconcile_positions(
                     strike=contract.strike,
                     option_type=contract.option_type,
                 )
+                if dep_prod == "CNC":
+                    cnc_idents.add(ident)
                 deps_by_ident.setdefault(ident, []).append(rt["id"])
 
     trading_broker = str(manager._selections.load().get("trading_broker") or "upstox").strip().lower()
@@ -412,13 +422,22 @@ def reconcile_positions(
     if broker_adapter is None:
         try:
             if not adapter.health_check(timeout=2.5).is_connected:
+                reason = f"{adapter.display_name} disconnected"
+                if manager._watchdog is not None:
+                    manager._watchdog.report_dimension(
+                        "position_reconciliation",
+                        healthy=False,
+                        error=reason,
+                    )
                 return {
-                    "ok": True,
+                    "ok": False,
                     "skipped": True,
-                    "reason": f"{adapter.display_name} disconnected",
+                    "position_error": reason,
+                    "reason": reason,
                     "checked_deployments": len(target_deps),
                     "mismatches": [],
                     "external_positions": [],
+                    "external_holdings": [],
                     "halted_deployments": [],
                 }
         except Exception as exc:
@@ -432,10 +451,57 @@ def reconcile_positions(
                 "checked_deployments": len(target_deps),
                 "mismatches": [],
                 "external_positions": [],
+                "external_holdings": [],
                 "halted_deployments": [],
             }
 
     broker_positions = list(adapter.get_positions() or [])
+    broker_holdings: List[Any] = []
+    holdings_error = ""
+    if hasattr(adapter, "get_holdings"):
+        try:
+            broker_holdings = list(adapter.get_holdings() or [])
+        except NotImplementedError:
+            broker_holdings = []
+        except Exception as exc:
+            holdings_error = f"{exc.__class__.__name__}: {exc}"
+            logger.warning("Broker holdings read failed during reconciliation: %s", exc)
+            if cnc_idents or cnc_syms:
+                if manager._watchdog is not None:
+                    manager._watchdog.report_dimension("position_reconciliation", healthy=False, error=holdings_error)
+                return {
+                    "ok": False,
+                    "skipped": True,
+                    "holdings_error": holdings_error,
+                    "reason": holdings_error,
+                    "checked_deployments": len(target_deps),
+                    "mismatches": [],
+                    "external_positions": [],
+                    "external_holdings": [],
+                    "halted_deployments": [],
+                }
+
+    def _ident_match_tuple(ident: str) -> Optional[Tuple[str, str, str, str, str, str, str]]:
+        if "|" not in ident:
+            return None
+        try:
+            ex_p, seg_p, rest_p = ident.split("|", 2)
+            _ikey_p, sym_p, prod_p, exp_p, strike_p, opt_p = rest_p.rsplit("|", 5)
+            return (ex_p, seg_p, sym_p, prod_p, exp_p, strike_p, opt_p)
+        except ValueError:
+            return None
+
+    def _resolve_matching_ident(raw_ident: str) -> str:
+        if raw_ident in expected_by_ident or raw_ident in deps_by_ident:
+            return raw_ident
+        target_tup = _ident_match_tuple(raw_ident)
+        if target_tup is None:
+            return raw_ident
+        for cand in list(expected_by_ident.keys()) + [k for k in deps_by_ident.keys() if k not in expected_by_ident]:
+            if _ident_match_tuple(cand) == target_tup:
+                return cand
+        return raw_ident
+
     broker_by_ident: Dict[str, int] = {}
     for bp in broker_positions:
         sym_u = str(getattr(bp, "symbol", "") or "").strip().upper()
@@ -455,20 +521,7 @@ def reconcile_positions(
             strike=bp_meta.get("strike"),
             option_type=bp_meta.get("option_type"),
         )
-        matched_ident = bp_ident
-        if bp_ident not in expected_by_ident and bp_ident not in deps_by_ident:
-            bp_no_key = build_position_identity(
-                symbol=sym_u,
-                exchange=bp_exch,
-                segment=str(bp_meta.get("segment") or ""),
-                instrument_key="",
-                product=bp_prod,
-                expiry=bp_meta.get("expiry"),
-                strike=bp_meta.get("strike"),
-                option_type=bp_meta.get("option_type"),
-            )
-            if bp_no_key in expected_by_ident or bp_no_key in deps_by_ident:
-                matched_ident = bp_no_key
+        matched_ident = _resolve_matching_ident(bp_ident)
         signed_q = int(getattr(bp, "signed_quantity", getattr(bp, "quantity", 0)))
         broker_by_ident[matched_ident] = broker_by_ident.get(matched_ident, 0) + signed_q
         ident_meta.setdefault(
@@ -484,10 +537,60 @@ def reconcile_positions(
             },
         )
 
+    external_holdings: List[Dict[str, Any]] = []
+    for bh in broker_holdings:
+        sym_u = str(getattr(bh, "symbol", "") or "").strip().upper()
+        if not sym_u:
+            continue
+        bh_meta = getattr(bh, "metadata", None) or {}
+        bh_exch = str(getattr(bh, "exchange", "NSE") or "NSE").strip().upper()
+        bh_ikey = str(getattr(bh, "instrument_key", "") or "")
+        bh_ident = build_position_identity(
+            symbol=sym_u,
+            exchange=bh_exch,
+            segment=str(bh_meta.get("segment") or ""),
+            instrument_key=bh_ikey,
+            product="CNC",
+            expiry=bh_meta.get("expiry"),
+            strike=bh_meta.get("strike"),
+            option_type=bh_meta.get("option_type"),
+        )
+        matched_ident = _resolve_matching_ident(bh_ident)
+        signed_q = int(getattr(bh, "signed_quantity", getattr(bh, "quantity", 0)))
+        if signed_q == 0:
+            continue
+        bh_row_meta = {
+            "identity_key": matched_ident,
+            "symbol": sym_u,
+            "exchange": bh_exch,
+            "product": "CNC",
+            "expiry": bh_meta.get("expiry"),
+            "strike": bh_meta.get("strike"),
+            "option_type": bh_meta.get("option_type"),
+        }
+        if matched_ident in cnc_idents or sym_u in cnc_syms:
+            # Reconcile managed CNC strategies against authoritative demat holdings
+            # (avoid double-counting if broker already included the exact same CNC qty in positions)
+            if matched_ident not in broker_by_ident:
+                broker_by_ident[matched_ident] = signed_q
+                ident_meta.setdefault(matched_ident, bh_row_meta)
+        else:
+            # Long-term demat CNC holding with no active CNC deployment: track as external without halting MIS/NRML strategies
+            external_holdings.append(
+                {
+                    **bh_row_meta,
+                    "broker_qty": signed_q,
+                    "externally_managed": True,
+                    "holding": True,
+                    "policy": "demat_cnc_holding_isolated",
+                }
+            )
+
     all_idents = sorted(set(expected_by_ident.keys()) | set(broker_by_ident.keys()))
     mismatches: List[Dict[str, Any]] = []
     external_positions: List[Dict[str, Any]] = []
     affected_ids: Set[str] = set()
+    mismatch_broker_open_syms: Set[str] = set()
     for ident in all_idents:
         local_q = expected_by_ident.get(ident, 0)
         broker_q = broker_by_ident.get(ident, 0)
@@ -516,6 +619,8 @@ def reconcile_positions(
                 "externally_managed": is_unowned_external,
             }
         )
+        if broker_q != 0:
+            mismatch_broker_open_syms.add(sym_u)
         for did in deps_by_ident.get(ident, []):
             affected_ids.add(did)
         if not deps_by_ident.get(ident):
@@ -534,10 +639,23 @@ def reconcile_positions(
                 rt = manager._runtime.get(did)
                 if not rt:
                     continue
-                rt["stop_event"].set()
-                rt["status"] = "PAUSED"
+                dep_syms = {str(s).strip().upper() for s in (rt.get("spec") or {}).get("symbols") or []}
+                has_open = bool(rt.get("positions")) or bool(dep_syms & mismatch_broker_open_syms)
                 rt["last_error"] = f"Broker position mismatch: {summary_txt}"
-                rt["last_note"] = f"HALTED: Broker position mismatch detected ({summary_txt}). Reconcile manually before resuming."
+                if has_open:
+                    # Keep worker loop running in PAUSED_PROTECTING so SL/TP/TSL and 15:15 EOD
+                    # square-off continue protecting open exposure while blocking all new entries (I-17).
+                    rt["status"] = "PAUSED_PROTECTING"
+                    rt["protection_mode"] = "mismatch_protect_only"
+                    rt["last_note"] = (
+                        f"PAUSED (Protect-Only): Broker position mismatch detected ({summary_txt}). "
+                        "New entries blocked; SL/TP & EOD protection remain active."
+                    )
+                else:
+                    rt["stop_event"].set()
+                    rt["status"] = "PAUSED"
+                    rt["protection_mode"] = "flat"
+                    rt["last_note"] = f"HALTED: Broker position mismatch detected ({summary_txt}). Reconcile manually before resuming."
                 manager._persist_deployment_locked(rt)
                 halted_deployments.append(did)
 
@@ -556,6 +674,7 @@ def reconcile_positions(
                 "broker": adapter.name,
                 "mismatches": mismatches,
                 "external_positions": external_positions,
+                "external_holdings": external_holdings,
                 "halted_deployments": halted_deployments,
             },
         )
@@ -563,10 +682,10 @@ def reconcile_positions(
         try:
             eff_notifier.notify_event(
                 "POSITION_MISMATCH",
-                f"Position Mismatch on {adapter.name.upper()} — Live Deployments Halted",
+                f"Position Mismatch on {adapter.name.upper()} — Deployments Locked in Protect-Only / Halted",
                 [
                     *summary_lines,
-                    f"Halted deployments: {', '.join(halted_deployments)}",
+                    f"Affected deployments: {', '.join(halted_deployments)}",
                 ],
             )
         except Exception:
@@ -583,6 +702,8 @@ def reconcile_positions(
         "checked_deployments": len(target_deps),
         "mismatches": mismatches,
         "external_positions": external_positions,
+        "external_holdings": external_holdings,
+        "holdings_error": holdings_error or None,
         "halted_deployments": halted_deployments,
         "reconciled_at_ist": _now_ist(),
     }

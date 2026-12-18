@@ -1371,7 +1371,10 @@ class SafeStrat(BacktestStrategy):
             self.assertTrue(rec["ok"])
             self.assertEqual(len(rec["mismatches"]), 1)
             self.assertIn(did, rec["halted_deployments"])
-            self.assertEqual(mgr.get_deployment(did)["deployment"]["status"], "PAUSED")
+            dep_snap = mgr.get_deployment(did)["deployment"]
+            self.assertEqual(dep_snap["status"], "PAUSED_PROTECTING")
+            self.assertEqual(dep_snap["protection_mode"], "mismatch_protect_only")
+            self.assertFalse(mgr._runtime[did]["stop_event"].is_set())
             self.assertTrue(any("POSITION_MISMATCH" in m for m in sent_alerts))
             self.assertTrue(audit.verify_chain()["valid"])
 

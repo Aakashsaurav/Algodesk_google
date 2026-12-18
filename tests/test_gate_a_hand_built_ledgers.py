@@ -378,14 +378,14 @@ class TestGateAHandBuiltLedgers(unittest.TestCase):
         self._assert_trade_to_paisa(
             res["trades"][0],
             expected_side="BUY",
-            expected_qty=99,
+            expected_qty=100,
             expected_entry=1000.0,
             expected_exit=950.0,
             charges_profile="zero",
             segment="equity_delivery",
             reason_contains="STOP_LOSS",
         )
-        self.assertAlmostEqual(float(res["final_equity"]), 95_050.00, delta=0.01)
+        self.assertAlmostEqual(float(res["final_equity"]), 95_000.00, delta=0.01)
 
     def test_05_breakeven_stop_activation_and_exact_exit(self) -> None:
         """Ledger 05: trail_trigger_pct=3.0 arms breakeven at entry=1000.00; next bar drops to 990 -> exits @ 1000.00."""
@@ -563,14 +563,14 @@ class TestGateAHandBuiltLedgers(unittest.TestCase):
         self._assert_trade_to_paisa(
             tr,
             expected_side="BUY",
-            expected_qty=99,
+            expected_qty=100,
             expected_entry=1000.0,
             expected_exit=1056.0,
             charges_profile="zero",
             segment="equity_delivery",
             reason_contains="TRAILING_SL",
         )
-        self.assertAlmostEqual(float(res["final_equity"]), 105_544.00, delta=0.01)
+        self.assertAlmostEqual(float(res["final_equity"]), 105_600.00, delta=0.01)
 
     def test_10_multi_trade_compounding_with_zerodha_charges_and_slippage(self) -> None:
         """

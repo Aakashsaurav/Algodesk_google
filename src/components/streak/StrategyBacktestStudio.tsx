@@ -85,7 +85,7 @@ export function StrategyBacktestStudio({ meta, initialPreset, onRefreshMeta, onD
     const p = (meta?.default_charges_profile || meta?.selections?.trading_broker || meta?.selections?.trading_connection || 'zerodha').toLowerCase();
     return p === 'upstox' ? 'upstox' : 'zerodha';
   });
-  const [segment, setSegment] = useState<'equity_intraday' | 'equity_delivery' | 'equity_futures' | 'equity_options'>('equity_intraday');
+  const [segment, setSegment] = useState<'auto' | 'equity_intraday' | 'equity_delivery' | 'equity_futures' | 'equity_options'>('auto');
   const [slippageBps, setSlippageBps] = useState(3);
   const [spreadBps, setSpreadBps] = useState(5);
   const [maxVolumeParticipationPct, setMaxVolumeParticipationPct] = useState(2);
@@ -591,6 +591,7 @@ export function StrategyBacktestStudio({ meta, initialPreset, onRefreshMeta, onD
             <label className="space-y-1">
               <span className="block text-[11px] text-slate-400">Trading Segment</span>
               <select value={segment} onChange={(e) => setSegment(e.target.value as typeof segment)} className="h-9 w-full rounded-md border border-slate-700 bg-[#0b1120] px-2 text-xs text-slate-100">
+                <option value="auto">Auto-Detect (by Contract &amp; Timeframe)</option>
                 <option value="equity_intraday">Equity Intraday (MIS)</option>
                 <option value="equity_delivery">Equity Delivery (CNC)</option>
                 <option value="equity_futures">Equity Futures (NFO)</option>

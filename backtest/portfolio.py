@@ -64,6 +64,8 @@ from charges.calculator import (
     ChargesConfig,
     SEGMENT_LABELS,
     charges_engine,
+    estimate_leg_variable_rate,
+    fixed_order_fee_buffer,
     infer_segment_and_holding,
 )
 from config import IST_TZ, config
@@ -82,6 +84,7 @@ from core.historical import (
     normalize_timeframe,
     resolve_base_timeframe,
 )
+from core.historical.adjustments.corporate_actions import _is_fno_contract, _is_index_symbol
 from core.jobs import JobCancelledError
 from indicators.toolkit import (
     CANONICAL_INDICATOR_BACKEND,
@@ -799,6 +802,7 @@ class PortfolioBacktestEngine:
         backend: str = CANONICAL_INDICATOR_BACKEND,
         enforce_min_warmup: bool = True,
         preload_warmup: Optional[bool] = None,
+        allow_zero_volume_derivative_fills: bool = False,
         fetcher: Optional[Callable[..., List[Dict[str, Any]]]] = None,
         progress_cb: Optional[Callable[[int, int, str], None]] = None,
         cancel_event: Optional[threading.Event] = None,
@@ -838,11 +842,6 @@ class PortfolioBacktestEngine:
             eff_side = "BUY"
         elif eff_side == "SHORT":
             eff_side = "SELL"
-        eff_segment, eff_holding = infer_segment_and_holding(
-            tf,
-            segment=segment,
-            holding_type=holding_type,
-        )
 
         eff_as_of = as_of_date or (start_str if (universe and universe.strip().upper() != "CUSTOM") else None)
         resolved_syms, symbol_source, universe_meta = self._resolve_symbols(
@@ -857,6 +856,13 @@ class PortfolioBacktestEngine:
         )
         if not resolved_syms:
             raise ValueError("At least one symbol is required to run a backtest.")
+        eff_segment, eff_holding = infer_segment_and_holding(
+            tf,
+            segment=segment,
+            holding_type=holding_type,
+            symbol=resolved_syms[0] if len(resolved_syms) == 1 else None,
+            exchange=clean_exch,
+        )
 
         adj_consistency = self._hist.check_adjustment_consistency(
             resolved_syms,
@@ -941,7 +947,7 @@ class PortfolioBacktestEngine:
                 trail_step_pct=eff_trail_step,
                 intraday_square_off_time=eff_sq_time,
                 charges_profile=charges_cfg.profile,
-                segment=charges_cfg.segment,
+                segment=segment,
                 charges_overrides=charges_overrides or {},
                 slippage_bps=slippage_bps,
                 spread_bps=spread_bps,
@@ -955,6 +961,7 @@ class PortfolioBacktestEngine:
                 backend_requested=backend,
                 enforce_min_warmup=enforce_min_warmup,
                 preload_warmup=preload_warmup,
+                allow_zero_volume_derivative_fills=allow_zero_volume_derivative_fills,
                 fetcher=fetcher,
                 progress_cb=progress_cb,
                 cancel_event=cancel_event,
@@ -994,6 +1001,7 @@ class PortfolioBacktestEngine:
             trail_step_pct=eff_trail_step,
             intraday_square_off_time=eff_sq_time,
             charges_cfg=charges_cfg,
+            requested_segment=segment,
             charges_overrides=ov,
             slippage_bps_override=eff_slip_arg,
             spread_bps=base_exec_cfg.spread_bps,
@@ -1013,6 +1021,7 @@ class PortfolioBacktestEngine:
             backend_requested=backend,
             enforce_min_warmup=enforce_min_warmup,
             preload_warmup=preload_warmup,
+            allow_zero_volume_derivative_fills=allow_zero_volume_derivative_fills,
             fetcher=fetcher,
             progress_cb=progress_cb,
             cancel_event=cancel_event,
@@ -1049,7 +1058,7 @@ class PortfolioBacktestEngine:
         trail_step_pct: float = 0.0,
         intraday_square_off_time: Optional[str] = None,
         charges_profile: str = "zerodha",
-        segment: str = "equity_intraday",
+        segment: Optional[str] = None,
         charges_overrides: Optional[Dict[str, Any]] = None,
         slippage_bps: Optional[float] = None,
         spread_bps: Optional[float] = None,
@@ -1063,6 +1072,7 @@ class PortfolioBacktestEngine:
         backend_requested: Optional[str] = None,
         enforce_min_warmup: bool = True,
         preload_warmup: Optional[bool] = None,
+        allow_zero_volume_derivative_fills: bool = False,
         fetcher: Optional[Callable[..., List[Dict[str, Any]]]] = None,
         progress_cb: Optional[Callable[[int, int, str], None]] = None,
         cancel_event: Optional[threading.Event] = None,
@@ -1131,6 +1141,7 @@ class PortfolioBacktestEngine:
                     backend=resolved_backend,
                     enforce_min_warmup=enforce_min_warmup,
                     preload_warmup=preload_warmup,
+                    allow_zero_volume_derivative_fills=allow_zero_volume_derivative_fills,
                     collect_export=persist_run,
                     fetcher=fetcher,
                     cancel_event=cancel_event,
@@ -1527,6 +1538,7 @@ class PortfolioBacktestEngine:
         trail_step_pct: float = 0.0,
         intraday_square_off_time: Optional[str] = None,
         charges_cfg: ChargesConfig = None,  # type: ignore[assignment]
+        requested_segment: Optional[str] = None,
         charges_overrides: Dict[str, Any] = None,  # type: ignore[assignment]
         slippage_bps_override: Optional[float] = None,
         spread_bps: float = 0.0,
@@ -1546,6 +1558,7 @@ class PortfolioBacktestEngine:
         backend_requested: Optional[str] = None,
         enforce_min_warmup: bool = True,
         preload_warmup: Optional[bool] = None,
+        allow_zero_volume_derivative_fills: bool = False,
         fetcher: Optional[Callable[..., List[Dict[str, Any]]]] = None,
         progress_cb: Optional[Callable[[int, int, str], None]] = None,
         cancel_event: Optional[threading.Event] = None,
@@ -1571,10 +1584,91 @@ class PortfolioBacktestEngine:
             exchange=exchange,
             segment=charges_cfg.segment,
         )
+
+        # Resolve per-symbol contract specs FIRST so per-symbol charges segments bind strictly to contracts (I-16 / N-05)
+        contract_specs: Dict[str, Dict[str, Any]] = {}
+        try:
+            from core.instruments import instrument_index
+        except Exception:
+            instrument_index = None  # type: ignore[assignment]
+
+        exch_upper = str(exchange or "NSE").strip().upper()
+        seg_lower = str(charges_cfg.segment or "").strip().lower()
+        is_deriv_context = exch_upper in {"NFO", "BFO", "MCX", "NSE_FO", "BSE_FO", "MCX_FO"} or seg_lower in {
+            "equity_futures",
+            "equity_options",
+            "fno_futures",
+            "fno_options",
+            "mcx_futures",
+            "mcx_options",
+        }
+        is_futures_segment = seg_lower in {"fno_futures", "mcx_futures", "equity_futures"}
+
+        for sym in symbols:
+            clean_sym = sym.strip().upper()
+            spec: Dict[str, Any] = {
+                "lot_size": 1,
+                "tick_size": float(config.DEFAULT_TICK_SIZE),
+                "expiry": None,
+                "instrument_type": None,
+                "segment": "FUT" if is_futures_segment else ("OPT" if seg_lower in {"fno_options", "mcx_options", "equity_options"} else "EQUITY"),
+                "from_master": False,
+            }
+            if contracts and (sym in contracts or clean_sym in contracts):
+                raw_c = contracts.get(sym, contracts.get(clean_sym))
+                if hasattr(raw_c, "effective_lot_size"):
+                    spec["lot_size"] = int(raw_c.effective_lot_size)
+                    spec["tick_size"] = float(raw_c.effective_tick_size)
+                    spec["expiry"] = getattr(raw_c, "expiry", None)
+                    spec["segment"] = str(getattr(raw_c, "segment", spec["segment"]) or spec["segment"]).upper()
+                    spec["instrument_type"] = getattr(raw_c, "instrument_type", None)
+                    spec["from_master"] = True
+                elif isinstance(raw_c, dict):
+                    raw_lot = raw_c.get("lot_size")
+                    if raw_lot is not None and int(raw_lot) > 0:
+                        spec["lot_size"] = int(raw_lot)
+                        spec["from_master"] = True
+                    spec["tick_size"] = float(raw_c.get("tick_size") or config.DEFAULT_TICK_SIZE)
+                    spec["expiry"] = raw_c.get("expiry")
+                    spec["instrument_type"] = raw_c.get("instrument_type")
+                    if raw_c.get("segment"):
+                        spec["segment"] = str(raw_c["segment"]).upper()
+            elif instrument_index is not None:
+                try:
+                    exact_row = instrument_index.find_exact(clean_sym, exchange=exch_upper)
+                    c_obj = instrument_index.get_contract(clean_sym, exchange=exch_upper)
+                    if c_obj is not None:
+                        spec["lot_size"] = c_obj.effective_lot_size
+                        spec["tick_size"] = c_obj.effective_tick_size
+                        spec["expiry"] = c_obj.expiry
+                        spec["segment"] = str(c_obj.segment or spec["segment"]).upper()
+                        spec["instrument_type"] = getattr(c_obj, "instrument_type", None)
+                        spec["from_master"] = bool(exact_row is not None and int(exact_row.get("lot_size") or 0) > 0)
+                except Exception:
+                    pass
+
+            sym_is_deriv = is_deriv_context or spec["segment"] in {"FUT", "OPT"}
+            if sym_is_deriv and not spec["from_master"]:
+                raise ValueError(
+                    f"Missing contract lot_size specification for derivative symbol '{clean_sym}' on {exch_upper}. "
+                    "Sync the instrument master or pass explicit `contracts` specs; refusing silent lot_size=1 fallback."
+                )
+            contract_specs[clean_sym] = spec
+
         sym_exec_settings: Dict[str, Any] = {}
         sym_charges_cfgs: Dict[str, ChargesConfig] = {}
         for s_raw in symbols:
             su = str(s_raw).strip().upper()
+            c_sp = contract_specs.get(su, {})
+            sym_seg, _ = infer_segment_and_holding(
+                timeframe,
+                segment=requested_segment,
+                holding_type=holding_type,
+                symbol=su,
+                exchange=exch_upper,
+                instrument_type=c_sp.get("instrument_type"),
+                contract_segment=c_sp.get("segment"),
+            )
             scfg = resolve_execution_settings(
                 execution_profile=execution_profile,
                 charges_profile=charges_cfg.profile,
@@ -1583,14 +1677,14 @@ class PortfolioBacktestEngine:
                 max_volume_participation_pct=vol_cap_pct,
                 symbol=su,
                 exchange=exchange,
-                segment=charges_cfg.segment,
+                segment=sym_seg,
             )
             sym_exec_settings[su] = scfg
             s_ov = dict(charges_overrides or {})
             s_ov["slippage_bps"] = float(scfg.slippage_bps)
             sym_charges_cfgs[su] = charges_engine.resolve_config(
                 profile=charges_cfg.profile,
-                segment=charges_cfg.segment,
+                segment=sym_seg,
                 exchange=exchange,
                 overrides=s_ov,
             )
@@ -1632,70 +1726,6 @@ class PortfolioBacktestEngine:
             else 0.0
         )
         rl_auto_kill_switch = bool(eff_risk_limits.get("auto_engage_kill_switch", True)) if risk_gate_enabled else False
-
-        # Resolve per-symbol contract specs (lot_size, tick_size, expiry, segment) with strict derivative fail-closed check (N-05 / N-04)
-        contract_specs: Dict[str, Dict[str, Any]] = {}
-        try:
-            from core.instruments import instrument_index
-        except Exception:
-            instrument_index = None  # type: ignore[assignment]
-
-        exch_upper = str(exchange or "NSE").strip().upper()
-        seg_lower = str(charges_cfg.segment or "").strip().lower()
-        is_deriv_context = exch_upper in {"NFO", "BFO", "MCX", "NSE_FO", "BSE_FO", "MCX_FO"} or seg_lower in {
-            "fno_futures",
-            "fno_options",
-            "mcx_futures",
-            "mcx_options",
-        }
-        is_futures_segment = seg_lower in {"fno_futures", "mcx_futures", "equity_futures"}
-
-        for sym in symbols:
-            clean_sym = sym.strip().upper()
-            spec: Dict[str, Any] = {
-                "lot_size": 1,
-                "tick_size": float(config.DEFAULT_TICK_SIZE),
-                "expiry": None,
-                "segment": "FUT" if is_futures_segment else ("OPT" if seg_lower in {"fno_options", "mcx_options"} else "EQUITY"),
-                "from_master": False,
-            }
-            if contracts and (sym in contracts or clean_sym in contracts):
-                raw_c = contracts.get(sym, contracts.get(clean_sym))
-                if hasattr(raw_c, "effective_lot_size"):
-                    spec["lot_size"] = int(raw_c.effective_lot_size)
-                    spec["tick_size"] = float(raw_c.effective_tick_size)
-                    spec["expiry"] = getattr(raw_c, "expiry", None)
-                    spec["segment"] = str(getattr(raw_c, "segment", spec["segment"]) or spec["segment"]).upper()
-                    spec["from_master"] = True
-                elif isinstance(raw_c, dict):
-                    raw_lot = raw_c.get("lot_size")
-                    if raw_lot is not None and int(raw_lot) > 0:
-                        spec["lot_size"] = int(raw_lot)
-                        spec["from_master"] = True
-                    spec["tick_size"] = float(raw_c.get("tick_size") or config.DEFAULT_TICK_SIZE)
-                    spec["expiry"] = raw_c.get("expiry")
-                    if raw_c.get("segment"):
-                        spec["segment"] = str(raw_c["segment"]).upper()
-            elif instrument_index is not None:
-                try:
-                    exact_row = instrument_index.find_exact(clean_sym, exchange=exch_upper)
-                    c_obj = instrument_index.get_contract(clean_sym, exchange=exch_upper)
-                    if c_obj is not None:
-                        spec["lot_size"] = c_obj.effective_lot_size
-                        spec["tick_size"] = c_obj.effective_tick_size
-                        spec["expiry"] = c_obj.expiry
-                        spec["segment"] = str(c_obj.segment or spec["segment"]).upper()
-                        spec["from_master"] = bool(exact_row is not None and int(exact_row.get("lot_size") or 0) > 0)
-                except Exception:
-                    pass
-
-            sym_is_deriv = is_deriv_context or spec["segment"] in {"FUT", "OPT"}
-            if sym_is_deriv and not spec["from_master"]:
-                raise ValueError(
-                    f"Missing contract lot_size specification for derivative symbol '{clean_sym}' on {exch_upper}. "
-                    "Sync the instrument master or pass explicit `contracts` specs; refusing silent lot_size=1 fallback."
-                )
-            contract_specs[clean_sym] = spec
 
         # Phase 1: Load OHLCV and pre-compute per-symbol signals & indicator series ONCE
         sym_series: Dict[str, Dict[str, Any]] = {}
@@ -1791,10 +1821,21 @@ class PortfolioBacktestEngine:
                     discontinuity_report=sym_disc,
                 )
                 port_sym_adjustments[dl_meta["symbol"]] = sym_adj_summary
-                if sym_adj_mode == "raw" and sym_disc.get("has_unadjusted_discontinuity"):
+                sym_it = contract_specs.get(dl_meta["symbol"], {}).get("instrument_type")
+                is_sym_ca_exempt = _is_fno_contract(dl_meta["symbol"], dl_meta["exchange"], sym_it) or _is_index_symbol(
+                    dl_meta["symbol"], sym_it
+                )
+                if not is_sym_ca_exempt and sym_adj_mode == "raw" and sym_disc.get("has_unadjusted_discontinuity"):
                     first_d = sym_disc["discontinuities"][0]
                     history_warnings.append(
                         f"{dl_meta['symbol']} raw prices have an unadjusted {first_d['return_pct']:+.2f}% jump on {first_d['date']}."
+                    )
+                zv_cnt = sum(1 for r in eval_rows if int(float(r.get("volume") or 0)) <= 0)
+                zv_pct = round((zv_cnt / max(1, len(eval_rows))) * 100.0, 2)
+                if zv_cnt > 0 and (zv_cnt == len(eval_rows) or zv_pct >= 50.0):
+                    history_warnings.append(
+                        f"{dl_meta['symbol']} has {zv_cnt}/{len(eval_rows)} ({zv_pct:.1f}%) zero-volume bar(s); "
+                        "volume-participation caps are inactive on zero-volume bars."
                     )
 
                 if req_bars > 0 and len(all_rows) < req_bars:
@@ -2003,8 +2044,13 @@ class PortfolioBacktestEngine:
             total_gross_pnl += gross_pnl
 
             sym_ccfg = sym_charges_cfgs.get(psym, charges_cfg)
+            sym_exit_cfg = charges_engine.resolve_config_for_date(
+                sym_ccfg,
+                str(exit_ts)[:10],
+                overrides=charges_overrides,
+            )
             exit_leg = charges_engine.calculate_leg(
-                side=exit_side, price=exit_px_eff, quantity=qty, cfg=sym_ccfg, include_slippage=True
+                side=exit_side, price=exit_px_eff, quantity=qty, cfg=sym_exit_cfg, include_slippage=True
             )
             cum_charges_paid += exit_leg.total_cost_including_slippage
             trade_chg = ChargeBreakdown()
@@ -2076,6 +2122,13 @@ class PortfolioBacktestEngine:
             st["net_pnl"] += net_pnl
 
         total_steps = len(ordered_ts)
+        blocked_zero_volume_entries = 0
+        blocked_zero_volume_exits = 0
+
+        def _sym_is_deriv(sym_u: str) -> bool:
+            sp = contract_specs.get(sym_u, {})
+            return bool(is_deriv_context or sp.get("segment") in {"FUT", "OPT"})
+
         for step_idx, ts_key in enumerate(ordered_ts):
             if cancel_event is not None and (step_idx % 50 == 0) and cancel_event.is_set():
                 raise JobCancelledError("Portfolio backtest cancelled by operator.")
@@ -2098,8 +2151,12 @@ class PortfolioBacktestEngine:
                     continue
                 sym_i, bar, _, _, _ = rec
                 b_open = float(bar["open"])
+                b_vol = int(float(bar.get("volume") or 0))
                 bar_ts = format_bar_timestamp(bar, timeframe)
                 if sym in positions and step_idx > positions[sym]["entry_bar_idx"]:
+                    if _sym_is_deriv(sym) and not allow_zero_volume_derivative_fills and b_vol <= 0:
+                        blocked_zero_volume_exits += 1
+                        continue
                     _close_position(sym, b_open, bar_ts, step_idx, sym_i, "STRATEGY_EXIT")
                 pending_exits.discard(sym)
 
@@ -2109,6 +2166,10 @@ class PortfolioBacktestEngine:
                     rec = sym_series[sym]["bar_by_ts"].get(ts_key)
                     if rec is not None:
                         sym_i, bar, _, _, _ = rec
+                        b_vol = int(float(bar.get("volume") or 0))
+                        if _sym_is_deriv(sym) and not allow_zero_volume_derivative_fills and b_vol <= 0:
+                            blocked_zero_volume_exits += 1
+                            continue
                         _close_position(sym, float(bar["open"]), format_bar_timestamp(bar, timeframe), step_idx, sym_i, sq_reason)
                     else:
                         _close_position(sym, sym_series[sym]["last_close"], step_ts_label, step_idx, None, sq_reason)
@@ -2182,9 +2243,19 @@ class PortfolioBacktestEngine:
                         if c_expiry and cur_day >= str(c_expiry)[:10]:
                             continue
 
+                        rec_entry = sym_series[sym]["bar_by_ts"].get(ts_key)
+                        bar_vol_entry = int(float(rec_entry[1].get("volume") or 0)) if rec_entry is not None else 0
+                        if _sym_is_deriv(sym) and not allow_zero_volume_derivative_fills and bar_vol_entry <= 0:
+                            blocked_zero_volume_entries += 1
+                            continue
+
                         sym_ex_cfg = sym_exec_settings.get(sym)
                         sym_half_spread = (sym_ex_cfg.spread_bps / 20000.0) if sym_ex_cfg is not None else half_spread_rate
-                        sym_ccfg = sym_charges_cfgs.get(sym, charges_cfg)
+                        sym_ccfg = charges_engine.resolve_config_for_date(
+                            sym_charges_cfgs.get(sym, charges_cfg),
+                            cur_day,
+                            overrides=charges_overrides,
+                        )
 
                         entry_px_spread = (
                             raw_entry_px * (1.0 - sym_half_spread)
@@ -2212,25 +2283,26 @@ class PortfolioBacktestEngine:
                                     kill_switch_triggered = True
                                 break
 
-                        est_rate = (sym_ccfg.slippage_bps / 10000.0) + sym_ccfg.stt_buy_pct + sym_ccfg.stamp_duty_buy_pct + 0.001
+                        est_rate = estimate_leg_variable_rate(entry_side, sym_ccfg, include_slippage=True)
+                        fee_buf = fixed_order_fee_buffer(entry_side, sym_ccfg)
                         unit_cash_req = entry_px * (margin_rate + est_rate)
                         if allocation_mode == "fixed_capital":
                             target_budget = min(cash, float(capital_per_trade))
-                            qty = int(max(0.0, target_budget - sym_ccfg.brokerage_flat_per_order * 1.2) // unit_cash_req)
+                            qty = int(max(0.0, target_budget - fee_buf) // unit_cash_req)
                         elif allocation_mode == "equal_split":
                             target_budget = min(cash, initial_capital / float(eff_max_slots))
-                            qty = int(max(0.0, target_budget - sym_ccfg.brokerage_flat_per_order * 1.2) // unit_cash_req)
+                            qty = int(max(0.0, target_budget - fee_buf) // unit_cash_req)
                         elif allocation_mode == "risk_based":
                             eff_sl = sl_pct if sl_pct > 0 else 2.0
                             risk_amt = cur_equity * (risk_per_trade_pct / 100.0)
                             risk_per_share = max(0.05, entry_px * (eff_sl / 100.0))
                             qty_by_risk = int(risk_amt // risk_per_share)
                             max_cash_budget = min(cash, cur_equity * 0.50)
-                            qty_by_cash = int(max(0.0, max_cash_budget - sym_ccfg.brokerage_flat_per_order * 1.2) // unit_cash_req)
+                            qty_by_cash = int(max(0.0, max_cash_budget - fee_buf) // unit_cash_req)
                             qty = min(qty_by_risk, qty_by_cash)
                         else:
                             target_budget = cash / float(open_slots)
-                            qty = int(max(0.0, target_budget - sym_ccfg.brokerage_flat_per_order * 1.2) // unit_cash_req)
+                            qty = int(max(0.0, target_budget - fee_buf) // unit_cash_req)
 
                         # Live-parity risk gate: per-trade capital/notional cap
                         if risk_gate_enabled and rl_max_cap_per_trade_pct > 0:
@@ -2254,9 +2326,8 @@ class PortfolioBacktestEngine:
                                 qty = max_qty_by_exp
 
                         # Enforce volume participation cap if configured
-                        rec_entry = sym_series[sym]["bar_by_ts"].get(ts_key)
                         if vol_cap_pct > 0 and rec_entry is not None:
-                            bar_vol = int(float(rec_entry[1].get("volume") or 0))
+                            bar_vol = bar_vol_entry
                             if bar_vol > 0:
                                 max_vol_qty = max(0, int(bar_vol * (vol_cap_pct / 100.0)))
                                 qty = min(qty, max_vol_qty)
@@ -2371,8 +2442,17 @@ class PortfolioBacktestEngine:
                         reason = "EXPIRY_SETTLEMENT"
 
                     if reason:
-                        _close_position(sym, exit_px, bar_ts, step_idx, sym_i, reason, pre_slipped=stop_triggered)
-                        continue
+                        b_vol_cur = int(float(bar.get("volume") or 0))
+                        if (
+                            reason != "EXPIRY_SETTLEMENT"
+                            and _sym_is_deriv(sym)
+                            and not allow_zero_volume_derivative_fills
+                            and b_vol_cur <= 0
+                        ):
+                            blocked_zero_volume_exits += 1
+                        else:
+                            _close_position(sym, exit_px, bar_ts, step_idx, sym_i, reason, pre_slipped=stop_triggered)
+                            continue
 
                 # Schedule NEXT-BAR signals evaluated at bar close (strictly 1 open position per stock)
                 if not is_last_bar:
@@ -2550,6 +2630,11 @@ class PortfolioBacktestEngine:
             )
 
         manifest_warnings: List[str] = list(history_warnings)
+        if blocked_zero_volume_entries > 0 or blocked_zero_volume_exits > 0:
+            manifest_warnings.append(
+                f"Blocked {blocked_zero_volume_entries} derivative entry and {blocked_zero_volume_exits} derivative exit "
+                "fill(s) on synthetic zero-volume bars."
+            )
         if errors:
             for err_item in errors:
                 msg = f"Skipped {err_item.get('symbol')}: {err_item.get('error')}"

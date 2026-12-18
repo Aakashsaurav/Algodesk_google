@@ -747,16 +747,16 @@ class TestC13GoldenPropertyConcurrencyFailureAndCI(unittest.TestCase):
             )
             self.assertTrue(res["ok"])
             self.assertEqual(res["total_trades"], 3)
-            # Each trade allocates capital_per_trade=100,000 with 0.1% cash reserve -> exact qty = 999 shares
-            # Hand-computed: T1 = 999*(110-100)=+9,990, T2 = 999*(95-100)=-4,995, T3 = 999*(120-100)=+19,980
-            # Total gross/net P&L = +24,975.00; final_equity = 200,000 + 24,975 = 224,975.00
-            self.assertEqual([t["qty"] for t in res["trades"]], [999, 999, 999])
-            self.assertAlmostEqual(res["gross_pnl"], 24975.0, places=2)
+            # Each trade allocates capital_per_trade=100,000 with zero fees/slippage -> exact qty = 1000 shares
+            # Hand-computed: T1 = 1000*(110-100)=+10,000, T2 = 1000*(95-100)=-5,000, T3 = 1000*(120-100)=+20,000
+            # Total gross/net P&L = +25,000.00; final_equity = 200,000 + 25,000 = 225,000.00
+            self.assertEqual([t["qty"] for t in res["trades"]], [1000, 1000, 1000])
+            self.assertAlmostEqual(res["gross_pnl"], 25000.0, places=2)
             self.assertAlmostEqual(res["total_charges"], 0.0, places=2)
             self.assertAlmostEqual(res["slippage_cost"], 0.0, places=2)
-            self.assertAlmostEqual(res["net_pnl"], 24975.0, places=2)
-            self.assertAlmostEqual(res["final_equity"], 224975.0, places=2)
-            # Profit factor = (9,990 + 19,980) / 4,995 = 6.00
+            self.assertAlmostEqual(res["net_pnl"], 25000.0, places=2)
+            self.assertAlmostEqual(res["final_equity"], 225000.0, places=2)
+            # Profit factor = (10,000 + 20,000) / 5,000 = 6.00
             self.assertAlmostEqual(res["profit_factor"], 6.0, places=2)
             # Win rate = 2 / 3 = 66.7%
             self.assertAlmostEqual(res["win_rate_pct"], 66.7, places=1)

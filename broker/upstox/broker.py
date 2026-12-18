@@ -134,6 +134,7 @@ class UpstoxBroker(BrokerBase):
         self._balance = AccountBalance(cash=starting_cash)
         self._orders: List[BrokerOrder] = []
         self._positions: Dict[str, BrokerPosition] = {}
+        self._holdings: Dict[str, BrokerPosition] = {}
         self._last_verified_at_mono: Optional[float] = None
         self._last_verified_at_ist: Optional[str] = None
         self._verified_user_id: str = ""
@@ -1047,6 +1048,73 @@ class UpstoxBroker(BrokerBase):
             "fresh": False,
             "cached": True,
         }
+
+    def get_holdings(self) -> Sequence[BrokerPosition]:
+        """Authoritative Upstox CNC demat holdings read (`/v2/portfolio/long-term-holdings`). Raises on failure."""
+        if not self._resolve_session_token():
+            raise BrokerError("Upstox session is not authenticated; cannot fetch authoritative holdings.")
+        try:
+            url = f"{config.UPSTOX_BASE_URL}/v2/portfolio/long-term-holdings"
+            raw = self._rest_request_json(url, method="GET", timeout=5.0)
+        except BrokerError:
+            raise
+        except Exception as exc:
+            self._log_read_warning("holdings", "Upstox live holdings read failed", exc)
+            raise BrokerError(f"Upstox live holdings read failed: {exc}") from exc
+
+        if not isinstance(raw, dict) or not isinstance(raw.get("data"), list):
+            raise BrokerError("Upstox live holdings response missing authoritative 'data' list.")
+        items = raw["data"]
+        now_ist = _ist_iso_now()
+        snap_meta = {
+            "source": "upstox_live",
+            "retrieved_at_ist": now_ist,
+            "retrieved_at_mono": time.monotonic(),
+            "fresh": True,
+            "cached": False,
+        }
+        parsed: Dict[str, BrokerPosition] = {}
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            qty_settled = int(item.get("quantity") or 0)
+            t1_qty = int(item.get("t1_quantity") or 0)
+            total_qty = qty_settled + t1_qty
+            if total_qty <= 0:
+                continue
+            sym = str(item.get("tradingsymbol") or item.get("trading_symbol") or "").strip().upper()
+            if not sym:
+                continue
+            avg_px = float(item.get("average_price") or item.get("last_price") or item.get("close_price") or 1.0)
+            if avg_px <= 0:
+                avg_px = 1.0
+            ltp = float(item.get("last_price") or item.get("close_price") or avg_px)
+            exch = str(item.get("exchange") or "NSE").strip().upper()
+            ikey = str(item.get("instrument_token") or item.get("isin") or "")
+            pos = BrokerPosition(
+                symbol=sym,
+                quantity=total_qty,
+                direction=1,
+                average_price=avg_px,
+                exchange=exch,
+                instrument_key=ikey,
+                product="CNC",
+                realized_pnl=0.0,
+                unrealized_pnl=float(item.get("pnl") or ((ltp - avg_px) * total_qty)),
+                market_price=ltp,
+                metadata={
+                    "holding": True,
+                    "isin": str(item.get("isin") or ""),
+                    "settled_quantity": qty_settled,
+                    "t1_quantity": t1_qty,
+                    "raw": item,
+                    "snapshot": {"source": "upstox_live", "retrieved_at_ist": now_ist, "fresh": True, "cached": False},
+                },
+            )
+            parsed[f"{exch}:{sym}:CNC"] = pos
+        self._snapshot_meta["holdings"] = snap_meta
+        self._holdings = parsed
+        return list(parsed.values())
 
     def get_balance(self) -> AccountBalance:
         self.get_funds(segment="equity")

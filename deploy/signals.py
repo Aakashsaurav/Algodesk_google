@@ -22,7 +22,7 @@ from backtest.risk_rules import (
     resolve_effective_entry_side,
 )
 from broker.base import InstrumentContract
-from charges.calculator import ChargesConfig, charges_engine
+from charges.calculator import ChargesConfig, charges_engine, infer_segment_and_holding
 from config import IST_TZ
 from core.historical import normalize_timeframe
 from deploy.helpers import (
@@ -57,18 +57,35 @@ class SignalEngine:
                 return compile_visual_strategy(saved), "visual"
             raise
 
-    def _charges_cfg_for(self, spec: Dict[str, Any]) -> ChargesConfig:
-        raw_seg = str(spec.get("segment") or "equity_intraday").strip().lower()
-        raw_prod = str(spec.get("product") or "").strip().upper()
-        if raw_seg in {"equity_intraday", "equity_delivery"} and raw_prod in {"MIS", "CNC"}:
-            raw_seg = "equity_intraday" if raw_prod == "MIS" else "equity_delivery"
+    def _charges_cfg_for(self, spec: Dict[str, Any], *, symbol: Optional[str] = None) -> ChargesConfig:
+        eff_sym = symbol or ((spec.get("symbols") or [None])[0] if isinstance(spec.get("symbols"), list) else None)
+        eff_exch = str(spec.get("exchange") or "NSE")
+        eff_tf = str(spec.get("timeframe") or "1day")
+        contract_seg = None
+        contract_it = None
+        if eff_sym and hasattr(self, "_instruments"):
+            try:
+                c_obj = self._instruments.get_contract(str(eff_sym), exchange=eff_exch)
+                contract_seg = getattr(c_obj, "segment", None)
+                contract_it = getattr(c_obj, "instrument_type", None)
+            except Exception:
+                pass
+        eff_seg, _ = infer_segment_and_holding(
+            eff_tf,
+            segment=spec.get("segment"),
+            holding_type=spec.get("product"),
+            symbol=str(eff_sym) if eff_sym else None,
+            exchange=eff_exch,
+            instrument_type=contract_it,
+            contract_segment=contract_seg,
+        )
         ov = dict(spec.get("charges_overrides") or {})
         # Paper/live fills already execute at real LTP / broker fill prices; never inflate trading charges with synthetic slippage.
         ov["slippage_bps"] = 0.0
         return charges_engine.resolve_config(
             profile=str(spec.get("charges_profile") or "zerodha"),
-            segment=raw_seg,
-            exchange=str(spec.get("exchange") or "NSE"),
+            segment=eff_seg,
+            exchange=eff_exch,
             overrides=ov,
         )
 

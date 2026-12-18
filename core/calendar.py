@@ -18,7 +18,7 @@ import json
 from dataclasses import dataclass
 from datetime import date, datetime, time
 from pathlib import Path
-from typing import Dict, Optional, Set
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 from config import IST_TZ, config
 
@@ -32,20 +32,43 @@ class ExchangeSchedule:
     upstox_margin_segment: str  # "SEC" | "COM"
     zerodha_margin_segment: str  # "equity" | "commodity"
     session_minutes: int
+    official_close_policy: str = "last_regular_bar"
+    valid_from: str = "1970-01-01"
+    valid_to: str = "9999-12-31"
 
 
 EXCHANGE_SCHEDULES: Dict[str, ExchangeSchedule] = {
-    "NSE": ExchangeSchedule("NSE", time(9, 15), time(15, 30), "equity", "SEC", "equity", 375),
-    "BSE": ExchangeSchedule("BSE", time(9, 15), time(15, 30), "equity", "SEC", "equity", 375),
-    "NFO": ExchangeSchedule("NFO", time(9, 15), time(15, 30), "equity", "SEC", "equity", 375),
-    "BFO": ExchangeSchedule("BFO", time(9, 15), time(15, 30), "equity", "SEC", "equity", 375),
-    "NSE_EQ": ExchangeSchedule("NSE_EQ", time(9, 15), time(15, 30), "equity", "SEC", "equity", 375),
-    "BSE_EQ": ExchangeSchedule("BSE_EQ", time(9, 15), time(15, 30), "equity", "SEC", "equity", 375),
-    "NSE_FO": ExchangeSchedule("NSE_FO", time(9, 15), time(15, 30), "equity", "SEC", "equity", 375),
-    "BSE_FO": ExchangeSchedule("BSE_FO", time(9, 15), time(15, 30), "equity", "SEC", "equity", 375),
-    "MCX": ExchangeSchedule("MCX", time(9, 0), time(23, 30), "commodity", "COM", "commodity", 870),
-    "MCX_FO": ExchangeSchedule("MCX_FO", time(9, 0), time(23, 30), "commodity", "COM", "commodity", 870),
+    "NSE": ExchangeSchedule("NSE", time(9, 15), time(15, 30), "equity", "SEC", "equity", 375, "last_regular_bar"),
+    "BSE": ExchangeSchedule("BSE", time(9, 15), time(15, 30), "equity", "SEC", "equity", 375, "last_regular_bar"),
+    "NFO": ExchangeSchedule("NFO", time(9, 15), time(15, 30), "equity_derivatives", "SEC", "equity", 375, "last_regular_bar"),
+    "BFO": ExchangeSchedule("BFO", time(9, 15), time(15, 30), "equity_derivatives", "SEC", "equity", 375, "last_regular_bar"),
+    "NSE_EQ": ExchangeSchedule("NSE_EQ", time(9, 15), time(15, 30), "equity", "SEC", "equity", 375, "last_regular_bar"),
+    "BSE_EQ": ExchangeSchedule("BSE_EQ", time(9, 15), time(15, 30), "equity", "SEC", "equity", 375, "last_regular_bar"),
+    "NSE_FO": ExchangeSchedule("NSE_FO", time(9, 15), time(15, 30), "equity_derivatives", "SEC", "equity", 375, "last_regular_bar"),
+    "BSE_FO": ExchangeSchedule("BSE_FO", time(9, 15), time(15, 30), "equity_derivatives", "SEC", "equity", 375, "last_regular_bar"),
+    "MCX": ExchangeSchedule("MCX", time(9, 0), time(23, 30), "commodity", "COM", "commodity", 870, "last_regular_bar"),
+    "MCX_FO": ExchangeSchedule("MCX_FO", time(9, 0), time(23, 30), "commodity", "COM", "commodity", 870, "last_regular_bar"),
 }
+
+# Dated segment session table (I-19): supports historical market-hours changes per exchange/segment.
+# Each entry: (exchange_or_segment, valid_from, valid_to, open_time, close_time, official_close_policy)
+SEGMENT_SESSION_TABLE: List[Tuple[str, str, str, time, time, str]] = [
+    ("NSE", "1970-01-01", "9999-12-31", time(9, 15), time(15, 30), "last_regular_bar"),
+    ("BSE", "1970-01-01", "9999-12-31", time(9, 15), time(15, 30), "last_regular_bar"),
+    ("NFO", "1970-01-01", "9999-12-31", time(9, 15), time(15, 30), "last_regular_bar"),
+    ("BFO", "1970-01-01", "9999-12-31", time(9, 15), time(15, 30), "last_regular_bar"),
+    ("NSE_EQ", "1970-01-01", "9999-12-31", time(9, 15), time(15, 30), "last_regular_bar"),
+    ("BSE_EQ", "1970-01-01", "9999-12-31", time(9, 15), time(15, 30), "last_regular_bar"),
+    ("NSE_FO", "1970-01-01", "9999-12-31", time(9, 15), time(15, 30), "last_regular_bar"),
+    ("BSE_FO", "1970-01-01", "9999-12-31", time(9, 15), time(15, 30), "last_regular_bar"),
+    ("EQUITY_DELIVERY", "1970-01-01", "9999-12-31", time(9, 15), time(15, 30), "last_regular_bar"),
+    ("EQUITY_INTRADAY", "1970-01-01", "9999-12-31", time(9, 15), time(15, 30), "last_regular_bar"),
+    ("EQUITY_FUTURES", "1970-01-01", "9999-12-31", time(9, 15), time(15, 30), "last_regular_bar"),
+    ("EQUITY_OPTIONS", "1970-01-01", "9999-12-31", time(9, 15), time(15, 30), "last_regular_bar"),
+    # MCX summer/winter US-DST close shifts (standard 09:00-23:30 IST, historical winter 23:55 IST)
+    ("MCX", "1970-01-01", "9999-12-31", time(9, 0), time(23, 30), "last_regular_bar"),
+    ("MCX_FO", "1970-01-01", "9999-12-31", time(9, 0), time(23, 30), "last_regular_bar"),
+]
 
 # Verified Indian Equity (NSE/BSE) Exchange Holidays (2024–2027)
 _EQUITY_HOLIDAYS: Set[str] = {
@@ -84,6 +107,125 @@ def normalize_exchange(exchange: Optional[str]) -> str:
 def get_exchange_schedule(exchange: Optional[str]) -> ExchangeSchedule:
     ex = normalize_exchange(exchange)
     return EXCHANGE_SCHEDULES.get(ex, EXCHANGE_SCHEDULES["NSE"])
+
+
+def get_session_schedule(
+    exchange: Optional[str] = "NSE",
+    *,
+    segment: Optional[str] = None,
+    as_of_date: Optional[date | str] = None,
+    custom_file: Optional[Path] = None,
+) -> ExchangeSchedule:
+    """
+    Resolve effective regular-session bounds and official close policy for an exchange/segment
+    on `as_of_date` (honoring special trading sessions such as Muhurat trading first, then
+    dated SEGMENT_SESSION_TABLE entries).
+    """
+    ex = normalize_exchange(exchange)
+    base = get_exchange_schedule(ex)
+    d_iso = (
+        as_of_date.isoformat()
+        if isinstance(as_of_date, date)
+        else (str(as_of_date)[:10] if as_of_date else datetime.now(tz=IST_TZ).date().isoformat())
+    )
+    special = get_special_sessions(ex, custom_file=custom_file).get(d_iso)
+    if special is not None:
+        op, cl = special
+        mins = max(1, (cl.hour * 60 + cl.minute) - (op.hour * 60 + op.minute))
+        return ExchangeSchedule(
+            exchange=ex,
+            open_time=op,
+            close_time=cl,
+            segment=segment or base.segment,
+            upstox_margin_segment=base.upstox_margin_segment,
+            zerodha_margin_segment=base.zerodha_margin_segment,
+            session_minutes=mins,
+            official_close_policy="special_session_last_bar",
+            valid_from=d_iso,
+            valid_to=d_iso,
+        )
+
+    seg_key = (segment or "").strip().upper()
+    matched: Optional[Tuple[str, str, str, time, time, str]] = None
+    for row in SEGMENT_SESSION_TABLE:
+        key, vf, vt, op, cl, policy = row
+        if key in {ex, seg_key} and vf <= d_iso <= vt:
+            if matched is None or vf > matched[1] or key == ex:
+                matched = row
+    if matched is not None:
+        _, vf, vt, op, cl, policy = matched
+        mins = max(1, (cl.hour * 60 + cl.minute) - (op.hour * 60 + op.minute))
+        return ExchangeSchedule(
+            exchange=ex,
+            open_time=op,
+            close_time=cl,
+            segment=segment or base.segment,
+            upstox_margin_segment=base.upstox_margin_segment,
+            zerodha_margin_segment=base.zerodha_margin_segment,
+            session_minutes=mins,
+            official_close_policy=policy,
+            valid_from=vf,
+            valid_to=vt,
+        )
+    return base
+
+
+def session_bounds_minutes(
+    exchange: Optional[str] = "NSE",
+    *,
+    segment: Optional[str] = None,
+    as_of_date: Optional[date | str] = None,
+    custom_file: Optional[Path] = None,
+) -> Tuple[int, int]:
+    """Return `(open_minute_of_day, close_minute_of_day)` where valid 1m bars lie in `[open, close)`."""
+    sched = get_session_schedule(
+        exchange=exchange,
+        segment=segment,
+        as_of_date=as_of_date,
+        custom_file=custom_file,
+    )
+    return (
+        sched.open_time.hour * 60 + sched.open_time.minute,
+        sched.close_time.hour * 60 + sched.close_time.minute,
+    )
+
+
+def classify_bar_session(
+    ts_ist: Any,
+    exchange: Optional[str] = "NSE",
+    *,
+    segment: Optional[str] = None,
+    custom_file: Optional[Path] = None,
+) -> str:
+    """
+    Classify an OHLCV bar timestamp into `'regular'`, `'pre_open'`, or `'post_close'`
+    against the exchange/segment session schedule effective on that bar's date.
+    """
+    if isinstance(ts_ist, datetime):
+        dt = ts_ist.astimezone(IST_TZ) if ts_ist.tzinfo else ts_ist.replace(tzinfo=IST_TZ)
+    else:
+        raw = str(ts_ist or "").strip()
+        if not raw:
+            return "regular"
+        if len(raw) == 10 and raw[4] == "-" and raw[7] == "-":
+            return "regular"
+        try:
+            dt = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+            dt = dt.astimezone(IST_TZ) if dt.tzinfo else dt.replace(tzinfo=IST_TZ)
+        except ValueError:
+            return "regular"
+    open_m, close_m = session_bounds_minutes(
+        exchange=exchange,
+        segment=segment,
+        as_of_date=dt.date(),
+        custom_file=custom_file,
+    )
+    bar_m = dt.hour * 60 + dt.minute
+    if bar_m < open_m:
+        return "pre_open"
+    if bar_m >= close_m:
+        return "post_close"
+    return "regular"
 
 
 def _load_custom_holidays(exchange: str, custom_file: Optional[Path] = None) -> Set[str]:
@@ -154,8 +296,8 @@ def get_special_sessions(
                 try:
                     date.fromisoformat(str(d_str)[:10])
                     if isinstance(win, dict):
-                        op = time.fromisoformat(str(win.get("open", "09:15")))
-                        cl = time.fromisoformat(str(win.get("close", "15:30")))
+                        op = time.fromisoformat(str(win.get("open", win.get("open_time", "09:15"))))
+                        cl = time.fromisoformat(str(win.get("close", win.get("close_time", "15:30"))))
                     elif isinstance(win, (list, tuple)) and len(win) >= 2:
                         op = time.fromisoformat(str(win[0]))
                         cl = time.fromisoformat(str(win[1]))
@@ -237,19 +379,22 @@ def is_market_open(now_ist: Optional[datetime] = None, exchange: Optional[str] =
         return special[0] <= t_now <= special[1]
     if not is_trading_day(ref.date(), exchange=exchange, custom_file=custom_file):
         return False
-    sched = get_exchange_schedule(exchange)
+    sched = get_session_schedule(exchange, as_of_date=ref.date(), custom_file=custom_file)
     return sched.open_time <= t_now <= sched.close_time
 
 
-def session_minutes(exchange: Optional[str] = "NSE") -> int:
-    return get_exchange_schedule(exchange).session_minutes
+def session_minutes(exchange: Optional[str] = "NSE", *, as_of_date: Optional[date | str] = None) -> int:
+    return get_session_schedule(exchange, as_of_date=as_of_date).session_minutes
 
 
 __all__ = [
     "EXCHANGE_SCHEDULES",
     "ExchangeSchedule",
+    "SEGMENT_SESSION_TABLE",
+    "classify_bar_session",
     "get_exchange_holidays",
     "get_exchange_schedule",
+    "get_session_schedule",
     "get_special_sessions",
     "is_exchange_holiday",
     "is_market_open",
@@ -257,5 +402,6 @@ __all__ = [
     "normalize_exchange",
     "save_custom_holidays",
     "save_special_sessions",
+    "session_bounds_minutes",
     "session_minutes",
 ]

@@ -396,6 +396,38 @@ def apply_corporate_actions(
     return ordered
 
 
+def _is_index_symbol(symbol: str, instrument_type: Optional[str] = None) -> bool:
+    it = (instrument_type or "").strip().upper()
+    if it in {"INDEX", "IND"}:
+        return True
+    raw = (symbol or "").strip().upper()
+    if raw.startswith("^"):
+        return True
+    norm = _normalize_symbol(raw)
+    return norm in {
+        "NIFTY",
+        "NIFTY 50",
+        "NIFTY50",
+        "NIFTY 500",
+        "NIFTY500",
+        "NIFTY NEXT 50",
+        "NIFTYNEXT50",
+        "BANKNIFTY",
+        "NIFTY BANK",
+        "NIFTYBANK",
+        "NIFTY IT",
+        "NIFTYIT",
+        "FINNIFTY",
+        "NIFTY FIN SERVICE",
+        "MIDCPNIFTY",
+        "NIFTY MIDCAP 100",
+        "NIFTY SMALLCAP 100",
+        "SENSEX",
+        "BANKEX",
+        "INDIAVIX",
+    }
+
+
 def detect_unadjusted_corporate_actions(
     rows: List[Dict[str, Any]],
     actions: Optional[List[Dict[str, Any]]] = None,
@@ -404,14 +436,25 @@ def detect_unadjusted_corporate_actions(
     symbol: str = "",
     exchange: str = "NSE",
     timeframe: str = "1day",
+    instrument_type: Optional[str] = None,
     return_threshold: float = UNADJUSTED_ACTION_RETURN_THRESHOLD,
 ) -> Dict[str, Any]:
-    """Runtime corporate-action discontinuity guard (N-03 / C-04)."""
+    """Runtime corporate-action discontinuity guard (N-03 / C-04 / I-21)."""
     ordered = sorted(
         rows or [],
         key=lambda r: str(r.get("ts_ist") or r.get("trade_date") or r.get("date") or ""),
     )
     mode = _normalize_adjustment_mode(adjustment_mode)
+    if _is_fno_contract(symbol, exchange, instrument_type) or _is_index_symbol(symbol, instrument_type):
+        return {
+            "has_unadjusted_discontinuity": False,
+            "discontinuities": [],
+            "threshold_pct": round(return_threshold * 100.0, 2),
+            "checked_bars": len(ordered),
+            "adjustment_mode": mode,
+            "timeframe": timeframe,
+            "skipped_reason": "derivative_or_index",
+        }
     recorded_dates: Set[date] = set()
     recorded_actions_by_date: List[Tuple[date, Dict[str, Any]]] = []
     for act in actions or []:
@@ -545,7 +588,7 @@ def enforce_corporate_action_guard(
 ) -> Dict[str, Any]:
     """Fail closed when an equity runs in an adjusted mode with an unrecorded split/bonus jump."""
     mode = _normalize_adjustment_mode(adjustment_mode)
-    is_equity = not _is_fno_contract(symbol, exchange, instrument_type) and not (symbol or "").startswith("^")
+    is_equity = not _is_fno_contract(symbol, exchange, instrument_type) and not _is_index_symbol(symbol, instrument_type)
     report = detect_unadjusted_corporate_actions(
         rows,
         actions,
@@ -553,6 +596,7 @@ def enforce_corporate_action_guard(
         symbol=symbol,
         exchange=exchange,
         timeframe=timeframe,
+        instrument_type=instrument_type,
         return_threshold=return_threshold,
     )
     if is_equity and mode in {"split_adjusted", "total_return"} and report["has_unadjusted_discontinuity"]:

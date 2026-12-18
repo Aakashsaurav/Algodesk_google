@@ -8,12 +8,18 @@ scoring, and HistoricalQualityMixin for HistoricalDataManager.
 from __future__ import annotations
 
 from bisect import bisect_right
+import math
 import re
 from datetime import date, datetime, timedelta
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
 from config import IST_TZ
-from core.calendar import get_exchange_holidays, is_exchange_holiday
+from core.calendar import (
+    classify_bar_session,
+    get_exchange_holidays,
+    is_exchange_holiday,
+    session_bounds_minutes,
+)
 
 VALID_TIMEFRAMES: Dict[str, Dict[str, Any]] = {
     "1minute": {
@@ -240,21 +246,27 @@ def resample_ohlcv_rows(
     exchange: str = "NSE",
     drop_incomplete: bool = False,
     as_of_ist: Optional[datetime] = None,
+    clip_to_session: bool = True,
+    segment: Optional[str] = None,
 ) -> List[Dict[str, Any]]:
     """
     Resample canonical '1minute' or '1day' OHLCV+OI rows into any derived timeframe.
 
     Rules:
-    - Intraday (`<N>minute` for any N >= 2): Anchored to Indian market open
-      (09:15 IST for NSE/BSE/NFO/BFO; 09:00 IST for MCX).
+    - Intraday (`<N>minute` for any N >= 2): Anchored to the effective dated
+      segment/exchange open (e.g. 09:15 IST NSE/BSE/NFO/BFO, 09:00 IST MCX, or
+      special Muhurat session open). When `clip_to_session=True` (default),
+      pre-open and post-close bars outside `[open, close)` are clipped so
+      out-of-session ticks cannot bleed into adjacent buckets or emit post-close bars.
     - Multi-day (`<N>day` for any N >= 2): Deterministically anchored to the
       fixed Monday epoch (`2000-01-03`) minus exchange weekday holidays
       (`core.calendar` 2024-2027 + custom overrides) so trading-session buckets
       stay contiguous across exchange holidays regardless of `from_date`.
     - Calendar (`1week`, `1month`): Grouped by ISO week (Mon-Fri) or calendar month.
-    - Completeness (`I-04`): Each emitted bucket records `bar_count`, `expected_bars`,
-      and `is_complete`. When `drop_incomplete=True`, partial/still-forming buckets
-      are excluded so incomplete bars never leak into warmup or indicator signals.
+    - Completeness (`I-04`/`I-19`): Each emitted bucket records `bar_count`,
+      `expected_bars` (session-clipped for end-of-session partial buckets such as
+      NSE 60m at 15:15 expecting 15 bars), `is_complete`, and `session_tag`.
+      When `drop_incomplete=True`, partial/still-forming buckets are excluded.
     - Aggregation: open=first, high=max, low=min, close=last, volume=sum, oi=last.
     """
     count, unit = parse_timeframe(timeframe)
@@ -264,11 +276,19 @@ def resample_ohlcv_rows(
         return list(rows)
 
     clean_exch = (exchange or "NSE").strip().upper()
-    anchor_minute_of_day = 9 * 60 if clean_exch in {"MCX", "MCX_FO"} else (9 * 60 + 15)
     weekday_hols = _weekday_holiday_dates(clean_exch) if unit == "day" else []
     as_of_ref = (
         as_of_ist.astimezone(IST_TZ) if as_of_ist.tzinfo else as_of_ist.replace(tzinfo=IST_TZ)
     ) if as_of_ist is not None else None
+
+    bounds_cache: Dict[date, Tuple[int, int]] = {}
+
+    def _bounds_for_day(day_d: date) -> Tuple[int, int]:
+        cached = bounds_cache.get(day_d)
+        if cached is None:
+            cached = session_bounds_minutes(clean_exch, segment=segment, as_of_date=day_d)
+            bounds_cache[day_d] = cached
+        return cached
 
     ordered = sorted(rows, key=lambda r: str(r.get("ts_ist") or ""))
     buckets: Dict[Any, Dict[str, Any]] = {}
@@ -286,21 +306,37 @@ def resample_ohlcv_rows(
             dt = dt.astimezone(IST_TZ)
 
         b_end_dt: Optional[datetime] = None
+        session_tag = "regular"
         if unit == "minute":
             step = count
+            open_m, close_m = _bounds_for_day(dt.date())
             mod = dt.hour * 60 + dt.minute
-            if mod >= anchor_minute_of_day:
-                offset = ((mod - anchor_minute_of_day) // step) * step
-                bucket_mod = anchor_minute_of_day + offset
+            if mod < open_m:
+                session_tag = "pre_open"
+            elif mod >= close_m:
+                session_tag = "post_close"
+            if clip_to_session and session_tag != "regular":
+                continue
+
+            if mod >= open_m:
+                offset = ((mod - open_m) // step) * step
+                bucket_mod = open_m + offset
+                end_mod = min(bucket_mod + step, close_m) if mod < close_m else (bucket_mod + step)
+                exp_bars = max(1, min(step, end_mod - bucket_mod))
             else:
                 bucket_mod = (mod // step) * step
+                end_mod = min(bucket_mod + step, open_m)
+                exp_bars = max(1, min(step, end_mod - bucket_mod))
             b_hr, b_min = divmod(min(bucket_mod, 23 * 60 + 59), 60)
             b_dt = datetime(dt.year, dt.month, dt.day, b_hr, b_min, 0, tzinfo=IST_TZ)
-            b_end_dt = b_dt + timedelta(minutes=count)
+            end_hr, end_min = divmod(min(end_mod, 24 * 60), 60)
+            if end_hr >= 24:
+                b_end_dt = datetime(dt.year, dt.month, dt.day, 0, 0, 0, tzinfo=IST_TZ) + timedelta(days=1)
+            else:
+                b_end_dt = datetime(dt.year, dt.month, dt.day, end_hr, end_min, 0, tzinfo=IST_TZ)
             b_key: Any = b_dt.isoformat(timespec="seconds")
             b_ts_ist = str(b_key)
             b_trade_date = dt.date().isoformat()
-            exp_bars = count
         elif unit == "day":
             b_key = _trading_session_index(dt.date(), exchange=clean_exch, weekday_holidays=weekday_hols) // count
             b_ts_ist = ts_raw
@@ -351,6 +387,7 @@ def resample_ohlcv_rows(
                 "bar_count": 1,
                 "expected_bars": exp_bars,
                 "is_complete": True,
+                "session_tag": session_tag,
             }
             bucket_meta[b_key] = {"end_dt": b_end_dt, "last_date": dt.date()}
             bucket_order.append(b_key)
@@ -431,6 +468,38 @@ def _is_fno_contract(symbol: str, exchange: str, instrument_type: Optional[str] 
     return False
 
 
+def _is_index_symbol(symbol: str, instrument_type: Optional[str] = None) -> bool:
+    it = (instrument_type or "").strip().upper()
+    if it in {"INDEX", "IND"}:
+        return True
+    raw = (symbol or "").strip().upper()
+    if raw.startswith("^"):
+        return True
+    norm = _normalize_symbol(raw)
+    return norm in {
+        "NIFTY",
+        "NIFTY 50",
+        "NIFTY50",
+        "NIFTY 500",
+        "NIFTY500",
+        "NIFTY NEXT 50",
+        "NIFTYNEXT50",
+        "BANKNIFTY",
+        "NIFTY BANK",
+        "NIFTYBANK",
+        "NIFTY IT",
+        "NIFTYIT",
+        "FINNIFTY",
+        "NIFTY FIN SERVICE",
+        "MIDCPNIFTY",
+        "NIFTY MIDCAP 100",
+        "NIFTY SMALLCAP 100",
+        "SENSEX",
+        "BANKEX",
+        "INDIAVIX",
+    }
+
+
 def compute_missing_date_ranges(
     start_date: date,
     end_date: date,
@@ -489,20 +558,39 @@ def compute_data_quality_score(
     *,
     exchange: str = "NSE",
     missing_dates: Optional[List[str]] = None,
+    symbol: Optional[str] = None,
+    instrument_type: Optional[str] = None,
+    segment: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """Compute deterministic OHLCV dataset quality diagnostics and a 0-100 score."""
+    """Compute deterministic OHLCV dataset quality diagnostics and a 0-100 score (I-18)."""
     from core.historical.adjustments.corporate_actions import UNADJUSTED_ACTION_RETURN_THRESHOLD
+
+    count, unit = parse_timeframe(timeframe)
+    is_intraday = unit == "minute"
+    skip_ca_jump_check = _is_fno_contract(symbol or "", exchange, instrument_type) or _is_index_symbol(
+        symbol or "", instrument_type
+    )
 
     total = len(rows)
     if total == 0:
         return {
             "total_bars": 0,
+            "timeframe": timeframe,
+            "exchange": exchange,
             "duplicate_timestamps": 0,
             "non_positive_prices": 0,
             "invalid_ohlc_bars": 0,
             "zero_volume_bars": 0,
             "extreme_jump_bars": 0,
             "missing_trading_days": len(missing_dates or []),
+            "missing_intraday_bars": 0,
+            "incomplete_sessions": 0,
+            "pre_session_bars": 0,
+            "post_session_bars": 0,
+            "in_session_bars": 0,
+            "expected_bars_in_sessions": 0,
+            "completeness_pct": 0.0,
+            "intraday_gaps": [],
             "quality_score": 0.0,
             "warnings": ["Dataset contains zero bars."],
         }
@@ -514,6 +602,12 @@ def compute_data_quality_score(
     zero_vol = 0
     extreme_jumps = 0
     prev_close: Optional[float] = None
+    pre_session_bars = 0
+    post_session_bars = 0
+    in_session_bars = 0
+
+    bounds_cache: Dict[date, Tuple[int, int]] = {}
+    session_buckets: Dict[date, Set[int]] = {}
 
     for r in rows:
         ts = str(r.get("ts_ist") or r.get("trade_date") or "")
@@ -534,20 +628,111 @@ def compute_data_quality_score(
             invalid_ohlc += 1
         if v <= 0:
             zero_vol += 1
-        if prev_close is not None and prev_close > 0 and c > 0:
+        if not skip_ca_jump_check and prev_close is not None and prev_close > 0 and c > 0:
             pct_chg = abs(c - prev_close) / prev_close
             if pct_chg > UNADJUSTED_ACTION_RETURN_THRESHOLD:
                 extreme_jumps += 1
         if c > 0:
             prev_close = c
 
+        if is_intraday and ts:
+            try:
+                dt = datetime.fromisoformat(ts.replace("Z", "+00:00"))
+                dt = dt.astimezone(IST_TZ) if dt.tzinfo else dt.replace(tzinfo=IST_TZ)
+                day_d = dt.date()
+                bounds = bounds_cache.get(day_d)
+                if bounds is None:
+                    bounds = session_bounds_minutes(exchange, segment=segment, as_of_date=day_d)
+                    bounds_cache[day_d] = bounds
+                open_m, close_m = bounds
+                bar_m = dt.hour * 60 + dt.minute
+                tag = classify_bar_session(dt, exchange=exchange, segment=segment)
+                if tag == "pre_open":
+                    pre_session_bars += 1
+                elif tag == "post_close":
+                    post_session_bars += 1
+                else:
+                    in_session_bars += 1
+                    bucket_start = open_m + ((bar_m - open_m) // count) * count
+                    session_buckets.setdefault(day_d, set()).add(bucket_start)
+            except ValueError:
+                pass
+        else:
+            in_session_bars += 1
+
+    missing_intraday_bars = 0
+    incomplete_sessions = 0
+    expected_bars_in_sessions = 0
+    intraday_gaps: List[Dict[str, Any]] = []
+
+    if is_intraday:
+        for day_d in sorted(session_buckets.keys()):
+            open_m, close_m = bounds_cache[day_d]
+            expected_starts = list(range(open_m, close_m, count))
+            expected_bars_in_sessions += len(expected_starts)
+            present = session_buckets[day_d]
+            missing_mins = [m for m in expected_starts if m not in present]
+            if missing_mins:
+                incomplete_sessions += 1
+                missing_intraday_bars += len(missing_mins)
+                # Compress missing bucket start minutes into contiguous ranges
+                run_start = missing_mins[0]
+                run_prev = missing_mins[0]
+                for m in missing_mins[1:]:
+                    if m == run_prev + count:
+                        run_prev = m
+                    else:
+                        if len(intraday_gaps) < 50:
+                            sh, sm = divmod(run_start, 60)
+                            eh, em = divmod(run_prev, 60)
+                            intraday_gaps.append(
+                                {
+                                    "trade_date": day_d.isoformat(),
+                                    "from_ts": f"{day_d.isoformat()}T{sh:02d}:{sm:02d}:00+05:30",
+                                    "to_ts": f"{day_d.isoformat()}T{eh:02d}:{em:02d}:00+05:30",
+                                    "missing_bars": ((run_prev - run_start) // count) + 1,
+                                }
+                            )
+                        run_start = m
+                        run_prev = m
+                if len(intraday_gaps) < 50:
+                    sh, sm = divmod(run_start, 60)
+                    eh, em = divmod(run_prev, 60)
+                    intraday_gaps.append(
+                        {
+                            "trade_date": day_d.isoformat(),
+                            "from_ts": f"{day_d.isoformat()}T{sh:02d}:{sm:02d}:00+05:30",
+                            "to_ts": f"{day_d.isoformat()}T{eh:02d}:{em:02d}:00+05:30",
+                            "missing_bars": ((run_prev - run_start) // count) + 1,
+                        }
+                    )
+
     miss_cnt = len(missing_dates or [])
+    if is_intraday:
+        default_open_m, default_close_m = session_bounds_minutes(exchange, segment=segment)
+        default_per_day = max(1, math.ceil((default_close_m - default_open_m) / count))
+        total_expected = max(1, expected_bars_in_sessions + miss_cnt * default_per_day)
+        completeness_pct = round(min(100.0, (in_session_bars / total_expected) * 100.0), 2)
+    else:
+        total_expected = max(1, total + miss_cnt)
+        completeness_pct = round(min(100.0, (total / total_expected) * 100.0), 2)
+
     penalties = (
         min(35.0, (non_pos / total) * 200.0)
         + min(25.0, (invalid_ohlc / total) * 150.0)
         + min(15.0, (dup_ts / total) * 150.0)
-        + min(15.0, extreme_jumps * 5.0)
+        + (min(15.0, extreme_jumps * 5.0) if not skip_ca_jump_check else 0.0)
         + min(10.0, (miss_cnt / max(1, total)) * 60.0)
+        + (
+            min(25.0, (missing_intraday_bars / max(1, expected_bars_in_sessions)) * 100.0)
+            if (is_intraday and missing_intraday_bars > 0)
+            else 0.0
+        )
+        + (
+            min(10.0, ((pre_session_bars + post_session_bars) / total) * 100.0)
+            if (is_intraday and (pre_session_bars + post_session_bars) > 0)
+            else 0.0
+        )
     )
     score = round(max(0.0, 100.0 - penalties), 2)
     warnings: List[str] = []
@@ -563,6 +748,14 @@ def compute_data_quality_score(
         )
     if miss_cnt > 0:
         warnings.append(f"{miss_cnt} missing trading weekday(s) inside dataset span.")
+    if is_intraday and missing_intraday_bars > 0:
+        warnings.append(
+            f"{missing_intraday_bars} missing intraday {timeframe} bar(s) across {incomplete_sessions} session(s) (completeness {completeness_pct}%)."
+        )
+    if is_intraday and (pre_session_bars > 0 or post_session_bars > 0):
+        warnings.append(
+            f"Detected {pre_session_bars} pre-open and {post_session_bars} post-close out-of-session bar(s)."
+        )
 
     return {
         "total_bars": total,
@@ -574,6 +767,14 @@ def compute_data_quality_score(
         "zero_volume_bars": zero_vol,
         "extreme_jump_bars": extreme_jumps,
         "missing_trading_days": miss_cnt,
+        "missing_intraday_bars": missing_intraday_bars,
+        "incomplete_sessions": incomplete_sessions,
+        "pre_session_bars": pre_session_bars,
+        "post_session_bars": post_session_bars,
+        "in_session_bars": in_session_bars,
+        "expected_bars_in_sessions": expected_bars_in_sessions,
+        "completeness_pct": completeness_pct,
+        "intraday_gaps": intraday_gaps,
         "quality_score": score,
         "warnings": warnings,
     }
@@ -633,6 +834,7 @@ class HistoricalQualityMixin:
             timeframe=tf,
             exchange=clean_exch,
             missing_dates=missing_dates,
+            symbol=clean_sym,
         )
         actions = self.list_corporate_actions(clean_sym, clean_exch)
         sync_status = self.get_corporate_action_sync_status(clean_sym, clean_exch)

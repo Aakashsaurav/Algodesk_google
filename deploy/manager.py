@@ -26,6 +26,7 @@ from backtest.registry import StrategyRegistry, strategy_registry
 from backtest.risk_rules import is_intraday_timeframe, parse_hhmm
 from broker.base import BrokerBase
 from broker.registry import BrokerRegistry, SelectionStore, resolve_default_data_provider
+from charges.calculator import infer_segment_and_holding
 from config import IST_TZ, config, is_live_trading_enabled
 from core.audit import AuditTrail, audit_trail
 from core.container import lazy_singleton as _lazy_singleton
@@ -233,9 +234,9 @@ class DeploymentManager(
         intraday_square_off_time: Optional[str] = None,
         short_intraday_only: bool = True,
         charges_profile: str = "zerodha",
-        segment: str = "equity_intraday",
+        segment: Optional[str] = None,
         charges_overrides: Optional[Dict[str, Any]] = None,
-        product: str = "MIS",
+        product: Optional[str] = None,
         evaluation_mode: str = "completed_bar",
         side: str = "BUY",
         provider: Optional[str] = None,
@@ -327,6 +328,30 @@ class DeploymentManager(
                 f"'{resolved_dep_backend}'. Backtest and deployment must use the exact same indicator backend."
             )
 
+        eff_seg: Optional[str] = None
+        eff_prod: Optional[str] = None
+        for sym_chk in clean_syms:
+            try:
+                c_probe = self._instruments.get_contract(sym_chk, exchange=clean_exch)
+                c_seg_u = str(getattr(c_probe, "segment", "") or "").upper()
+                c_it_u = str(getattr(c_probe, "instrument_type", "") or "").upper()
+            except Exception:
+                c_seg_u = ""
+                c_it_u = ""
+            sym_seg, sym_prod = infer_segment_and_holding(
+                tf,
+                segment=segment,
+                holding_type=product,
+                symbol=sym_chk,
+                exchange=clean_exch,
+                instrument_type=c_it_u or None,
+                contract_segment=c_seg_u or None,
+            )
+            if eff_seg is None:
+                eff_seg, eff_prod = sym_seg, sym_prod
+            elif sym_seg != eff_seg:
+                eff_seg = eff_seg  # Mixed-contract deployment falls back to per-symbol resolution at cost time
+
         spec = {
             "backtest_run_id": backtest_run_id or "",
             "strategy_id": strategy_id,
@@ -347,19 +372,9 @@ class DeploymentManager(
             "intraday_square_off_time": clean_sq_time or None,
             "short_intraday_only": bool(short_intraday_only),
             "charges_profile": charges_profile or "zerodha",
-            "segment": (
-                "equity_intraday"
-                if (segment or "equity_intraday") in {"equity_intraday", "equity_delivery"}
-                and (product or "").strip().upper() == "MIS"
-                else (
-                    "equity_delivery"
-                    if (segment or "equity_intraday") in {"equity_intraday", "equity_delivery"}
-                    and (product or "").strip().upper() == "CNC"
-                    else (segment or "equity_intraday")
-                )
-            ),
+            "segment": eff_seg or "equity_intraday",
             "charges_overrides": dict(charges_overrides or {}),
-            "product": (product or ("CNC" if segment == "equity_delivery" else "MIS")).strip().upper(),
+            "product": (eff_prod or "MIS").strip().upper(),
             "evaluation_mode": eval_mode,
             "side": (side or "BUY").strip().upper(),
             "provider": resolve_default_data_provider(

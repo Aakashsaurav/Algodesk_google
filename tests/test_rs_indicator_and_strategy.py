@@ -22,6 +22,9 @@ from backtest.strategies.rs_supertrend_rsi_horizontal_breakout import (
     RSSupertrendRSIHorizontalBreakoutStrategy,
     compute_confirmed_swing_high_resistance,
 )
+from backtest.strategies.rs_supertrend_rsi_horizontal_breakout_2 import (
+    RSSupertrendRSIHorizontalBreakout2Strategy,
+)
 from indicators.contracts import build_synthetic_candles, run_indicator_contracts, run_strategy_contracts
 from indicators.custom.relative_strength import RelativeStrengthIndicator
 from indicators.registry import IndicatorRegistry
@@ -471,6 +474,175 @@ class TestRSSupertrendRSIHorizontalBreakoutStrategy(unittest.TestCase):
             self.assertAlmostEqual(float(tr["entry_price"]), float(date_to_bar[ent_d]["open"]), places=2)
             self.assertAlmostEqual(float(tr["exit_price"]), float(date_to_bar[ex_d]["open"]), places=2)
             prev_exit_date = ex_d
+
+
+class TestRSSupertrendRSIHorizontalBreakout2Strategy(unittest.TestCase):
+    def test_registry_discover_and_strategy_contracts(self) -> None:
+        from discover.catalog import list_discover_catalog
+
+        reg = StrategyRegistry()
+        reg.refresh_if_changed(force=True)
+        strat_ids = [item["id"] for item in reg.list_strategies()]
+        self.assertIn("rs_supertrend_rsi_horizontal_breakout_2", strat_ids)
+        strat = reg.create("rs_supertrend_rsi_horizontal_breakout_2")
+        self.assertEqual(strat.name, "RS_Supertrend_RSI_Horizontal_Breakout_2")
+        self.assertEqual(strat.__class__.__name__, "RSSupertrendRSIHorizontalBreakout2Strategy")
+
+        report = run_strategy_contracts(RSSupertrendRSIHorizontalBreakout2Strategy)
+        self.assertTrue(report.get("passed"), f"Strategy contract failures: {report}")
+
+        discover_ids = {item["id"]: item["target_id"] for item in list_discover_catalog(category="strategy")}
+        self.assertEqual(
+            discover_ids.get("disc_py_rs_supertrend_rsi_horizontal_breakout_2"),
+            "rs_supertrend_rsi_horizontal_breakout_2",
+        )
+
+    def _build_already_above_frozen_resistance_scenario(self) -> tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+        """
+        Build a deterministic scenario mirroring INFY Jun-2021:
+        - Earlier swing high establishes confirmed resistance around ~109.
+        - Price rallies ABOVE that confirmed resistance while RSI & Supertrend are bullish,
+          but RS(55) is STILL slightly negative (all_valid is False, so FrozenResistance is None).
+        - Once RS(55) finally crosses > 0 (all_valid becomes True) and freezes the earlier
+          swing high (~109), price is ALREADY well above frozen resistance (closes[i-1] > frozen_resistance
+          and closes[i] > frozen_resistance), so v1 skips entry while v2 enters.
+        - Later, a sharp reversal breaks >= 2 filters and triggers exit.
+        """
+        n = 150
+        dates = _make_business_dates(n)
+        # Benchmark surges first (pushing stock's RS(55) negative during stock's early rally), then flattens
+        bench_closes: List[float] = []
+        b_px = 20000.0
+        for i in range(n):
+            if i < 62:
+                b_px *= 1.0035
+            elif i < 95:
+                b_px *= 0.9990
+            else:
+                b_px *= 1.0020
+            bench_closes.append(b_px)
+
+        stock_closes: List[float] = []
+        stock_highs: List[float] = []
+        stock_lows: List[float] = []
+        for i in range(n):
+            if i < 55:
+                # Flat base with a clear confirmed 10/3 swing high at bar 42 (high = 109.0)
+                if i == 42:
+                    c, h, l = 106.5, 109.0, 104.5
+                elif 43 <= i <= 46:
+                    c, h, l = 103.0, 104.5, 101.5
+                else:
+                    c = 102.0 + (i % 4) * 0.4
+                    h, l = c + 1.0, c - 1.0
+            elif i < 82:
+                # Strong rally well above 109.0 while RS(55) lags behind benchmark then flips > 0 mid-rally
+                step = i - 55
+                c = 104.0 + step * 1.15  # reaches ~133.9 without pulling back below 109
+                h = c + 0.8
+                l = c - 0.6
+            elif i < 115:
+                # Sustained uptrend holding above 130
+                step = i - 82
+                c = 134.0 + step * 0.35
+                h = c + 0.7
+                l = c - 0.6
+            else:
+                # Reversal forcing >= 2 filters to fail -> exit
+                step = i - 115
+                c = max(80.0, 145.0 - step * 2.4)
+                h = c + 0.6
+                l = c - 1.0
+            stock_closes.append(c)
+            stock_highs.append(max(h, c))
+            stock_lows.append(min(l, c))
+
+        stock_bars = _make_bars_from_closes(stock_closes, highs=stock_highs, lows=stock_lows, dates=dates)
+        bench_bars = _make_bars_from_closes(bench_closes, dates=dates)
+        return stock_bars, bench_bars
+
+    def test_v2_enters_when_already_above_frozen_resistance_while_v1_skips(self) -> None:
+        stock_bars, bench_bars = self._build_already_above_frozen_resistance_scenario()
+
+        tk1 = IndicatorToolkit(stock_bars, benchmark_candles={"NIFTY 50": bench_bars})
+        v1 = RSSupertrendRSIHorizontalBreakoutStrategy()
+        v1.prepare(stock_bars, v1.resolve_params({}), tk1)
+
+        tk2 = IndicatorToolkit(stock_bars, benchmark_candles={"NIFTY 50": bench_bars})
+        v2 = RSSupertrendRSIHorizontalBreakout2Strategy()
+        v2.prepare(stock_bars, v2.resolve_params({}), tk2)
+
+        ind1 = v1.get_indicator_series()
+        ind2 = v2.get_indicator_series()
+
+        # All computed indicator series and exit signals must remain identical to v1
+        self.assertEqual(ind1.keys(), ind2.keys())
+        for key in ind1:
+            self.assertEqual(ind1[key], ind2[key], f"Indicator series '{key}' diverged between v1 and v2")
+
+        exits_v1 = [v1.signal_at(i, stock_bars[i])[1] for i in range(len(stock_bars))]
+        exits_v2 = [v2.signal_at(i, stock_bars[i])[1] for i in range(len(stock_bars))]
+        self.assertEqual(exits_v1, exits_v2)
+
+        entries_v1 = [i for i in range(len(stock_bars)) if v1.signal_at(i, stock_bars[i])[0]]
+        entries_v2 = [i for i in range(len(stock_bars)) if v2.signal_at(i, stock_bars[i])[0]]
+
+        # On this scenario price broke above 109 before all 3 filters aligned, so v1 never triggers an entry
+        self.assertEqual(entries_v1, [], f"Expected v1 to skip already-above breakout, got {entries_v1}")
+        self.assertGreater(len(entries_v2), 0, "Expected v2 to trigger entry when close is already > FrozenResistance")
+
+        first_entry_idx = entries_v2[0]
+        frozen = ind2["FrozenResistance"]
+        active_cnt = ind2["ActiveFiltersPassed"]
+        self.assertEqual(active_cnt[first_entry_idx], 3.0)
+        self.assertIsNotNone(frozen[first_entry_idx])
+        self.assertGreater(float(stock_bars[first_entry_idx]["close"]), float(frozen[first_entry_idx]))
+        self.assertGreater(float(stock_bars[first_entry_idx - 1]["close"]), float(frozen[first_entry_idx]))
+
+        # End-to-end BacktestEngine comparison: v1 opens 0 trades, v2 enters next-bar open and exits cleanly
+        fake_hist_v1 = _FakeHistManager({"INFYTEST": stock_bars, "NIFTY 50": bench_bars})
+        res_v1 = BacktestEngine(hist_manager=fake_hist_v1).run(
+            symbol="INFYTEST",
+            exchange="NSE",
+            strategy="rs_supertrend_rsi_horizontal_breakout",
+            timeframe="1day",
+            from_date=stock_bars[0]["trade_date"],
+            to_date=stock_bars[-1]["trade_date"],
+            initial_capital=500000.0,
+            stop_loss_pct=0.0,
+            take_profit_pct=0.0,
+            trailing_sl_pct=0.0,
+            slippage_bps=0.0,
+            spread_bps=0.0,
+            enforce_min_warmup=False,
+        )
+        self.assertEqual(len(res_v1.get("trades") or []), 0)
+
+        fake_hist_v2 = _FakeHistManager({"INFYTEST": stock_bars, "NIFTY 50": bench_bars})
+        res_v2 = BacktestEngine(hist_manager=fake_hist_v2).run(
+            symbol="INFYTEST",
+            exchange="NSE",
+            strategy="rs_supertrend_rsi_horizontal_breakout_2",
+            timeframe="1day",
+            from_date=stock_bars[0]["trade_date"],
+            to_date=stock_bars[-1]["trade_date"],
+            initial_capital=500000.0,
+            stop_loss_pct=0.0,
+            take_profit_pct=0.0,
+            trailing_sl_pct=0.0,
+            slippage_bps=0.0,
+            spread_bps=0.0,
+            enforce_min_warmup=False,
+        )
+        trades_v2 = res_v2.get("trades") or []
+        self.assertEqual(len(trades_v2), 1)
+        self.assertEqual(str(trades_v2[0]["entry_date"])[:10], stock_bars[first_entry_idx + 1]["trade_date"])
+        self.assertEqual(trades_v2[0]["side"], "LONG")
+        self.assertAlmostEqual(
+            float(trades_v2[0]["entry_price"]),
+            float(stock_bars[first_entry_idx + 1]["open"]),
+            places=2,
+        )
 
 
 class TestVisualRulesAndFormulaRSIntegration(unittest.TestCase):

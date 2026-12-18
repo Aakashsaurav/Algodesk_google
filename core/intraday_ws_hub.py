@@ -35,19 +35,19 @@ from datetime import date, datetime, time as dt_time, timedelta
 from typing import Any, Callable, Dict, Iterable, List, Optional, Set, Tuple
 
 from config import IST_TZ
-from core.calendar import is_exchange_holiday
+from core.calendar import is_exchange_holiday, is_trading_day, session_bounds_minutes
 
 logger = logging.getLogger(__name__)
 
-_MARKET_OPEN_MIN = 9 * 60 + 15   # 09:15 IST
-_MARKET_CLOSE_MIN = 15 * 60 + 30  # 15:30 IST (last 1m bar starts at 15:29)
+_MARKET_OPEN_MIN = 9 * 60 + 15   # Default NSE 09:15 IST
+_MARKET_CLOSE_MIN = 15 * 60 + 30  # Default NSE 15:30 IST (last 1m bar starts at 15:29)
 _LAST_1M_BAR_MIN = 15 * 60 + 29
 _WS_PREOPEN_MIN = 8 * 60          # 08:00 IST (subscribe live WS ready for 09:15 open)
 _WS_POSTCLOSE_MIN = 15 * 60 + 35  # 15:35 IST (flush & release live WS after NSE close)
 
 
 def _is_trading_day(d: date) -> bool:
-    return d.weekday() < 5 and not is_exchange_holiday(d, "NSE")
+    return is_trading_day(d, "NSE")
 
 
 def _should_subscribe_live_ws(now_ist: datetime) -> bool:
@@ -58,8 +58,9 @@ def _should_subscribe_live_ws(now_ist: datetime) -> bool:
     """
     if not _is_trading_day(now_ist.date()):
         return False
+    open_m, close_m = session_bounds_minutes("NSE", as_of_date=now_ist.date())
     cur_min = now_ist.hour * 60 + now_ist.minute
-    return _WS_PREOPEN_MIN <= cur_min <= _WS_POSTCLOSE_MIN
+    return min(_WS_PREOPEN_MIN, open_m - 60) <= cur_min <= max(_WS_POSTCLOSE_MIN, close_m + 5)
 
 
 def _now_ist() -> datetime:
@@ -84,20 +85,21 @@ def _parse_ts_ist(raw: Optional[str]) -> Optional[datetime]:
         return None
 
 
-def _latest_completed_1m_bar_start(now_ist: datetime) -> Optional[datetime]:
+def _latest_completed_1m_bar_start(now_ist: datetime, exchange: str = "NSE") -> Optional[datetime]:
     """
     Return the start timestamp (HH:MM:00 IST) of the latest COMPLETED 1-minute
-    NSE regular-session bar on `now_ist.date()`, or None if market has not yet
-    completed the 09:15 bar (i.e. before 09:16 IST) or today is a weekend/holiday.
+    regular-session bar on `now_ist.date()`, or None if market has not yet
+    completed the opening 1m bar or today is a weekend/holiday.
     """
     d = now_ist.date()
-    if d.weekday() >= 5 or is_exchange_holiday(d, "NSE"):
+    if not is_trading_day(d, exchange):
         return None
+    open_m, close_m = session_bounds_minutes(exchange, as_of_date=d)
     cur_min = now_ist.hour * 60 + now_ist.minute
-    if cur_min < (_MARKET_OPEN_MIN + 1):
-        # Before 09:16 IST -> 09:15 bar has not completed yet
+    if cur_min < (open_m + 1):
+        # Opening 1m bar has not completed yet
         return None
-    last_bar_min = min(cur_min - 1, _LAST_1M_BAR_MIN)
+    last_bar_min = min(cur_min - 1, close_m - 1)
     hh, mm = divmod(last_bar_min, 60)
     return datetime(d.year, d.month, d.day, hh, mm, 0, tzinfo=IST_TZ)
 
@@ -822,11 +824,12 @@ class Nifty500IntradayWSHub:
                     or _parse_ts_ist(q.get("ts_ist"))
                     or now_dt
                 )
-                # Ignore out-of-session ticks (pre-open < 09:15 or post-close >= 15:30)
+                # Ignore out-of-session ticks (pre-open < open_m or post-close >= close_m)
                 if tick_dt.date() != today_d:
                     continue
+                open_m, close_m = session_bounds_minutes("NSE", as_of_date=today_d)
                 t_min = tick_dt.hour * 60 + tick_dt.minute
-                if t_min < _MARKET_OPEN_MIN or t_min > _LAST_1M_BAR_MIN:
+                if t_min < open_m or t_min >= close_m:
                     continue
 
                 self._ws_ticks_ingested += 1
@@ -848,6 +851,7 @@ class Nifty500IntradayWSHub:
                             "close": ltp,
                             "volume": 0,
                             "oi": oi_val,
+                            "session_tag": "regular",
                         },
                         "prev_cum_vol": cum_vol,
                     }
@@ -879,6 +883,7 @@ class Nifty500IntradayWSHub:
                             "close": ltp,
                             "volume": vol_delta,
                             "oi": oi_val,
+                            "session_tag": "regular",
                         },
                         "prev_cum_vol": max(prev_cum, cum_vol),
                     }
